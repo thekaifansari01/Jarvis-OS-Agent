@@ -1,204 +1,103 @@
-# 🧠 JARVIS OS Agent
+<div align="center">
 
-> An open-source autonomous AI operating system for Windows. Controls your PC, Android phone, local files, and lifelong memory — with live mid-execution correction, dual-engine voice, and MCP-native tool integration.
+# Jarvis OS Agent
+
+**Not a chatbot. An open-source autonomous AI operating system for Windows.**
+
+Controls your Windows PC, Android phone, local files, codebase, and lifelong memory — with live mid-execution correction, dual-engine on-device voice, and MCP-native tool integration. Verified on a 2012 laptop with 4 GB RAM and no GPU.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
-[![OpenAI Compatible](https://img.shields.io/badge/API-OpenAI%20Compatible-412991?style=for-the-badge&logo=openai&logoColor=white)](https://platform.openai.com)
-[![MCP Protocol](https://img.shields.io/badge/MCP-Protocol%20Support-8A2BE2?style=for-the-badge)](https://modelcontextprotocol.io)
-[![Deepgram Voice](https://img.shields.io/badge/Voice-Deepgram%20Nova--2-00BFFF?style=for-the-badge&logo=deepgram&logoColor=white)](https://deepgram.com)
-[![Telegram Remote](https://img.shields.io/badge/Telegram-Remote%20Bot-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://telegram.org)
-[![XERJ Contributor](https://hub.xerj.org/contributors/thekaifansari01/badge.svg)](https://hub.xerj.org/contributors/thekaifansari01)
-[![Docs](https://img.shields.io/badge/Docs-Complete-00d4ff?style=for-the-badge&logo=read-the-docs&logoColor=white)](https://jarvis-os-agent.vercel.app/documentation)
-[![License GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/thekaifansari01/Jarvis-OS-Agent?style=for-the-badge&logo=github)](https://github.com/thekaifansari01/Jarvis-OS-Agent/stargazers)
+[![OpenAI Compatible](https://img.shields.io/badge/LLM-OpenAI%20Compatible-412991?style=for-the-badge&logo=openai&logoColor=white)](https://jarvis-os-agent.vercel.app/documentation?section=environment)
+[![MCP Native](https://img.shields.io/badge/MCP-18%2C000%2B%20Servers-8A2BE2?style=for-the-badge)](https://jarvis-os-agent.vercel.app/documentation?section=mcp)
+[![License GPLv3](https://img.shields.io/badge/License-GPLv3-2EA44F?style=for-the-badge)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/thekaifansari01/Jarvis-OS-Agent?style=for-the-badge&logo=github&color=181717)](https://github.com/thekaifansari01/Jarvis-OS-Agent/stargazers)
 
-**[📖 Full Documentation →](https://jarvis-os-agent.vercel.app/documentation)** · **[🌐 Website](https://jarvis-os-agent.vercel.app/)** · **[🎮 Live Demo](https://snakegamebyjarvis.netlify.app/)**
+**[Documentation](https://jarvis-os-agent.vercel.app/documentation)** · **[Website](https://jarvis-os-agent.vercel.app/)** · **[Quick Start](#quick-start)** · **[Architecture](#architecture)** · **[Report Bug](https://github.com/thekaifansari01/Jarvis-OS-Agent/issues)**
+
+</div>
 
 ---
 
-## ⚡ Quick Install
+## Why Jarvis OS Agent
 
-Open PowerShell and run this single command. It auto-installs prerequisites, clones the repo, sets up the Python and Node environments, and registers the global `jarvis` CLI:
+Most AI tools stop at text generation or trap you inside a single editor. **Jarvis OS Agent** is a local-first Windows desktop agent built to execute real multi-step work across your operating system, communications, and mobile device — without requiring a cloud VM, a GPU, or a locked-in LLM vendor.
+
+### Interrupt It Mid-Run. It Adapts Instead of Restarting.
+
+Most autonomous agents are fire-and-forget: if you change your mind halfway through, you kill the run and lose progress. Jarvis OS Agent listens while executing, absorbs mid-flight corrections, mutates the active plan in-place, and keeps completed steps intact.
+
+```text
+Standard Agent                           Jarvis OS Agent
+─────────────────────────────────────    ──────────────────────────────────────────
+> start: build + send + schedule         > start: build + send + schedule
+  [ok] step 1: scaffold project            [ok] step 1: scaffold project
+  [ok] step 2: write files                 [ok] step 2: write files
+  [!] user: "email, not WhatsApp"          [!] user: "email, not WhatsApp"
+  [x] kill run                             [*] re-plan: swap delivery channel only
+  [x] restart from step 1                  [?] ask_user: "Which email address?"
+  [x] all prior work discarded             [ok] email sent + calendar scheduled
+```
+
+### What You Can Actually Do With It
+
+- **Voice-to-Code With Live Overrides:** Speak a task, let AgenticBrain scaffold code and run `pytest`, then interrupt mid-run (*"add a priority field and sort by it"*) without wiping progress.
+- **Cross-Device Automation:** Read and send Gmail, WhatsApp, and Telegram messages, manage Google Calendar, automate Windows GUI elements via Set-of-Mark vision, and control your Android phone (calls, SMS, GPS, clipboard, torch) over a local Termux WebSocket bridge.
+- **Lifelong On-Device Memory:** Recall decisions, projects, and local documents from weeks ago using a five-tier memory system and hybrid BM25 + vector RAG running locally on CPU at zero embedding API cost.
+- **Proactive With Consent:** Background listeners monitor incoming messages and system events, escalate only what matters, and pause at Human-in-the-Loop (HITL) consent gates before taking sensitive actions.
+
+---
+
+## Measured on Real Hardware
+
+Benchmarked on **Windows 11 · Intel i5-3210M (2012) · 4 GB RAM · CPU-only local embeddings**. Latency varies by LLM provider.
+
+| Metric | Measured Result | Notes |
+| :--- | :--- | :--- |
+| **First audio response** | `0.81s` | Streaming TTS with word-level sync |
+| **Semantic router decision** | `~810ms` | Tier-1 routing between FastBrain and AgenticBrain |
+| **FastBrain response** | `<2s` | Stateless chat, quick recall, and OS toggles |
+| **Router failover** | `<100ms` | 3-tier fallback chain to local rules |
+| **Incremental RAG scan** | `~2s` | Content-hash diffing on indexed folders |
+| **Peak RAM footprint** | `<4 GB` | Shared with Windows 11, no dedicated GPU required |
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+| Requirement | Details |
+| :--- | :--- |
+| **OS** | Windows 10 or Windows 11 (x64) |
+| **Runtime** | Python 3.10+ and Node.js 18+ (auto-installed by the 1-click installer) |
+| **Storage** | ~2 GB free disk space (dependencies + local `BAAI/bge-small-en-v1.5` embedding model) |
+| **LLM Key** | Any OpenAI-compatible API key (Groq, OpenRouter, Gemini, OpenAI) or a local model via Ollama / LM Studio / vLLM |
+
+### 1-Click Installer (Recommended)
+
+Open PowerShell (no admin rights required) and run:
 
 ```powershell
 Set-ExecutionPolicy Bypass -Scope Process -Force; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((Invoke-RestMethod -Uri 'https://github.com/thekaifansari01/Jarvis-OS-Agent/releases/latest/download/install.ps1')))
 ```
 
-Then launch:
+The installer checks prerequisites via `winget`, clones the repository, sets up the Python virtual environment and WhatsApp bridge, prompts for your API keys, and registers the global `jarvis` CLI.
+
+### Launch
+
+Open a **new** terminal window and run:
 
 ```powershell
 jarvis
 ```
 
-Say **"Jarvis"** for voice, or press **`Ctrl+Shift+J`** for the keyboard command surface. Full setup walkthrough at [docs · Quick Start →](https://jarvis-os-agent.vercel.app/documentation?section=quick-start).
+Say **"Jarvis"** for on-device wake-word voice control, or press **`Ctrl+Shift+J`** anywhere in Windows to summon the keyboard command surface.
 
----
+<details>
+<summary><strong>Manual Installation, Unified Portal, Updates & Uninstall</strong></summary>
 
-## ✨ What JARVIS Does
-
-JARVIS is not a chat interface. It is an agent that takes actions on your actual system, remembers you across months, corrects itself mid-task, and reaches out proactively.
-
-| | Feature | Description |
-|:---:|:---|:---|
-| 🔄 | **Live mid-execution correction** | Interrupt a multi-step task mid-run. Feedback is absorbed, the plan is revised in-place, and completed steps stay intact. No full restart. |
-| ❓ | **Mid-task clarification (`ask_user`)** | When critical parameters are missing, the Agentic Brain pauses and summons a glassmorphic popup with the exact question. Your answer is pinned to confirmed facts and the loop resumes — no restart. |
-| 🧠 | **Five-tier memory + hybrid RAG** | Rolling episodic history, weighted semantic graph (LTM), BM25 + vector RAG with RRF fusion, TTL ephemeral state, and semantic behavioral patterns — all on-device, zero API cost. |
-| 🎙️ | **Dual-engine voice** | Azure Custom Keyword on-device wake word with a DSP conditioner and 5-gate acoustic verifier, Vosk fallback, Deepgram Nova-2 STT, and Sarvam TTS with word-level sync. |
-| 🔌 | **MCP-native tool integration** | Plug into 18,000+ community servers via CLI or JSON. Live hot-reload within 2 seconds, zero restarts, native Windows `npx` resolution. |
-| 📱 | **Real cross-device control** | Android via Termux WebSocket bridge, Telegram remote bot, Gmail, WhatsApp, Google Calendar, file system, terminal, and vision-based GUI automation. |
-| 🎨 | **Four premium UIs** | Agent Panel (ZMQ thought stream + HITL gates), Typing Popup (markdown + TTS word sync), STT Popup (click-through voice waveform), Input Popup (dual-mode command + clarification). |
-| ⚙️ | **Production-grade lifecycle** | 14-step graceful shutdown in ~2.6s, ServiceWatchdog auto-recovery, 3-tier router fallback, provider failover, and encrypted token storage. |
-
----
-
-## 📸 Live UI
-
-Real screenshots from the running system.
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="public/screenshots/ui/agent-panel-hero.png" alt="Agent Panel streaming live thoughts via ZMQ" width="100%"/>
-      <br/>
-      <sub><b>🖥️ Agent Panel</b> — Live thought stream + HITL consent · <a href="https://jarvis-os-agent.vercel.app/documentation?section=agent-panel">Deep dive →</a></sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="public/screenshots/ui/typing-popup-hero.png" alt="Typing Popup with markdown and image cards" width="100%"/>
-      <br/>
-      <sub><b>📝 Typing Popup</b> — Markdown response + async previews · <a href="https://jarvis-os-agent.vercel.app/documentation?section=typing-popup">Deep dive →</a></sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="public/screenshots/ui/stt-popup-hero.png" alt="STT Popup showing voice input waveform" width="100%"/>
-      <br/>
-      <sub><b>🗣️ STT Popup</b> — Click-through voice input · <a href="https://jarvis-os-agent.vercel.app/documentation?section=stt-popup">Deep dive →</a></sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="public/screenshots/ui/input-popup-hero.png" alt="Input Popup with glassmorphic command surface" width="100%"/>
-      <br/>
-      <sub><b>⌨️ Input Popup</b> — Dual-mode command + clarification · <a href="https://jarvis-os-agent.vercel.app/documentation?section=input-popup">Deep dive →</a></sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## 🏗️ Architecture
-
-```mermaid
-flowchart TD
-    User["👤 Voice or Text Command"] --> Input{"Input Type"}
-    Input -->|Voice| Wake["🎙️ Dual-Engine Wake Word<br/>Azure Custom Keyword + Vosk"]
-    Input -->|Text| Hotkey["⌨️ Ctrl+Shift+J Popup"]
-    Input -->|Remote| TelegramBot["🤖 Telegram Remote Bot"]
-    Wake --> STT["⚡ Deepgram Nova-2 STT<br/>LTM Vocab + Phonetic Repair"]
-    Hotkey --> Router["🚦 Hybrid Semantic Router"]
-    TelegramBot -->|Silent Flag| Router
-    STT --> Router
-    Router -->|Fallback| LocalRouter["🔄 Local Rule-Based Router"]
-    LocalRouter --> FastBrain
-
-    Router -->|Simple / Stateless| FastBrain["⚡ FastBrain<br/>Fast LLM (OpenAI-compatible)"]
-    Router -->|Complex / Stateful| AgenticBrain["🧠 AgenticBrain<br/>Primary + Fallback Providers"]
-
-    AgenticBrain --> Providers["🔌 Provider Abstraction Layer"]
-    Providers --> Primary["PrimaryProvider"]
-    Providers --> Fallback["FallbackProvider"]
-
-    subgraph Memory["🧠 Memory Ecosystem"]
-        LTM[("🗄️ Vector Semantic Graph LTM<br/>Weighted + Decay")]
-        ML[("🧬 Behavioral Pattern Engine<br/>Local Embeddings + JSONL")]
-        RAG[("📚 Hybrid RAG<br/>BM25 + Vector + RRF")]
-        Indexer["📊 Knowledge Indexer<br/>Flask :8080"]
-        JSONL["📜 Rolling History<br/>2-Day Raw + 13-Day Summaries"]
-        Ephemeral["⚡ Ephemeral State<br/>TTL + Device Cache + 90s HITL"]
-    end
-
-    Indexer -.->|Config| RAG
-    AgenticBrain <--> Memory
-    FastBrain <--> Memory
-
-    subgraph Tools["🛠️ Native Tool Ecosystem"]
-        Code["💻 Repo-Map / Replace-Block / AST"]
-        Comms["📨 Gmail / WhatsApp / Telegram / Calendar"]
-        System["⚙️ OS Control / Apps / Clipboard"]
-        GUI["🖱️ GUI Automation (SOM / OpenCV)"]
-        Search["🌐 Web / ArXiv / Scraper"]
-        Vision["👁️ Multimodal Vision / OCR"]
-        Image["🎨 Image Gen / Edit"]
-        Mobile["📱 Mobile Bridge :8090"]
-        PC["💻 PC Monitor"]
-    end
-
-    subgraph MCPLayer["🔌 MCP External Tools"]
-        MCPManager["MCP Manager"]
-        MCPBridge["Async Bridge"]
-        MCPClients["stdio / HTTP / SSE"]
-        MCPServers["External Servers<br/>GitHub · Brave · SQLite · Notion · Docker"]
-        MCPManager --> MCPBridge --> MCPClients --> MCPServers
-    end
-
-    AgenticBrain --> Tools
-    AgenticBrain -.-> MCPLayer
-    FastBrain --> System
-    FastBrain --> Search
-
-    subgraph UI["🎨 UI Layer"]
-        UnifiedPortal["🎛️ Unified Portal :8000"]
-        AgentPanel["🖥️ Agent Panel (ZMQ)"]
-        TypingPopup["📝 Typing Popup"]
-        STTPopup["🗣️ STT Popup"]
-        InputPopup["⌨️ Input Popup"]
-    end
-
-    AgenticBrain <-->|ZMQ PUB / PUSH-PULL| AgentPanel
-    AgenticBrain <-->|ask_user| InputPopup
-    FastBrain -->|typing_status.json| TypingPopup
-    STT --> STTPopup
-    InputPopup --> Router
-
-    subgraph Proactive["🛡️ Proactive HITL Watchdog"]
-        Listeners["📡 Email / WhatsApp / Telegram / PC Monitor"]
-        Scout["🛡️ Proactive Scout Agent"]
-        Consent["🔒 HITL Consent Gate"]
-    end
-
-    Listeners --> Scout --> AgenticBrain
-    AgenticBrain --> Consent
-    Consent --> AgenticBrain
-
-    subgraph Resilience["⚙️ Resilience Layer"]
-        Watchdog["🛡️ ServiceWatchdog"]
-        Failover["🔄 Provider Failover"]
-        Recovery["🔄 Two-Strike Rule"]
-        LiveFix["🔴 Live Correction Feed"]
-    end
-
-    Watchdog -.-> System
-    Failover -.-> Providers
-    Recovery -.-> AgenticBrain
-    LiveFix -.-> AgenticBrain
-```
-
-Deeper walkthrough: [docs · Architecture →](https://jarvis-os-agent.vercel.app/documentation?section=architecture)
-
----
-
-## 🚀 Installation
-
-### Prerequisites
-
-| Requirement | Notes |
-|---|---|
-| **Windows 10 or 11** | Primary supported platform |
-| **Python 3.10+** | Auto-installed by the 1-click installer |
-| **Node.js 18+** | 24+ recommended for latest MCP servers |
-| **~2 GB free disk** | Includes embedding model and dependencies |
-| **One LLM API key** | Groq, OpenRouter, or OpenAI (free tiers available) |
-
-### Manual Installation (Advanced)
+#### Manual Installation
 
 ```powershell
 git clone https://github.com/thekaifansari01/Jarvis-OS-Agent.git
@@ -214,70 +113,164 @@ cd tools/Messanger/whatsapp/BaileysServer
 npm install
 cd ../../../..
 
+Copy-Item .env.example .env
 python SetupRegistry.py
 ```
 
-Then open a **new** terminal and run `jarvis`.
+Fill in your API keys in `.env`, open a new terminal, and run `jarvis`.
 
-### Unified Portal
+#### Unified Portal
 
-JARVIS ships a single FastAPI web app at `http://127.0.0.1:8000` that serves every web UI as a tab:
+Jarvis OS Agent serves a unified FastAPI web dashboard at `http://127.0.0.1:8000` combining:
 
-- **Knowledge Indexer** — RAG folder management, filters, pause/resume
-- **Mobile Bridge** — Android pairing QR, device control, file transfer
+- **Knowledge Indexer** (`:8080` backend) — Manage local RAG folders, file filters, and pause/resume indexing.
+- **Mobile Bridge** (`:8090` backend) — Pair Android over local Wi-Fi via QR code for remote device control and file transfer.
 
-Backends stay isolated on `:8080` (Indexer) and `:8090` (Mobile) with health checks and watchdog recovery.
+#### Update, Rollback & Uninstall
 
----
+Every update automatically backs up your `.env`, memory graph, indexer settings, and MCP config to your Desktop before modifying files.
 
-## 📖 Documentation
+```powershell
+jarvis update
+jarvis update --check
+jarvis update --channel edge
+jarvis update --rollback
+jarvis uninstall
+```
 
-Complete reference covers every subsystem with deep dives, code samples, and troubleshooting.
+For full setup troubleshooting and PowerShell updater/uninstaller one-liners, see [docs · Installation](https://jarvis-os-agent.vercel.app/documentation?section=installation).
 
-| | Section | Description |
-|:---:|:---|:---|
-| 🚀 | [Quick Start](https://jarvis-os-agent.vercel.app/documentation?section=quick-start) | Get running in 5 minutes |
-| ⚙️ | [Environment](https://jarvis-os-agent.vercel.app/documentation?section=environment) | All `.env` variables and provider setup |
-| 🎙️ | [Voice Setup](https://jarvis-os-agent.vercel.app/documentation?section=voice) | Azure wake word, Deepgram STT, Sarvam TTS |
-| 🧠 | [Memory & RAG](https://jarvis-os-agent.vercel.app/documentation?section=memory) | Five-tier memory architecture |
-| 🔌 | [MCP Integration](https://jarvis-os-agent.vercel.app/documentation?section=mcp) | Add external tool servers live |
-| 📱 | [Android Bridge](https://jarvis-os-agent.vercel.app/documentation?section=android) | Termux + WebSocket setup |
-| 🖥️ | [Agent Panel](https://jarvis-os-agent.vercel.app/documentation?section=agent-panel) | ZMQ thought stream + HITL deep dive |
-| 🔄 | [Lifecycle & Shutdown](https://jarvis-os-agent.vercel.app/documentation?section=lifecycle-shutdown) | 14-step graceful shutdown |
-| 🛠️ | [Tools Reference](https://jarvis-os-agent.vercel.app/documentation?section=tools) | Every native tool documented |
-| ❓ | [Troubleshooting](https://jarvis-os-agent.vercel.app/documentation?section=troubleshooting) | Diagnostic decision tree |
+</details>
 
 ---
 
-## ⚙️ CLI Reference
+## Core Capabilities
 
-Run memory, login, and reset commands with JARVIS **stopped**.
-
-| Command | Action |
-|---|---|
-| `jarvis update` | Check for updates and upgrade to the latest release |
-| `jarvis update --check` | Check update status without applying changes |
-| `jarvis update --channel <stable\|edge\|pinned>` | Switch update release channel |
-| `jarvis update --rollback` | Roll back to the previous working version and restore backup |
-| `jarvis uninstall` | Run the complete system uninstaller |
-| `jarvis login --all` | Batch authenticate all integrations |
-| `jarvis logout --all` | Revoke every session |
-| `jarvis mcp list` | List MCP servers and live status |
-| `jarvis mcp add <name> <cmd/url> [args] [-e K=V]` | Add or update an MCP server (hot-reloads live) |
-| `jarvis mcp test <name>` | Test connection and list discovered tools |
-| `jarvis bot --activate` | Configure Telegram remote bot (JARVIS off) |
-| `jarvis bot --status` | Show live bot status |
-| `jarvis memory --clear` | Purge contextual memory (keeps sessions) |
-| `jarvis reset --hard` | Factory reset — wipes memory, vectors, sessions |
-| `jarvis --help` | Global help |
-
-Full CLI reference: [docs · CLI Commands →](https://jarvis-os-agent.vercel.app/documentation?section=cli)
+| Capability | How It Works |
+| :--- | :--- |
+| **Live Mid-Execution Correction** | Inject feedback while a multi-step plan is running. AgenticBrain revises the plan in-place and preserves completed work. |
+| **Mid-Task Clarification (`ask_user`)** | When critical parameters are missing, the loop pauses and opens a glassmorphic prompt instead of guessing or hallucinating. |
+| **Five-Tier Lifelong Memory + Hybrid RAG** | Combines rolling episodic history, a weighted semantic knowledge graph with temporal decay, BM25 + vector RAG with RRF fusion, TTL ephemeral state, and behavioral patterns — all on-device. |
+| **Dual-Engine Voice Pipeline** | On-device Azure Custom Keyword wake word with DSP conditioning and 5-gate acoustic verification, automatic Vosk fallback, Deepgram Nova-2 STT, and Sarvam TTS with word-level sync. Responds in any language. |
+| **MCP-Native Extensibility** | Connect to 18,000+ Model Context Protocol servers via `jarvis mcp add` or `Data/mcp_servers.json` with 2-second live hot-reload and native Windows `npx` resolution. |
+| **Real System & Cross-Device Control** | File CRUD with line-drift-free block edits, AST repo mapping, terminal execution, Set-of-Mark OpenCV GUI automation, Gmail, WhatsApp, Telegram remote bot, Google Calendar, and Termux Android bridge. |
+| **Four Native Desktop UIs** | PyQt5 overlays engineered for zero clutter: Agent Panel (ZMQ thought stream + HITL gates), Typing Popup (markdown + TTS sync), STT Popup (click-through waveform), and Input Popup (command + clarification). |
+| **Resilient Production Lifecycle** | 14-step graceful shutdown (~2.6s), `ServiceWatchdog` auto-recovery, 3-tier semantic router fallback, dual-provider LLM failover, and two-strike error recovery. |
 
 ---
 
-## 🔌 MCP Integration
+## Live Interface
 
-JARVIS supports the Model Context Protocol — Anthropic's open standard for connecting AI to external tools. Discovered tools appear in the Agentic Brain as `mcp__<server>__<tool>` and support live hot-reload with zero restarts.
+Real screenshots captured directly from the running Windows desktop interfaces.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://jarvis-os-agent.vercel.app/screenshots/ui/agent-panel-hero.png" alt="Jarvis OS Agent Panel streaming live autonomous reasoning steps and Human-in-the-Loop consent prompts over ZeroMQ on Windows" width="100%"/>
+      <br/>
+      <sub><b>Agent Panel</b> — Live ZMQ thought stream + HITL consent · <a href="https://jarvis-os-agent.vercel.app/documentation?section=agent-panel">Deep dive</a></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://jarvis-os-agent.vercel.app/screenshots/ui/typing-popup-hero.png" alt="Jarvis OS Agent Typing Popup rendering markdown responses, code previews, and synchronized speech output" width="100%"/>
+      <br/>
+      <sub><b>Typing Popup</b> — Markdown stream + async previews · <a href="https://jarvis-os-agent.vercel.app/documentation?section=typing-popup">Deep dive</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://jarvis-os-agent.vercel.app/screenshots/ui/stt-popup-hero.png" alt="Jarvis OS Agent STT Popup displaying real-time click-through voice waveform and speech transcription" width="100%"/>
+      <br/>
+      <sub><b>STT Popup</b> — Click-through voice waveform · <a href="https://jarvis-os-agent.vercel.app/documentation?section=stt-popup">Deep dive</a></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://jarvis-os-agent.vercel.app/screenshots/ui/input-popup-hero.png" alt="Jarvis OS Agent glassmorphic Input Popup triggered by Ctrl+Shift+J for commands and mid-task clarification" width="100%"/>
+      <br/>
+      <sub><b>Input Popup</b> — Dual-mode command + clarification · <a href="https://jarvis-os-agent.vercel.app/documentation?section=input-popup">Deep dive</a></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Architecture
+
+Jarvis OS Agent separates fast stateless interactions from deep stateful execution through a dual-brain design with fallbacks at every layer.
+
+```mermaid
+flowchart LR
+    subgraph Input["Input Surfaces"]
+        Voice["Voice Wake + STT"]
+        Hotkey["Ctrl+Shift+J Popup"]
+        Telegram["Telegram Remote Bot"]
+        Proactive["Proactive Listeners"]
+    end
+
+    Router["Hybrid Semantic Router<br/>3-Tier + Local Rule Fallback"]
+
+    subgraph Brains["Dual-Brain Core"]
+        Fast["FastBrain<br/>Stateless · <2s"]
+        Agentic["AgenticBrain<br/>Stateful · Live Correction"]
+    end
+
+    subgraph Runtime["Execution & Memory"]
+        Providers["LLM Abstraction<br/>Primary / Fallback / Local"]
+        Memory["5-Tier Memory + Hybrid RAG<br/>Graph · BM25 · Vector · TTL"]
+        Tools["Native Tools<br/>OS · Code · Comms · Vision · Android"]
+        MCP["MCP Manager<br/>stdio · HTTP · SSE (Hot-Reload)"]
+    end
+
+    UI["Desktop UI & Unified Portal<br/>ZMQ Agent Panel · Popups · HITL Gates"]
+
+    Input --> Router
+    Router -->|Simple| Fast
+    Router -->|Multi-Step| Agentic
+    Fast --> Providers
+    Agentic --> Providers
+    Fast <--> Memory
+    Agentic <--> Memory
+    Agentic --> Tools
+    Agentic --> MCP
+    Agentic <--> UI
+    Fast --> UI
+```
+
+Full subsystem diagram and data-flow breakdown: [docs · Architecture](https://jarvis-os-agent.vercel.app/documentation?section=architecture)
+
+---
+
+## Where Jarvis Fits
+
+If you want a polished, managed IDE coding copilot, use Claude Code or Cursor. If you want an open, hackable, cross-device Windows OS agent that runs on modest hardware and keeps your memory on your own disk, Jarvis OS Agent is built for that.
+
+| Capability | Jarvis OS Agent | Cloud IDE Agents | General Agent Frameworks |
+| :--- | :--- | :--- | :--- |
+| **Cost & Licensing** | Free, self-hosted (GPLv3) | Paid subscription | Free / paid tiers |
+| **4 GB RAM / CPU-only** | Verified on 2012 i5 laptop | Heavy / cloud-bound | Varies |
+| **Model-Agnostic & Local LLMs** | Any OpenAI-compat, Ollama, LM Studio | Vendor-locked | Partial |
+| **Live Mid-Execution Correction** | Interruptible in-place re-plan | Restart-based | Rarely supported |
+| **Lifelong On-Device Memory** | 5-tier weighted graph + hybrid RAG | Session-scoped | Limited / external DB |
+| **Voice + Android + Comms** | Native wake word, Termux, Gmail, WhatsApp, Telegram | No | Custom plugins required |
+| **MCP Tool Hot-Reload** | Native (stdio / HTTP / SSE) | Partial | Partial |
+| **Enterprise SLA** | Solo open-source project | Commercial vendor | Varies |
+
+---
+
+## Privacy and Security
+
+Giving an autonomous agent access to your operating system requires strict guardrails by default:
+
+- **Local-First Data Ownership:** Your semantic memory graph, behavioral patterns, conversation logs, and RAG index stay exclusively on your local disk.
+- **Zero-Cost Local Embeddings:** Memory and RAG run locally on CPU via `BAAI/bge-small-en-v1.5` — zero cloud embedding calls, quotas, or document leaks.
+- **Full Local LLM Option:** Point `PRIMARY_*` and `FALLBACK_*` to Ollama, LM Studio, or vLLM to run with zero external API calls.
+- **Encrypted Credentials:** Sensitive integration tokens are encrypted locally rather than stored as raw session artifacts.
+- **Human-in-the-Loop (HITL) Consent Gates:** Proactive and high-impact system or communication actions pause for explicit user approval.
+- **Zero Telemetry:** No analytics, no usage tracking, no hidden phone-home services.
+
+---
+
+## MCP Integration
+
+Connect any external Model Context Protocol server without restarting Jarvis OS Agent. Discovered tools are exposed automatically to AgenticBrain as `mcp__<server>__<tool>`.
 
 ```powershell
 jarvis mcp add github npx @modelcontextprotocol/server-github -e GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx
@@ -285,55 +278,84 @@ jarvis mcp add sqlite npx @modelcontextprotocol/server-sqlite C:/data/mydb.sqlit
 jarvis mcp add remote_docs https://example.com/mcp/sse -H Authorization="Bearer xxx"
 ```
 
-Or edit `Data/mcp_servers.json` directly — saved changes hot-reload within 2 seconds.
+You can also edit `Data/mcp_servers.json` directly — changes hot-reload within 2 seconds. MCP is completely opt-in and adds zero startup overhead when unconfigured.
 
-**Supported transports:** stdio (`command` + `args`), streamable HTTP (`url`), SSE (`url` + `transport: "sse"`).
-
-**Popular servers:** GitHub, Brave Search, SQLite, Postgres, Notion, Slack, Docker, Puppeteer, Fetch.
-
-MCP is **opt-in**. If `Data/mcp_servers.json` is missing or empty, JARVIS boots with zero overhead.
-
-Full MCP setup: [docs · MCP Servers →](https://jarvis-os-agent.vercel.app/documentation?section=mcp)
+Supported transports: `stdio`, streamable `HTTP`, and `SSE`. Full guide: [docs · MCP Servers](https://jarvis-os-agent.vercel.app/documentation?section=mcp).
 
 ---
 
-## 🤝 Contributing
+## CLI Reference
 
-Contributions are welcome — bug fixes, new providers, documentation, and tool integrations.
+Run memory, authentication, update, and reset commands while Jarvis OS Agent is stopped.
 
-1. Fork the repository
-2. Create a branch (`git checkout -b feature/MyFeature`)
-3. Commit (`git commit -m 'Add MyFeature'`)
-4. Push (`git push origin feature/MyFeature`)
-5. Open a Pull Request
+| Command | Action |
+| :--- | :--- |
+| `jarvis` | Launch Jarvis OS Agent |
+| `jarvis update` | Back up data and upgrade to the latest release |
+| `jarvis update --check` | Check for updates without modifying files |
+| `jarvis update --channel <stable\|edge\|pinned>` | Switch release channel |
+| `jarvis update --rollback` | Restore the previous working version and backup |
+| `jarvis uninstall` | Run the full system uninstaller with backup prompt |
+| `jarvis login --all` / `jarvis logout --all` | Authenticate or revoke all configured integrations |
+| `jarvis mcp list` / `add` / `test <name>` | Manage and test MCP tool servers live |
+| `jarvis bot --activate` / `--status` | Configure or inspect the Telegram remote bot |
+| `jarvis memory --clear` | Clear contextual memory while keeping active sessions |
+| `jarvis reset --hard` | Factory reset — wipes memory, vectors, and sessions |
+| `jarvis --help` | Display complete CLI help |
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the Contributor License Agreement and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before contributing.
-
-Look for the [`good first issue`](https://github.com/thekaifansari01/Jarvis-OS-Agent/labels/good%20first%20issue) label to get started.
-
----
-
-## 📄 License
-
-Distributed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) for the full text.
-
----
-
-## 👤 Author
-
-Built and maintained by **Kaif Ansari** ([@thekaifansari01](https://github.com/thekaifansari01)) — a self-taught developer pursuing a BCA. JARVIS is his open-source contribution to the autonomous agent space: a fully local, model-agnostic framework for building personal AI operating systems.
-
-**Connect:** [Twitter / X](https://twitter.com/thekaifansari01) · [GitHub](https://github.com/thekaifansari01) · [LinkedIn](https://linkedin.com/in/thekaifansari01) · [Instagram](https://instagram.com/thekaifansari01) · [Reddit](https://reddit.com/user/thekaifansari01) · [Discord](https://discord.com/users/thekaifansari01) · [Email](mailto:thekaifansari01@gmail.com)
+Full CLI reference: [docs · CLI Commands](https://jarvis-os-agent.vercel.app/documentation?section=cli)
 
 ---
 
-## 🌟 Support
+## Documentation
 
-If JARVIS helped you automate something real, star the repo — it helps more developers discover the project.
+Complete developer documentation with configuration walkthroughs, internals, and diagnostics:
+
+| Guide | Topic |
+| :--- | :--- |
+| [Quick Start](https://jarvis-os-agent.vercel.app/documentation?section=quick-start) | Get up and running in under 5 minutes |
+| [Environment](https://jarvis-os-agent.vercel.app/documentation?section=environment) | All `.env` variables, cloud providers, and local LLMs |
+| [Voice Setup](https://jarvis-os-agent.vercel.app/documentation?section=voice) | Azure Custom Keyword, Vosk fallback, Deepgram STT, Sarvam TTS |
+| [Memory & RAG](https://jarvis-os-agent.vercel.app/documentation?section=memory) | Five-tier memory internals and hybrid search tuning |
+| [MCP Servers](https://jarvis-os-agent.vercel.app/documentation?section=mcp) | Connecting external tools with 2-second hot-reload |
+| [Android Bridge](https://jarvis-os-agent.vercel.app/documentation?section=android) | Termux WebSocket setup over local Wi-Fi |
+| [Lifecycle & Shutdown](https://jarvis-os-agent.vercel.app/documentation?section=lifecycle-shutdown) | 14-step graceful shutdown and ServiceWatchdog recovery |
+| [Tools Reference](https://jarvis-os-agent.vercel.app/documentation?section=tools) | Complete catalog of built-in native tools |
+| [Troubleshooting](https://jarvis-os-agent.vercel.app/documentation?section=troubleshooting) | Diagnostic tree and common Windows fixes |
+
+---
+
+## Contributing
+
+Contributions are welcome — bug fixes, new tool integrations, provider adapters, tests, and documentation improvements.
+
+1. Fork the repository and create a feature branch (`git checkout -b feat/your-feature`).
+2. Follow the setup and coding guidelines in [CONTRIBUTING.md](CONTRIBUTING.md).
+3. Review our [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and open a Pull Request.
+
+Looking for a place to start? Check out open [`good first issue`](https://github.com/thekaifansari01/Jarvis-OS-Agent/labels/good%20first%20issue) tickets.
+
+---
+
+## License
+
+Distributed under the **GNU General Public License v3.0 (GPLv3)**. See [LICENSE](LICENSE) for the full text.
+
+---
+
+## Author
+
+Built and maintained by **Kaif Ansari** ([@thekaifansari01](https://github.com/thekaifansari01)). I started building Jarvis OS Agent on a 4 GB RAM laptop to prove that an autonomous, local-first AI operating system does not need cloud lock-in or expensive hardware.
+
+**Connect:** [GitHub](https://github.com/thekaifansari01) · [X / Twitter](https://twitter.com/thekaifansari01) · [LinkedIn](https://linkedin.com/in/thekaifansari01) · [Instagram](https://instagram.com/thekaifansari01) · [Reddit](https://reddit.com/user/thekaifansari01) · [Discord](https://discord.com/users/thekaifansari01) · [Email](mailto:kaif.ansari.global@gmail.com)
+
+---
+
+## Support
+
+If Jarvis OS Agent helped you automate real work, consider starring the repository so more developers can discover it.
 
 [![Star History Chart](https://api.star-history.com/svg?repos=thekaifansari01/Jarvis-OS-Agent&type=Date)](https://star-history.com/#thekaifansari01/Jarvis-OS-Agent&Date)
-
----
 
 <p align="center">
   <i>"Any sufficiently advanced technology is indistinguishable from magic." — Arthur C. Clarke</i>

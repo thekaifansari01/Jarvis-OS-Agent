@@ -1,192 +1,181 @@
-# 🤝 Contributing to Jarvis-OS-Agent
+# Contributing to Jarvis OS Agent
 
-First off, thank you for considering contributing to Jarvis-OS-Agent! 🚀  
-It's people like you that make open-source so special. Whether it's a bug report, feature suggestion, or a pull request, all contributions are welcome.
-
-We follow the **"Do the right thing"** principle — if it makes Jarvis faster, smarter, or easier to use, we want it.
+Thank you for considering contributing to **Jarvis OS Agent**. Whether you are reporting a bug, improving documentation, adding tests, or shipping a new tool or provider integration, your contributions help push open-source autonomous OS agents forward.
 
 ---
 
-## ⚖️ Contributor License Agreement (CLA) — **MUST READ**
+## Licensing
 
-By submitting any contribution (including but not limited to Pull Requests, Issues with code snippets, or patches) to this repository, **you explicitly agree to the following legal terms**:
-
-1. **Ownership & Authority:** You confirm that you are the original author of the code you are contributing, or you have the legal right to contribute it under these terms.
-
-2. **Copyright Assignment:** You hereby irrevocably assign and transfer to **Kaif Ansari (thekaifansari01)** all rights, title, and interest in and to your contribution, including all copyrights and intellectual property rights, for the full term of protection throughout the world.
-
-3. **Dual-Licensing Permission:** You acknowledge and agree that your contribution may be included in the Jarvis-OS-Agent project and that the project maintainer (Kaif Ansari) may distribute the project (including your contribution) under **any license of their choice**, including but not limited to:
-   - The existing **GNU General Public License v3.0 (GPLv3)** for the open-source community.
-   - A **Proprietary / Commercial License** sold to enterprises or individuals, without requiring any further permission, notification, or compensation to you.
-
-4. **Waiver of Moral Rights:** To the extent permitted by law, you waive any "moral rights" you may have in the contribution, ensuring the maintainer can modify or use it freely.
-
-5. **Irrevocability:** This agreement is **perpetual, worldwide, and irrevocable**. Once you submit the contribution, you cannot revoke this license or claim ownership over it.
-
-> ⚠️ **Legal Notice:** If you do not agree to these terms, please do not submit any code to this repository. By sending a Pull Request, you automatically accept this CLA.
+Jarvis OS Agent is licensed under the **GNU General Public License v3.0 (GPLv3)**. By submitting a Pull Request or patch to this repository, you agree that your contribution will be licensed under the same [GPLv3 License](LICENSE).
 
 ---
 
-## 📜 Code of Conduct
+## Code of Conduct
 
-By participating in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md). We expect all contributors to be respectful and inclusive.
+Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md). By opening an issue, discussion, or Pull Request, you agree to uphold a respectful, safe, and collaborative community.
 
 ---
 
-## 🛠️ What You Can Contribute
+## Ways to Contribute
 
-| Type | Description |
+| Area | Examples |
 | :--- | :--- |
-| 🐛 **Bug Fixes** | Found a crash? Fix it and send a PR. |
-| ✨ **New Features** | New provider (e.g., Anthropic Claude)? New tool (e.g., Spotify control)? Let's add it! |
-| 📚 **Documentation** | Typos, outdated README sections, or new examples. |
-| 🧪 **Tests** | Unit tests, integration tests, or test scenarios. |
-| 🎨 **UI/UX** | Agent panel styling, popup improvements, or new status indicators. |
+| **Bug Fixes** | Crash fixes, Windows path edge cases, service recovery bugs, or memory regressions |
+| **Features & Tools** | New OpenAI-compatible provider adapters, native OS tools, or MCP workflow improvements |
+| **Tests** | Unit tests, integration tests, and regression tests under `tests/` |
+| **UI / UX** | PyQt5 overlay polish, accessibility improvements, or Unified Portal enhancements |
+| **Documentation** | Fixing typos, clarifying setup steps, or adding real-world configuration examples |
+
+Before starting large architectural changes, open a GitHub Issue or Discussion to align on the design so your effort does not go to waste.
 
 ---
 
-## 🚀 Getting Started (Development Setup)
+## Development Setup
 
-Follow these steps to set up the project locally for development:
+Follow these steps to run Jarvis OS Agent locally for development on Windows 10/11:
 
-### 1. Fork & Clone
+### 1. Fork and Clone
+
+Fork the repository on GitHub, then clone your fork and add the upstream remote:
+
 ```powershell
-# Fork the repo on GitHub, then clone YOUR fork
-git clone https://github.com/thekaifansari01/Jarvis-OS-Agent.git
+git clone https://github.com/<your-username>/Jarvis-OS-Agent.git
 cd Jarvis-OS-Agent
+git remote add upstream https://github.com/thekaifansari01/Jarvis-OS-Agent.git
 ```
 
-### 2. Python Virtual Environment
+### 2. Create a Python Virtual Environment
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+pip install mcp
 ```
 
-### 3. Node.js Dependencies (for WhatsApp)
+### 3. Install Node.js Dependencies (Optional — WhatsApp Bridge)
+
+Skip this step if your changes do not touch WhatsApp integration:
+
 ```powershell
 cd tools/Messanger/whatsapp/BaileysServer
 npm install
-cd ../../../../  # Return to root
+cd ../../../..
 ```
 
-### 4. Environment Setup
+### 4. Configure Environment Variables
+
 ```powershell
-# Copy the example env file
 Copy-Item .env.example .env
-# Open .env and fill in your API keys (Groq, Gemini, etc.)
 ```
 
-### 5. Global CLI Registration (Optional for Testing)
+Open `.env` and populate at least one LLM provider key (or configure a local Ollama / LM Studio endpoint). Never commit `.env` or personal API keys.
+
+### 5. Register Global CLI (Optional)
+
+Run this once from the repository root with `.venv` active if you are testing CLI commands globally:
+
 ```powershell
-# Run this once to test the 'jarvis' command globally
 python SetupRegistry.py
 ```
 
 ---
 
-## 🧑‍💻 Coding Standards
+## Coding Standards
 
-We try to keep the code clean and consistent. Please follow these guidelines:
+Keep code clean, readable, and safe on Windows environments:
 
-- **Python:** Follow **[PEP 8](https://peps.python.org/pep-0008/)** . Use `snake_case` for functions/variables and `PascalCase` for classes.
-- **Line Length:** Keep lines to **88 characters** (we use Black/PEP 8 recommendations).
-- **Imports:** Group imports in the order: Standard Library → Third-Party → Local Modules.
-- **String Formatting:** Use f-strings over `%` or `.format()` where possible.
-- **No Emojis in Code:** Avoid emojis (`✅`, `❌`, `🔥`) inside `run_python_code` print statements. Use plain tags like `[SUCCESS]`, `[ERROR]` instead (Windows console compatibility).
-- **Windows Paths:** Always use forward slashes (`/`) in file paths. Use `os.path.abspath()` to resolve. Avoid raw backslashes (`\\`).
+- **Python Style:** Follow [PEP 8](https://peps.python.org/pep-0008/). Use `snake_case` for functions and variables, and `PascalCase` for classes.
+- **Line Length:** Target a maximum of **88 characters** per line.
+- **Import Order:** Group imports in three blocks: Standard Library, Third-Party Packages, and Local Modules.
+- **String Formatting:** Prefer f-strings over `%` formatting or `.format()`.
+- **Windows Console Compatibility:** Avoid Unicode emojis inside console `print()` or logger output. Use plain ASCII tags such as `[OK]`, `[WARN]`, and `[ERROR]` to prevent Windows terminal encoding crashes.
+- **Path Handling:** Use `pathlib.Path` or `os.path.abspath()` with forward slashes (`/`) instead of hardcoded raw Windows backslashes.
+- **Safety First:** Any tool that executes system commands, modifies user files, or sends external messages must respect validation checks and Human-in-the-Loop (HITL) boundaries.
 
 ---
 
-## 📝 Commit Message Guidelines
+## Commit Message Guidelines
 
-Write clear, meaningful commit messages so we know exactly what changed.
+Follow [Conventional Commits](https://www.conventionalcommits.org/):
 
-**Format:** `type(scope): Subject`
+Format: `type(scope): concise description`
 
-| Type | When to use |
+| Type | Purpose |
 | :--- | :--- |
-| `feat` | A new feature. |
-| `fix` | A bug fix. |
-| `docs` | Documentation changes. |
-| `style` | Code style (formatting, missing semicolons, etc). No logic change. |
-| `refactor` | Code rewrite without changing external behavior. |
-| `test` | Adding or fixing tests. |
-| `chore` | Build process, config changes, etc. |
+| `feat` | New feature or tool capability |
+| `fix` | Bug fix |
+| `docs` | Documentation or README updates |
+| `refactor` | Code restructuring without behavior changes |
+| `perf` | Performance or memory optimization |
+| `test` | Adding or updating tests |
+| `chore` | Maintenance, dependencies, or tooling updates |
 
-**Examples:**
-- `feat(tools): Add support for custom OpenAI provider`
-- `fix(agent): Resolve memory leak in LTM archiver`
-- `docs(readme): Update installation steps for Windows 11`
+Examples:
 
----
-
-## 🔀 Pull Request Process
-
-1. **Sync your fork:** Before starting, make sure your `main` branch is up to date.
-   ```powershell
-   git checkout main
-   git pull upstream main
-   ```
-
-2. **Create a feature branch:**
-   ```powershell
-   git checkout -b feature/your-awesome-feature
-   ```
-
-3. **Write your code.** Add tests if applicable.
-
-4. **Test your changes locally:**
-   ```powershell
-   # Run the agent in test mode to ensure nothing breaks
-   python main.py test_jarvis
-   ```
-
-5. **Commit your changes** (using the commit guidelines above).
-
-6. **Push to your fork:**
-   ```powershell
-   git push origin feature/your-awesome-feature
-   ```
-
-7. **Open a Pull Request** on the main repository:
-   - Provide a clear title and description.
-   - Link any related issues (e.g., `Closes #123`).
-   - Check the "Allow edits from maintainers" checkbox.
-
-### ✅ PR Checklist
-Before submitting, please ensure:
-- [ ] My code follows the style guidelines of this project.
-- [ ] I have performed a self-review of my own code.
-- [ ] I have commented my code, particularly in hard-to-understand areas.
-- [ ] I have made corresponding changes to the documentation (README, Wiki).
-- [ ] My changes generate no new warnings or errors.
-- [ ] I have tested my changes on **Windows 10/11** (Primary platform).
+- `feat(mcp): add timeout handling for remote SSE servers`
+- `fix(memory): prevent duplicate node insertion during graph decay`
+- `docs(readme): clarify manual installation prerequisites`
 
 ---
 
-## 🐛 Reporting Bugs
+## Pull Request Workflow
 
-Please use the **Bug Report template** when creating issues on GitHub. It helps us fix things much faster.
+1. Sync your local `main` branch with upstream:
 
-Make sure to include:
-- Your Windows version.
-- Python version.
-- The exact command you ran.
-- Relevant logs from `Data/jarvis.log` (Remember to redact API keys!).
+```powershell
+git checkout main
+git pull upstream main
+```
+
+2. Create a descriptive branch:
+
+```powershell
+git checkout -b feat/your-feature-name
+```
+
+3. Implement your changes and run the test suite:
+
+```powershell
+pytest
+```
+
+4. Commit your work using the commit guidelines above and push to your fork:
+
+```powershell
+git push origin feat/your-feature-name
+```
+
+5. Open a Pull Request against `thekaifansari01/Jarvis-OS-Agent`:
+   - Clearly explain **what** changed and **why**.
+   - Link related issues using `Closes #<issue-number>`.
+   - Attach screenshots or logs for UI or runtime behavior changes.
+   - Keep **Allow edits by maintainers** checked.
+
+### Pull Request Checklist
+
+- [ ] My code follows the project coding standards and Windows compatibility rules.
+- [ ] I ran `pytest` and verified existing and new tests pass.
+- [ ] I tested my changes on Windows 10/11.
+- [ ] I updated relevant documentation (`README.md` or docs references) if behavior or CLI options changed.
+- [ ] No secrets, `.env` files, or personal data are included in the diff.
 
 ---
 
-## 💬 Community & Support
+## Reporting Bugs
 
-- Use the **GitHub Discussions** tab for Q&A, ideas, or general queries.
-- For urgent issues, tag `@thekaifansari01` in your issue.
+Use the repository's **Bug Report** issue template and include:
+
+- Windows version (e.g., Windows 11 24H2) and Python version.
+- Exact steps or commands to reproduce the issue.
+- Expected vs. actual behavior.
+- Relevant redacted logs from `Data/jarvis.log` (remove all API keys, tokens, and personal identifiers).
 
 ---
 
-## 🎉 Final Thank You
+## Community and Contact
 
-Every contribution, no matter how small, makes a difference. You're not just writing code — you're helping build the future of open-source AI agents.
-
-**Let's build something legendary together!** ☕️🚀
+- Use **GitHub Discussions** for feature ideas, architecture questions, and general help.
+- Use **GitHub Issues** for reproducible bugs and tracked enhancements.
+- For private maintainer inquiries, reach out via email at [kaif.ansari.global@gmail.com](mailto:kaif.ansari.global@gmail.com).
