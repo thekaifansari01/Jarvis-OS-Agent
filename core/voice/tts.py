@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import wave
 import asyncio
 import threading
 import queue
@@ -18,31 +19,6 @@ import pygame
 load_dotenv()
 
 from core.logger.logger import logger
-
-_audio_output_available = False
-
-
-def _ensure_mixer_ready() -> bool:
-    global _audio_output_available
-    try:
-        if pygame.mixer.get_init() is not None:
-            _audio_output_available = True
-            return True
-        pygame.mixer.init(frequency=24000, buffer=2048)
-        _audio_output_available = True
-        return True
-    except Exception as e:
-        _audio_output_available = False
-        logger.error(f"Audio init failed: {e}. Running in text-only mode.")
-        return False
-
-
-if _ensure_mixer_ready():
-    logger.info("Audio output enabled")
-
-TTS_API_KEY = os.getenv("TTS_API_KEY")
-TTS_ENDPOINT = os.getenv("TTS_ENDPOINT")
-
 from core.brain.config import EDGE_TTS_VOICE
 
 try:
@@ -54,18 +30,30 @@ except ImportError:
     logger.warning("Edge-TTS not available")
 
 _state_lock = threading.RLock()
+_mixer_lock = threading.RLock()
+_file_lock = threading.Lock()
+_speak_lock = threading.Lock()
 _cache_lock = threading.Lock()
+_watcher_lock = threading.Lock()
+
+_audio_output_available = False
+_sound_supports_mp3 = True
 _stop_playback = False
 is_speaking = False
 _tts_limit_reached = False
 _sarvam_cooldown_until = 0.0
 _sarvam_consecutive_failures = 0
 _speech_gen_id = 0
-_audio_queue = queue.Queue()
+_active_cancel_event = None
+_active_queue = None
 _start_time = 0.0
 _last_spoken_text = ""
 _tts_command_watcher_running = False
+_tts_command_watcher_started = False
 _last_sentence_id = 0
+
+TTS_API_KEY = os.getenv("TTS_API_KEY")
+TTS_ENDPOINT = os.getenv("TTS_ENDPOINT")
 
 TTS_STATUS_FILE = "Data/tts_status.json"
 TTS_COMMAND_FILE = "Data/tts_command.json"
@@ -113,7 +101,7 @@ TECH_PRONUNCIATION_RULES = [
     (re.compile(r'(?<=\w)\.csv\b', re.IGNORECASE), ' dot C S V'),
     (re.compile(r'(?<=\w)\.table\b', re.IGNORECASE), ' dot table'),
     (re.compile(r'\b(\d+(?:\.\d+)?)\s*ms\b'), r'\1 milliseconds'),
-    (re.compile(r'\b(\d+(?:\.\d+)?)\s*s\b'), r'\1 seconds'),
+    (re.compile(r'\b(?!(?:19|20)\d{2}s\b)(\d+(?:\.\d+)?)\s*s\b'), r'\1 seconds'),
     (re.compile(r'\b(\d+(?:\.\d+)?)\s*GB\b', re.IGNORECASE), r'\1 G B'),
     (re.compile(r'\b(\d+(?:\.\d+)?)\s*MB\b', re.IGNORECASE), r'\1 M B'),
     (re.compile(r'\b(\d+(?:\.\d+)?)\s*KB\b', re.IGNORECASE), r'\1 K B'),
@@ -122,10 +110,75 @@ TECH_PRONUNCIATION_RULES = [
 SPEAKABLE_CHAR_RE = re.compile(r'[A-Za-z0-9\u0900-\u097F]')
 
 
+def _ensure_mixer_ready() -> bool:
+    global _audio_output_available
+    with _mixer_lock:
+        try:
+            if pygame.mixer.get_init() is not None:
+                _audio_output_available = True
+                return True
+            pygame.mixer.init(frequency=24000, buffer=2048)
+            _audio_output_available = True
+            return True
+        except Exception as e:
+            _audio_output_available = False
+            logger.error(f"Audio init failed: {e}. Running in text-only mode.")
+            return False
+
+
+def _reinit_mixer() -> bool:
+    global _audio_output_available
+    with _mixer_lock:
+        try:
+            pygame.mixer.quit()
+        except Exception:
+            pass
+        _audio_output_available = False
+        return _ensure_mixer_ready()
+
+
+def _stop_mixer_playback():
+    with _mixer_lock:
+        if not _audio_output_available or pygame.mixer.get_init() is None:
+            return
+        try:
+            pygame.mixer.stop()
+        except Exception:
+            pass
+        try:
+            pygame.mixer.music.stop()
+        except Exception:
+            pass
+
+
 def _has_speakable_content(text: str) -> bool:
     if not text:
         return False
     return bool(SPEAKABLE_CHAR_RE.search(text))
+
+
+def _atomic_write_json(path: str, payload: dict):
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.015)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
 
 
 def _load_quota_state():
@@ -144,14 +197,11 @@ def _load_quota_state():
 
 
 def _save_quota_state(cooldown_until: float):
-    try:
-        os.makedirs("Data", exist_ok=True)
-        tmp_path = TTS_QUOTA_STATE_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump({"cooldown_until": float(cooldown_until), "ts": time.time()}, f)
-        os.replace(tmp_path, TTS_QUOTA_STATE_FILE)
-    except Exception:
-        pass
+    with _file_lock:
+        _atomic_write_json(
+            TTS_QUOTA_STATE_FILE,
+            {"cooldown_until": float(cooldown_until), "ts": time.time()}
+        )
 
 
 def _set_sarvam_cooldown(duration_seconds: float):
@@ -180,9 +230,18 @@ def _is_sarvam_available() -> bool:
         return True
 
 
-def _is_canceled(gen_id: int) -> bool:
+def _is_canceled(gen_id: int, cancel_event: threading.Event = None) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return True
     with _state_lock:
         return bool(_stop_playback or gen_id != _speech_gen_id)
+
+
+def _next_sentence_id() -> int:
+    global _last_sentence_id
+    with _state_lock:
+        _last_sentence_id += 1
+        return _last_sentence_id
 
 
 def _create_http_session() -> requests.Session:
@@ -254,9 +313,10 @@ def _compute_weighted_word_timings(sentence: str, duration: float) -> list:
     return timings
 
 
-def _write_word_sync(sentence_id, sentence, audio_start_ts, duration, words):
-    try:
-        os.makedirs("Data", exist_ok=True)
+def _write_word_sync(sentence_id, sentence, audio_start_ts, duration, words, gen_id=None, cancel_event=None):
+    with _file_lock:
+        if gen_id is not None and _is_canceled(gen_id, cancel_event):
+            return
         payload = {
             "active": True,
             "sentence_id": int(sentence_id),
@@ -266,41 +326,24 @@ def _write_word_sync(sentence_id, sentence, audio_start_ts, duration, words):
             "words": words,
             "ts": time.time()
         }
-        tmp_path = TTS_WORD_SYNC_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp_path, TTS_WORD_SYNC_FILE)
-    except Exception:
-        pass
+        _atomic_write_json(TTS_WORD_SYNC_FILE, payload)
 
 
 def _clear_word_sync():
-    try:
-        os.makedirs("Data", exist_ok=True)
+    with _file_lock:
         payload = {"active": False, "ts": time.time()}
-        tmp_path = TTS_WORD_SYNC_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp_path, TTS_WORD_SYNC_FILE)
-    except Exception:
-        pass
+        _atomic_write_json(TTS_WORD_SYNC_FILE, payload)
 
 
 def _write_tts_state():
-    try:
-        os.makedirs("Data", exist_ok=True)
+    with _file_lock:
         with _state_lock:
             payload = {
                 "speaking": bool(is_speaking),
                 "text": _last_spoken_text,
                 "ts": time.time()
             }
-        tmp_path = TTS_STATUS_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp_path, TTS_STATUS_FILE)
-    except Exception:
-        pass
+        _atomic_write_json(TTS_STATUS_FILE, payload)
 
 
 def respeak_last():
@@ -318,7 +361,7 @@ def is_currently_speaking():
 def _tts_command_watcher_loop():
     global _tts_command_watcher_running
     _tts_command_watcher_running = True
-    processing_file = TTS_COMMAND_FILE + ".processing"
+    processing_file = f"{TTS_COMMAND_FILE}.{os.getpid()}.processing"
     while _tts_command_watcher_running:
         try:
             if os.path.exists(processing_file):
@@ -354,13 +397,26 @@ def _tts_command_watcher_loop():
                         if action == "stop":
                             with _state_lock:
                                 current_start = _start_time
-                            if cmd_ts <= 0.0 or current_start <= 0.0 or cmd_ts >= (current_start - 0.05):
+                            if cmd_ts <= 0.0 or current_start <= 0.0 or cmd_ts >= current_start:
                                 stop_speaking()
                         elif action == "respeak":
                             respeak_last()
         except Exception:
             pass
         time.sleep(0.10)
+
+
+def _start_command_watcher():
+    global _tts_command_watcher_started
+    with _watcher_lock:
+        if _tts_command_watcher_started:
+            return
+        _tts_command_watcher_started = True
+        threading.Thread(
+            target=_tts_command_watcher_loop,
+            daemon=True,
+            name="TTSCommandWatcher"
+        ).start()
 
 
 def _strip_bracketed_text(text: str) -> str:
@@ -382,7 +438,7 @@ def clean_text_for_speech(text: str) -> str:
         text = re.sub(r'```.*?```', ' code ', text, flags=re.DOTALL)
         text = re.sub(r'`([^`]*)`', r'\1', text)
         text = re.sub(r'!\[.*?\]\(.*?\)', ' ', text)
-        text = re.sub(r'\[([^\]]*)\]\((?:https?\vert{}file\vert{}imgpreview\vert{}preview)://[^)]*\)', r'\1', text, flags=re.IGNORECASE)
+        text = re.sub(r'\[([^\]]*)\]\((?:https?|file|imgpreview|preview)://[^)]*\)', r'\1', text, flags=re.IGNORECASE)
         text = _strip_bracketed_text(text)
         text = re.sub(r'http[s]?://\S+', ' link ', text)
 
@@ -393,7 +449,10 @@ def clean_text_for_speech(text: str) -> str:
         text = re.sub(r'^[\*\-\+]\s+', '', text, flags=re.MULTILINE)
         text = re.sub(r'^\d+\.\s+', '', text, flags=re.MULTILINE)
         text = re.sub(r'^\s*>\s*', '', text, flags=re.MULTILINE)
-        text = re.sub(r'(\*\*|\*|__|_|~~)', '', text)
+        text = re.sub(r'(\*\*|~~)', '', text)
+        text = re.sub(r'(?<!\w)__|__(?!\w)', '', text)
+        text = re.sub(r'(?<=\w)_+(?=\w)', ' ', text)
+        text = re.sub(r'[\*_]', '', text)
         text = re.sub(r'\|', ' ', text)
         text = EMOJI_PATTERN.sub(' ', text)
         text = re.sub(r'[\u200B-\u200F\u202A-\u202E\uFEFF]', '', text)
@@ -402,8 +461,14 @@ def clean_text_for_speech(text: str) -> str:
         text = re.sub(r'[!?]{2,}', lambda m: m.group()[0], text)
         text = re.sub(r'[,;:]{2,}', ',', text)
         text = re.sub(r'\(\s*\)', '', text)
-        text = re.sub(r'\s+', ' ', text).strip()
-        return text if _has_speakable_content(text) else ""
+
+        lines = []
+        for line in text.splitlines():
+            line = re.sub(r'[ \t]+', ' ', line).strip()
+            if _has_speakable_content(line):
+                lines.append(line)
+        cleaned = "\n".join(lines)
+        return cleaned if _has_speakable_content(cleaned) else ""
     except Exception as e:
         logger.error(f"Text cleaning error: {e}")
         return text.strip()
@@ -484,42 +549,27 @@ def smart_split_into_sentences(text: str) -> list:
         return _split_by_word_boundary(text, 180)
 
 
-def _drain_audio_queue():
-    cleared = 0
-    while True:
-        try:
-            _audio_queue.get_nowait()
-            _audio_queue.task_done()
-            cleared += 1
-        except queue.Empty:
-            break
-        except ValueError:
-            break
-    return cleared
-
-
 def stop_speaking():
-    global _stop_playback, is_speaking, _speech_gen_id
+    global _stop_playback, is_speaking, _speech_gen_id, _active_cancel_event, _active_queue
     logger.debug("Stopping TTS playback")
     with _state_lock:
         _speech_gen_id += 1
         _stop_playback = True
         is_speaking = False
+        prev_event = _active_cancel_event
+        prev_queue = _active_queue
+        _active_cancel_event = None
+        _active_queue = None
 
-    if _audio_output_available:
+    if prev_event is not None:
+        prev_event.set()
+    if prev_queue is not None:
         try:
-            pygame.mixer.stop()
+            prev_queue.put_nowait((0, None, "", None))
         except Exception:
             pass
-        try:
-            pygame.mixer.music.stop()
-        except Exception:
-            pass
 
-    cleared = _drain_audio_queue()
-    if cleared:
-        logger.debug(f"Cleared {cleared} queued audio chunks")
-
+    _stop_mixer_playback()
     _write_tts_state()
     _clear_word_sync()
 
@@ -535,9 +585,9 @@ def _try_repair_edge_clock_skew(err: Exception) -> bool:
     return False
 
 
-async def _fetch_edge_tts_fallback(sentence: str, gen_id: int) -> tuple:
+async def _fetch_edge_tts_fallback(sentence: str, gen_id: int, cancel_event: threading.Event) -> tuple:
     clean_sentence = _strip_bracketed_text(sentence).strip()
-    if not _has_speakable_content(clean_sentence):
+    if not _has_speakable_content(clean_sentence) or _is_canceled(gen_id, cancel_event):
         return b"", None, False
 
     cache_key = clean_sentence.lower().strip()
@@ -548,7 +598,7 @@ async def _fetch_edge_tts_fallback(sentence: str, gen_id: int) -> tuple:
 
     saw_403 = False
     for attempt in range(2):
-        if _is_canceled(gen_id):
+        if _is_canceled(gen_id, cancel_event):
             return b"", None, False
 
         try:
@@ -560,7 +610,7 @@ async def _fetch_edge_tts_fallback(sentence: str, gen_id: int) -> tuple:
 
             async def _collect_stream():
                 async for chunk in communicate.stream():
-                    if _is_canceled(gen_id):
+                    if _is_canceled(gen_id, cancel_event):
                         return False
                     chunk_type = chunk.get("type")
                     if chunk_type == "audio":
@@ -578,7 +628,7 @@ async def _fetch_edge_tts_fallback(sentence: str, gen_id: int) -> tuple:
                 return True
 
             completed = await asyncio.wait_for(_collect_stream(), timeout=_EDGE_STREAM_TIMEOUT)
-            if not completed or _is_canceled(gen_id):
+            if not completed or _is_canceled(gen_id, cancel_event):
                 return b"", None, False
 
             result = bytes(audio_bytes)
@@ -588,14 +638,16 @@ async def _fetch_edge_tts_fallback(sentence: str, gen_id: int) -> tuple:
                     _put_cached_edge_timings(cache_key, word_timings)
                 return result, (word_timings if word_timings else None), False
         except Exception as e:
+            if _is_canceled(gen_id, cancel_event):
+                return b"", None, False
             err_str = str(e)
             if "403" in err_str:
                 saw_403 = True
-                if attempt == 0 and _try_repair_edge_clock_skew(e) and not _is_canceled(gen_id):
+                if attempt == 0 and _try_repair_edge_clock_skew(e) and not _is_canceled(gen_id, cancel_event):
                     continue
                 logger.warning("Edge-TTS returned 403 (blocked/clock-skew) — switching to Google TTS fallback")
                 break
-            if attempt == 0 and not _is_canceled(gen_id):
+            if attempt == 0 and not _is_canceled(gen_id, cancel_event):
                 await asyncio.sleep(0.15)
                 continue
             logger.error(f"Edge-TTS failed: {e}")
@@ -603,21 +655,21 @@ async def _fetch_edge_tts_fallback(sentence: str, gen_id: int) -> tuple:
     return b"", None, saw_403
 
 
-def _fetch_google_tts_fallback(http_session: requests.Session, sentence: str, gen_id: int) -> bytes:
+def _fetch_google_tts_fallback(http_session: requests.Session, sentence: str, gen_id: int, cancel_event: threading.Event) -> list:
     clean_sentence = _strip_bracketed_text(sentence).strip()
-    if not _has_speakable_content(clean_sentence) or _is_canceled(gen_id):
-        return b""
+    if not _has_speakable_content(clean_sentence) or _is_canceled(gen_id, cancel_event):
+        return []
 
-    cached = _get_cached_audio("gtts", clean_sentence)
-    if cached:
-        return cached
-
+    sub_chunks = _split_by_word_boundary(clean_sentence, 160)
+    results = []
     try:
-        sub_chunks = _split_by_word_boundary(clean_sentence, 160)
-        combined = bytearray()
         for part in sub_chunks:
-            if _is_canceled(gen_id):
-                return b""
+            if _is_canceled(gen_id, cancel_event):
+                return []
+            cached = _get_cached_audio("gtts", part)
+            if cached:
+                results.append((part, cached))
+                continue
             resp = http_session.get(
                 "https://translate.googleapis.com/translate_tts",
                 params={
@@ -634,22 +686,28 @@ def _fetch_google_tts_fallback(http_session: requests.Session, sentence: str, ge
                 },
                 timeout=(2.5, 5.0),
             )
+            if _is_canceled(gen_id, cancel_event):
+                return []
             if resp.status_code == 200 and resp.content and len(resp.content) >= 100:
-                combined.extend(resp.content)
+                audio = resp.content
+                _put_cached_audio("gtts", part, audio)
+                results.append((part, audio))
             else:
-                return b""
-
-        result = bytes(combined)
-        if result and len(result) >= 100:
-            _put_cached_audio("gtts", clean_sentence, result)
-            return result
+                return []
+        return results
     except Exception as e:
-        logger.error(f"Google TTS fallback failed: {e}")
+        if not _is_canceled(gen_id, cancel_event):
+            logger.error(f"Google TTS fallback failed: {e}")
+        return []
 
-    return b""
 
-
-def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Event):
+def _producer_thread(
+    sentences: list,
+    gen_id: int,
+    utterance_queue: queue.Queue,
+    cancel_event: threading.Event,
+    producer_done: threading.Event
+):
     global _sarvam_consecutive_failures
 
     sarvam_count = 0
@@ -664,7 +722,7 @@ def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Even
 
     try:
         for raw_sentence in sentences:
-            if _is_canceled(gen_id):
+            if _is_canceled(gen_id, cancel_event):
                 break
 
             sentence = _strip_bracketed_text(raw_sentence).strip()
@@ -697,6 +755,9 @@ def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Even
                             timeout=(2.5, 6.5)
                         )
 
+                        if _is_canceled(gen_id, cancel_event):
+                            break
+
                         if response.status_code == 200:
                             body = response.json()
                             audios = body.get("audios")
@@ -710,35 +771,48 @@ def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Even
                                     with _state_lock:
                                         _sarvam_consecutive_failures = 0
                             if not audio_data:
-                                sarvam_failed_in_session = True
-                                _set_sarvam_cooldown(_SARVAM_COOLDOWN_SECONDS)
-                                logger.warning(
-                                    "Sarvam returned 200 without valid audio — switching to fallback for 15m"
-                                )
+                                with _state_lock:
+                                    _sarvam_consecutive_failures += 1
+                                    consec = _sarvam_consecutive_failures
+                                if consec >= 2:
+                                    sarvam_failed_in_session = True
+                                    _set_sarvam_cooldown(_SARVAM_TRANSIENT_COOLDOWN_SECONDS)
+                                    logger.warning(
+                                        "Sarvam returned 200 without valid audio repeatedly — switching to fallback for 2m"
+                                    )
+                                else:
+                                    logger.warning(
+                                        "Sarvam returned 200 without valid audio — falling back for this chunk"
+                                    )
                         else:
-                            sarvam_failed_in_session = True
                             body_lower = ""
                             try:
                                 body_lower = response.text.lower()
                             except Exception:
                                 pass
 
-                            quota_keywords = (
-                                "limit", "quota", "exceed", "expired",
+                            quota_phrases = (
+                                "rate limit", "quota", "exceed", "expired",
                                 "unauthorized", "subscription", "insufficient",
-                                "credits", "forbidden", "payment", "rate"
+                                "credits", "forbidden", "payment"
                             )
                             is_quota_or_auth = (
                                 response.status_code in (401, 402, 403, 429)
-                                or any(kw in body_lower for kw in quota_keywords)
+                                or any(kw in body_lower for kw in quota_phrases)
                             )
 
                             if is_quota_or_auth:
+                                sarvam_failed_in_session = True
                                 _set_sarvam_cooldown(_SARVAM_COOLDOWN_SECONDS)
                                 logger.warning(
                                     f"Sarvam quota/auth error {response.status_code} — switching to fallback for 15m"
                                 )
+                            elif response.status_code == 400:
+                                logger.warning(
+                                    "Sarvam TTS validation error 400 — falling back for this chunk"
+                                )
                             else:
+                                sarvam_failed_in_session = True
                                 with _state_lock:
                                     _sarvam_consecutive_failures += 1
                                     consec = _sarvam_consecutive_failures
@@ -752,11 +826,15 @@ def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Even
                                         f"Sarvam TTS error {response.status_code} — falling back"
                                     )
                     except requests.exceptions.Timeout as e:
+                        if _is_canceled(gen_id, cancel_event):
+                            break
                         sarvam_timeouts_in_session += 1
                         if sarvam_timeouts_in_session >= 2:
                             sarvam_failed_in_session = True
                         logger.warning(f"Sarvam TTS timeout ({e}) — falling back for this chunk")
                     except Exception as e:
+                        if _is_canceled(gen_id, cancel_event):
+                            break
                         sarvam_failed_in_session = True
                         with _state_lock:
                             _sarvam_consecutive_failures += 1
@@ -771,33 +849,40 @@ def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Even
                 not audio_data
                 and EDGE_TTS_AVAILABLE
                 and not edge_blocked_in_session
-                and not _is_canceled(gen_id)
+                and not _is_canceled(gen_id, cancel_event)
             ):
                 try:
                     if edge_loop is None:
                         edge_loop = asyncio.new_event_loop()
                     audio_data, word_timings, saw_403 = edge_loop.run_until_complete(
-                        _fetch_edge_tts_fallback(sentence, gen_id)
+                        _fetch_edge_tts_fallback(sentence, gen_id, cancel_event)
                     )
                     if saw_403:
                         edge_blocked_in_session = True
                     if audio_data:
                         edge_count += 1
                 except Exception as e:
-                    logger.error(f"Edge-TTS execution failed: {e}")
+                    if not _is_canceled(gen_id, cancel_event):
+                        logger.error(f"Edge-TTS execution failed: {e}")
                     audio_data = None
                     word_timings = None
 
-            if not audio_data and not _is_canceled(gen_id):
-                audio_data = _fetch_google_tts_fallback(http_session, sentence, gen_id)
-                if audio_data:
+            if not audio_data and not _is_canceled(gen_id, cancel_event):
+                gtts_parts = _fetch_google_tts_fallback(http_session, sentence, gen_id, cancel_event)
+                if gtts_parts:
                     gtts_count += 1
+                    for part_text, part_audio in gtts_parts:
+                        if _is_canceled(gen_id, cancel_event):
+                            break
+                        if part_audio and len(part_audio) >= 100:
+                            utterance_queue.put((gen_id, part_audio, part_text, None))
+                    continue
 
-            if _is_canceled(gen_id):
+            if _is_canceled(gen_id, cancel_event):
                 break
 
             if audio_data and len(audio_data) >= 100:
-                _audio_queue.put((gen_id, audio_data, sentence, word_timings))
+                utterance_queue.put((gen_id, audio_data, sentence, word_timings))
             else:
                 failed_count += 1
 
@@ -806,20 +891,52 @@ def _producer_thread(sentences: list, gen_id: int, producer_done: threading.Even
         )
     finally:
         producer_done.set()
-        if not _is_canceled(gen_id):
-            try:
-                _audio_queue.put((gen_id, None, "", None), timeout=2.0)
-            except Exception:
-                pass
+        try:
+            utterance_queue.put_nowait((gen_id, None, "", None))
+        except Exception:
+            pass
         try:
             http_session.close()
         except Exception:
             pass
         if edge_loop is not None:
             try:
+                pending = asyncio.all_tasks(edge_loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    edge_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                edge_loop.run_until_complete(edge_loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            try:
                 edge_loop.close()
             except Exception:
                 pass
+
+
+def _detect_audio_format(chunk: bytes) -> str:
+    if not chunk or len(chunk) < 4:
+        return ""
+    if chunk[:4] == b"RIFF" and len(chunk) >= 12 and chunk[8:12] == b"WAVE":
+        return "wav"
+    if chunk[:4] == b"OggS":
+        return "ogg"
+    if chunk[:3] == b"ID3" or (chunk[0] == 0xFF and (chunk[1] & 0xE0) == 0xE0):
+        return "mp3"
+    return ""
+
+
+def _get_wav_duration(chunk: bytes) -> float:
+    try:
+        with wave.open(BytesIO(chunk), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            if rate > 0 and frames > 0:
+                return frames / float(rate)
+    except Exception:
+        pass
+    return 0.0
 
 
 def _estimate_duration(chunk: bytes, word_timings: list, sentence: str) -> float:
@@ -831,34 +948,49 @@ def _estimate_duration(chunk: bytes, word_timings: list, sentence: str) -> float
         except Exception:
             pass
     if chunk:
-        est = len(chunk) / 6000.0
-        if est > 0.15:
-            return est
+        if _detect_audio_format(chunk) == "wav":
+            wav_dur = _get_wav_duration(chunk)
+            if wav_dur > 0.05:
+                return wav_dur
+        else:
+            est = len(chunk) / 6000.0
+            if est > 0.15:
+                return est
     words = len(sentence.split()) if sentence else 1
     return max(0.4, words * 0.32)
 
 
-def _play_chunk_on_mixer(chunk: bytes, sentence: str, word_timings: list, gen_id: int, clock) -> bool:
-    global _last_sentence_id
+def _play_chunk_on_mixer(
+    chunk: bytes,
+    sentence: str,
+    word_timings: list,
+    gen_id: int,
+    cancel_event: threading.Event,
+    clock
+) -> bool:
+    global _sound_supports_mp3
+
+    if _is_canceled(gen_id, cancel_event):
+        return False
 
     if not _ensure_mixer_ready():
         return False
 
+    audio_fmt = _detect_audio_format(chunk)
     sound = None
-    try:
-        sound = pygame.mixer.Sound(BytesIO(chunk))
-    except Exception:
-        try:
-            pygame.mixer.quit()
-        except Exception:
-            pass
-        if _ensure_mixer_ready():
+
+    if audio_fmt != "mp3" or _sound_supports_mp3:
+        with _mixer_lock:
+            if _is_canceled(gen_id, cancel_event):
+                return False
             try:
                 sound = pygame.mixer.Sound(BytesIO(chunk))
             except Exception:
                 sound = None
+                if audio_fmt == "mp3":
+                    _sound_supports_mp3 = False
 
-    if _is_canceled(gen_id):
+    if _is_canceled(gen_id, cancel_event):
         return False
 
     if sound is not None:
@@ -874,62 +1006,129 @@ def _play_chunk_on_mixer(chunk: bytes, sentence: str, word_timings: list, gen_id
             word_timings = _compute_weighted_word_timings(sentence, duration)
 
         try:
-            channel = sound.play()
-            audio_start = time.time()
+            with _mixer_lock:
+                if _is_canceled(gen_id, cancel_event):
+                    return False
+                channel = sound.play()
+                if channel is None:
+                    pygame.mixer.stop()
+                    channel = sound.play()
+                if channel is None:
+                    raise RuntimeError("No free mixer channel")
+                audio_start = time.time()
 
             if word_timings and sentence:
-                _last_sentence_id += 1
-                _write_word_sync(_last_sentence_id, sentence, audio_start, duration, word_timings)
+                _write_word_sync(
+                    _next_sentence_id(),
+                    sentence,
+                    audio_start,
+                    duration,
+                    word_timings,
+                    gen_id,
+                    cancel_event
+                )
 
-            while (channel.get_busy() if channel is not None else pygame.mixer.get_busy()):
-                if _is_canceled(gen_id):
-                    pygame.mixer.stop()
+            while True:
+                if _is_canceled(gen_id, cancel_event):
+                    _stop_mixer_playback()
                     return False
+                with _mixer_lock:
+                    if not _audio_output_available or pygame.mixer.get_init() is None:
+                        busy = False
+                    else:
+                        try:
+                            busy = bool(channel.get_busy())
+                        except Exception:
+                            busy = False
+                if not busy:
+                    break
                 clock.tick(60)
             return True
         except Exception as e:
             logger.warning(f"Sound.play fallback to music stream: {e}")
 
-    try:
-        duration = _estimate_duration(chunk, word_timings, sentence)
-        if not word_timings and duration > 0 and sentence:
-            word_timings = _compute_weighted_word_timings(sentence, duration)
+    for attempt in range(2):
+        if _is_canceled(gen_id, cancel_event):
+            return False
+        try:
+            duration = _estimate_duration(chunk, word_timings, sentence)
+            if not word_timings and duration > 0 and sentence:
+                word_timings = _compute_weighted_word_timings(sentence, duration)
 
-        pygame.mixer.music.load(BytesIO(chunk))
-        pygame.mixer.music.play()
-        audio_start = time.time()
+            with _mixer_lock:
+                if _is_canceled(gen_id, cancel_event):
+                    return False
+                buf = BytesIO(chunk)
+                if audio_fmt:
+                    try:
+                        pygame.mixer.music.load(buf, audio_fmt)
+                    except TypeError:
+                        buf.seek(0)
+                        pygame.mixer.music.load(buf)
+                else:
+                    pygame.mixer.music.load(buf)
+                pygame.mixer.music.play()
+                audio_start = time.time()
 
-        if word_timings and sentence:
-            _last_sentence_id += 1
-            _write_word_sync(_last_sentence_id, sentence, audio_start, duration, word_timings)
+            if word_timings and sentence:
+                _write_word_sync(
+                    _next_sentence_id(),
+                    sentence,
+                    audio_start,
+                    duration,
+                    word_timings,
+                    gen_id,
+                    cancel_event
+                )
 
-        while pygame.mixer.music.get_busy():
-            if _is_canceled(gen_id):
-                pygame.mixer.music.stop()
-                return False
-            clock.tick(60)
-        return True
-    except Exception as e:
-        logger.error(f"Audio playback failed completely: {e}")
-        return False
+            while True:
+                if _is_canceled(gen_id, cancel_event):
+                    _stop_mixer_playback()
+                    return False
+                with _mixer_lock:
+                    if not _audio_output_available or pygame.mixer.get_init() is None:
+                        busy = False
+                    else:
+                        try:
+                            busy = bool(pygame.mixer.music.get_busy())
+                        except Exception:
+                            busy = False
+                if not busy:
+                    break
+                clock.tick(60)
+            return True
+        except Exception as e:
+            if attempt == 0 and not _is_canceled(gen_id, cancel_event):
+                _reinit_mixer()
+                continue
+            logger.error(f"Audio playback failed completely: {e}")
+            return False
+
+    return False
 
 
-def _consumer_thread(gen_id: int, producer_done: threading.Event):
+def _consumer_thread(
+    gen_id: int,
+    utterance_queue: queue.Queue,
+    cancel_event: threading.Event,
+    producer_done: threading.Event
+):
     first_chunk = True
     clock = pygame.time.Clock()
     last_activity_ts = time.time()
 
-    while not _is_canceled(gen_id):
+    while not _is_canceled(gen_id, cancel_event):
         try:
-            item = _audio_queue.get(timeout=0.4)
+            item = utterance_queue.get(timeout=0.4)
             last_activity_ts = time.time()
         except queue.Empty:
-            if _is_canceled(gen_id):
+            if _is_canceled(gen_id, cancel_event):
                 break
-            if producer_done.is_set() and _audio_queue.empty():
+            if producer_done.is_set() and utterance_queue.empty():
                 break
             if (time.time() - last_activity_ts) > 25.0:
                 logger.warning("Consumer timed out waiting for producer audio")
+                cancel_event.set()
                 break
             continue
 
@@ -945,23 +1144,23 @@ def _consumer_thread(gen_id: int, producer_done: threading.Event):
         else:
             item_gen_id, chunk = gen_id, item
 
-        if item_gen_id != gen_id or _is_canceled(gen_id):
+        if item_gen_id != gen_id or _is_canceled(gen_id, cancel_event):
             try:
-                _audio_queue.task_done()
+                utterance_queue.task_done()
             except ValueError:
                 pass
             continue
 
         if chunk is None:
             try:
-                _audio_queue.task_done()
+                utterance_queue.task_done()
             except ValueError:
                 pass
             break
 
         if not chunk or len(chunk) < 100:
             try:
-                _audio_queue.task_done()
+                utterance_queue.task_done()
             except ValueError:
                 pass
             continue
@@ -973,17 +1172,18 @@ def _consumer_thread(gen_id: int, producer_done: threading.Event):
             logger.info(f"First audio in {reaction_time:.2f}s")
             first_chunk = False
 
-        _play_chunk_on_mixer(chunk, sentence, word_timings, gen_id, clock)
+        _play_chunk_on_mixer(chunk, sentence, word_timings, gen_id, cancel_event, clock)
         last_activity_ts = time.time()
 
         try:
-            _audio_queue.task_done()
+            utterance_queue.task_done()
         except ValueError:
             pass
 
 
 def speak(text: str):
     global _stop_playback, is_speaking, _start_time, _speech_gen_id, _last_spoken_text
+    global _active_cancel_event, _active_queue
 
     if not text:
         return
@@ -992,71 +1192,90 @@ def speak(text: str):
     if not cleaned:
         return
 
+    sentences = smart_split_into_sentences(cleaned)
+    if not sentences:
+        return
+
     if not _ensure_mixer_ready():
         logger.info(f"TTS text-only: {cleaned}")
         return
 
-    stop_speaking()
+    cancel_event = threading.Event()
+    utterance_queue = queue.Queue()
 
     with _state_lock:
-        _last_spoken_text = cleaned
+        prev_event = _active_cancel_event
+        prev_queue = _active_queue
         _speech_gen_id += 1
         current_gen_id = _speech_gen_id
+        _active_cancel_event = cancel_event
+        _active_queue = utterance_queue
         _stop_playback = False
         is_speaking = True
+        _last_spoken_text = cleaned
         _start_time = time.time()
 
-    _write_tts_state()
-    _drain_audio_queue()
-
-    sentences = smart_split_into_sentences(cleaned)
-    if not sentences:
-        with _state_lock:
-            if _speech_gen_id == current_gen_id:
-                is_speaking = False
-        _write_tts_state()
-        return
-
-    logger.info(f"TTS speaking | sentences={len(sentences)} chars={len(cleaned)}")
-
-    producer_done = threading.Event()
-    try:
-        producer = threading.Thread(
-            target=_producer_thread,
-            args=(sentences, current_gen_id, producer_done),
-            daemon=True
-        )
-        producer.start()
-        _consumer_thread(current_gen_id, producer_done)
-    finally:
-        with _state_lock:
-            is_current = (_speech_gen_id == current_gen_id)
-            if is_current:
-                is_speaking = False
-        _write_tts_state()
-        if is_current:
-            _clear_word_sync()
-
-
-def cleanup_temp():
-    global _tts_command_watcher_running
-    _tts_command_watcher_running = False
-    stop_speaking()
-    if _audio_output_available:
+    if prev_event is not None:
+        prev_event.set()
+    if prev_queue is not None:
         try:
-            pygame.mixer.quit()
+            prev_queue.put_nowait((0, None, "", None))
         except Exception:
             pass
 
+    _stop_mixer_playback()
+
+    with _speak_lock:
+        if _is_canceled(current_gen_id, cancel_event):
+            return
+
+        _write_tts_state()
+        logger.info(f"TTS speaking | sentences={len(sentences)} chars={len(cleaned)}")
+
+        producer_done = threading.Event()
+        try:
+            producer = threading.Thread(
+                target=_producer_thread,
+                args=(sentences, current_gen_id, utterance_queue, cancel_event, producer_done),
+                daemon=True
+            )
+            producer.start()
+            _consumer_thread(current_gen_id, utterance_queue, cancel_event, producer_done)
+        finally:
+            cancel_event.set()
+            with _state_lock:
+                is_current = (_speech_gen_id == current_gen_id)
+                if is_current:
+                    is_speaking = False
+                    if _active_cancel_event is cancel_event:
+                        _active_cancel_event = None
+                    if _active_queue is utterance_queue:
+                        _active_queue = None
+            if is_current:
+                _write_tts_state()
+                _clear_word_sync()
+
+
+def cleanup_temp():
+    global _tts_command_watcher_running, _audio_output_available
+    _tts_command_watcher_running = False
+    stop_speaking()
+    with _mixer_lock:
+        if _audio_output_available or pygame.mixer.get_init() is not None:
+            try:
+                pygame.mixer.quit()
+            except Exception:
+                pass
+        _audio_output_available = False
+
+
+if _ensure_mixer_ready():
+    logger.info("Audio output enabled")
 
 os.makedirs("Data", exist_ok=True)
 _load_quota_state()
 _write_tts_state()
-threading.Thread(
-    target=_tts_command_watcher_loop,
-    daemon=True,
-    name="TTSCommandWatcher"
-).start()
+_start_command_watcher()
 
 
 if __name__ == "__main__":
