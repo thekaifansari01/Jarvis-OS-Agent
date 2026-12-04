@@ -914,12 +914,12 @@ class AgentPanel(QWidget):
                     self.clear_override_cursor()
                 else:
                     edge = self.detect_resize_edge(local_pos)
-                    elif etype == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
-            local_pos, _ = self._resolve_mouse_coords(obj, event)
-            if self.detect_resize_edge(local_pos) is None and not self.is_interactive_child(obj):
-                if local_pos.y() <= 68:
-                    self.reset_to_default_size()
-                    return True
+                    if edge is not None:
+                        self.set_edge_cursor(edge)
+                    elif local_pos.y() <= 68:
+                        self.set_override_cursor_shape(Qt.OpenHandCursor)
+                    else:
+                        self.clear_override_cursor()
 
         elif etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             self._interaction_origin = self.geometry().topLeft()
@@ -975,7 +975,7 @@ class AgentPanel(QWidget):
         elif etype == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
             local_pos, _ = self._resolve_mouse_coords(obj, event)
             if self.detect_resize_edge(local_pos) is None and not self.is_interactive_child(obj):
-                if local_pos.y() <= 62:
+                if local_pos.y() <= 68:
                     self.reset_to_default_size()
                     return True
 
@@ -1582,14 +1582,14 @@ class AgentPanel(QWidget):
                 self.detail_pill.clear()
                 self.detail_pill.hide()
 
-        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
-
             if self.current_step != step:
                 if step == 1 or self.current_step <= 0:
                     self.thought_viewer.reset_scroll_lock()
                     self._invalidate_height_cache()
                 self.phase_label.setText(f"Step {step:02}")
                 self.current_step = step
+
+        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
 
         if observation and not is_task_complete:
             clean_obs = observation.replace("Observation:", "").strip()
