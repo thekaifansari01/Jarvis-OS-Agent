@@ -57,7 +57,6 @@ MOTION = {
     "resize_relayout_ms": 60,
     "morph_tick_ms": 16,
     "morph_duration_ms": 620,
-    "tool_crossfade_ms": 180,
 }
 
 MORPH_STATES = {
@@ -80,6 +79,76 @@ MORPH_STATES = {
         "colors": ((48, 209, 88), (16, 185, 129), (0, 212, 255)),
         "sheen_speed": 0.42,
         "sheen_opacity": 0.65,
+    },
+    "search": {
+        "colors": ((0, 229, 255), (2, 132, 199), (99, 102, 241)),
+        "sheen_speed": 0.48,
+        "sheen_opacity": 0.56,
+    },
+    "deep_task": {
+        "colors": ((255, 45, 85), (236, 72, 153), (168, 85, 247)),
+        "sheen_speed": 0.62,
+        "sheen_opacity": 0.68,
+    },
+    "terminal": {
+        "colors": ((34, 197, 94), (16, 185, 129), (6, 182, 212)),
+        "sheen_speed": 0.40,
+        "sheen_opacity": 0.44,
+    },
+    "python": {
+        "colors": ((250, 204, 21), (56, 189, 248), (37, 99, 235)),
+        "sheen_speed": 0.54,
+        "sheen_opacity": 0.58,
+    },
+    "gui": {
+        "colors": ((244, 63, 94), (251, 113, 133), (168, 85, 247)),
+        "sheen_speed": 0.42,
+        "sheen_opacity": 0.42,
+    },
+    "memory": {
+        "colors": ((168, 85, 247), (192, 132, 252), (56, 189, 248)),
+        "sheen_speed": 0.36,
+        "sheen_opacity": 0.48,
+    },
+    "file_ops": {
+        "colors": ((245, 158, 11), (251, 146, 60), (56, 189, 248)),
+        "sheen_speed": 0.38,
+        "sheen_opacity": 0.46,
+    },
+    "mobile": {
+        "colors": ((20, 184, 166), (6, 182, 212), (59, 130, 246)),
+        "sheen_speed": 0.44,
+        "sheen_opacity": 0.45,
+    },
+    "file_transfer": {
+        "colors": ((6, 182, 212), (56, 189, 248), (34, 211, 238)),
+        "sheen_speed": 0.72,
+        "sheen_opacity": 0.72,
+    },
+    "image_gen": {
+        "colors": ((236, 72, 153), (168, 85, 247), (0, 240, 255)),
+        "sheen_speed": 0.50,
+        "sheen_opacity": 0.62,
+    },
+    "clipboard": {
+        "colors": ((96, 165, 250), (129, 140, 248), (0, 240, 255)),
+        "sheen_speed": 0.36,
+        "sheen_opacity": 0.44,
+    },
+    "calendar": {
+        "colors": ((129, 140, 248), (168, 85, 247), (236, 72, 153)),
+        "sheen_speed": 0.34,
+        "sheen_opacity": 0.44,
+    },
+    "workspace": {
+        "colors": ((56, 189, 248), (14, 165, 233), (99, 102, 241)),
+        "sheen_speed": 0.38,
+        "sheen_opacity": 0.46,
+    },
+    "communication": {
+        "colors": ((16, 185, 129), (6, 182, 212), (59, 130, 246)),
+        "sheen_speed": 0.46,
+        "sheen_opacity": 0.54,
     },
 }
 
