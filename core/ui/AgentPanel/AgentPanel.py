@@ -166,6 +166,8 @@ class AgentPanel(QWidget):
             return
         self._cleaned = True
         self.clear_override_cursor()
+        if hasattr(self, "pulse_dot"):
+            self.pulse_dot.stop_animation()
         if self.rgb_timer.isActive():
             self.rgb_timer.stop()
         if self.thought_render_timer.isActive():
@@ -661,7 +663,7 @@ class AgentPanel(QWidget):
             or (self.obs_card.isVisible() and bool(self.obs_label.text().strip()))
         )
         in_confirm = self.awaiting_confirmation and self.preview_card.isVisible()
-        height_offset = 116 if has_extra_card else 106
+        height_offset = 122 if has_extra_card else 112
 
         if not self._current_thought_text.strip():
             if has_extra_card:
@@ -671,14 +673,14 @@ class AgentPanel(QWidget):
             self.thought_viewer.show()
             if self._user_resized and not in_confirm:
                 return max(28, self.user_height - height_offset)
-            return max(28, self.MIN_HEIGHT - 106)
+            return max(28, self.MIN_HEIGHT - 112)
 
         if in_confirm:
             max_h = 88
         elif self._user_resized:
             max_h = max(28, self.user_height - height_offset)
         else:
-            max_h = max(88, self.user_height - 106)
+            max_h = max(88, self.user_height - 112)
 
         if max_h != self._last_max_h:
             self._last_max_h = max_h
@@ -764,7 +766,7 @@ class AgentPanel(QWidget):
         if self.awaiting_confirmation and self.preview_card.isVisible():
             preview_h = self.get_extra_cards_height(w)
             thought_h = self._last_sync_height if self._last_sync_height > 0 else self.sync_thought_viewer_height(w)
-            h = 96 + (10 + thought_h if thought_h > 0 else 0) + 10 + preview_h
+            h = 102 + (10 + thought_h if thought_h > 0 else 0) + 10 + preview_h
             avail = QApplication.primaryScreen().availableGeometry().height() - 24
             h = min(h, avail)
             if "top" in self.resize_edge:
@@ -772,7 +774,7 @@ class AgentPanel(QWidget):
             self.user_width = w
             self.user_height = max(
                 self.MIN_HEIGHT,
-                h - preview_h - (10 + thought_h if thought_h > 0 else 0) - 96,
+                h - preview_h - (10 + thought_h if thought_h > 0 else 0) - 102,
             )
         else:
             extra_h = self.get_extra_cards_height(w)
@@ -829,12 +831,12 @@ class AgentPanel(QWidget):
 
         if self.awaiting_confirmation and self.preview_card.isVisible():
             preview_h = self.get_extra_cards_height(w)
-            new_h = 96 + (10 + thought_h if thought_h > 0 else 0) + 10 + preview_h
+            new_h = 102 + (10 + thought_h if thought_h > 0 else 0) + 10 + preview_h
             avail = QApplication.primaryScreen().availableGeometry().height() - 24
             new_h = min(new_h, avail)
         else:
             extra_h = self.get_extra_cards_height(w)
-            new_h = 96 + (10 + thought_h if thought_h > 0 else 0) + (10 + extra_h if extra_h > 0 else 0)
+            new_h = 102 + (10 + thought_h if thought_h > 0 else 0) + (10 + extra_h if extra_h > 0 else 0)
 
         if self._last_min_required_h > 0 and new_h < self._last_min_required_h:
             new_h = self._last_min_required_h
@@ -912,12 +914,12 @@ class AgentPanel(QWidget):
                     self.clear_override_cursor()
                 else:
                     edge = self.detect_resize_edge(local_pos)
-                    if edge is not None:
-                        self.set_edge_cursor(edge)
-                    elif local_pos.y() <= 62:
-                        self.set_override_cursor_shape(Qt.OpenHandCursor)
-                    else:
-                        self.clear_override_cursor()
+                    elif etype == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
+            local_pos, _ = self._resolve_mouse_coords(obj, event)
+            if self.detect_resize_edge(local_pos) is None and not self.is_interactive_child(obj):
+                if local_pos.y() <= 68:
+                    self.reset_to_default_size()
+                    return True
 
         elif etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             self._interaction_origin = self.geometry().topLeft()
@@ -990,7 +992,7 @@ class AgentPanel(QWidget):
 
         if self._raw_detail_text and self.detail_pill.isVisible():
             fm = QFontMetrics(self.detail_pill.font())
-            max_detail_w = max(110, curr_w - 365)
+            max_detail_w = max(110, curr_w - 371)
             self.detail_pill.setText(fm.elidedText(self._raw_detail_text, Qt.ElideRight, max_detail_w))
 
         if self._raw_to_text and self.preview_card.isVisible():
@@ -1059,7 +1061,7 @@ class AgentPanel(QWidget):
             else:
                 self.current_rgb[i] += diff * 0.18
 
-        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self.current_action_type)
+        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.container.update_visuals(self.current_rgb, self.gradient_phase)
         if self.obs_card.isVisible():
             self.obs_card.set_accent(self.current_rgb)
@@ -1067,9 +1069,15 @@ class AgentPanel(QWidget):
         if max_diff < 0.5 and self.current_action_type in ("done", "idle") and not self.awaiting_confirmation:
             self.rgb_timer.stop()
 
+    def _orb_mode(self):
+        if self.awaiting_confirmation:
+            return "hitl"
+        return self.current_action_type
+
     def reset_island_style(self):
         self.current_action_type = "idle"
-        self.target_rgb = [130, 140, 165]
+        self.target_rgb = list(ACCENT_PALETTE.get("idle", [0, 240, 255]))
+        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self._invalidate_height_cache()
 
     def start_pulse_animation(self):
@@ -1102,7 +1110,7 @@ class AgentPanel(QWidget):
         thought_h = self.sync_thought_viewer_height(fixed_width)
         extra_height = self.get_extra_cards_height(fixed_width)
 
-        fixed_height = 96 + (10 + thought_h if thought_h > 0 else 0) + (10 + extra_height if extra_height > 0 else 0)
+        fixed_height = 102 + (10 + thought_h if thought_h > 0 else 0) + (10 + extra_height if extra_height > 0 else 0)
 
         geom_key = (
             fixed_width,
@@ -1176,6 +1184,7 @@ class AgentPanel(QWidget):
         )
 
         self.current_action_type = action_type
+        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.status_tag.setText(f"Approve {badge_text.capitalize()}")
         self.detail_pill.hide()
 
@@ -1278,6 +1287,7 @@ class AgentPanel(QWidget):
             self.show_confirmation_preview(next_data)
             return
 
+        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.show_panel()
 
     def show_panel(self, animate=True):
@@ -1380,6 +1390,7 @@ class AgentPanel(QWidget):
 
     def _on_hidden_finished(self):
         self.hide()
+        self.pulse_dot.stop_animation()
         if self.rgb_timer.isActive():
             self.rgb_timer.stop()
 
@@ -1562,7 +1573,7 @@ class AgentPanel(QWidget):
                 if clean_detail != self._raw_detail_text or not self.detail_pill.isVisible():
                     self._raw_detail_text = clean_detail
                     fm = QFontMetrics(self.detail_pill.font())
-                    max_detail_w = max(110, self.user_width - 365)
+                    max_detail_w = max(110, self.user_width - 371)
                     elided_detail = fm.elidedText(clean_detail, Qt.ElideRight, max_detail_w)
                     self.detail_pill.setText(elided_detail)
                     self.detail_pill.show()
@@ -1570,6 +1581,8 @@ class AgentPanel(QWidget):
                 self._raw_detail_text = ""
                 self.detail_pill.clear()
                 self.detail_pill.hide()
+
+        self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
 
             if self.current_step != step:
                 if step == 1 or self.current_step <= 0:

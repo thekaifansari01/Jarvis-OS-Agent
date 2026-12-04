@@ -18,7 +18,8 @@ ACCENT_PALETTE = {
     "clipboard": [255, 110, 140],
     "image_gen": [240, 70, 100],
     "done": [48, 209, 88],
-    "idle": [130, 140, 165],
+    "idle": [0, 240, 255],
+    "hitl": [16, 185, 129],
     "error": [255, 69, 58],
     "warning": [255, 159, 10],
 }
@@ -54,6 +55,32 @@ MOTION = {
     "thought_throttle_ms": 90,
     "rgb_tick_ms": 45,
     "resize_relayout_ms": 60,
+    "morph_tick_ms": 16,
+    "morph_duration_ms": 620,
+    "tool_crossfade_ms": 180,
+}
+
+MORPH_STATES = {
+    "idle": {
+        "colors": ((0, 240, 255), (0, 102, 255), (168, 85, 247)),
+        "sheen_speed": 0.24,
+        "sheen_opacity": 0.36,
+    },
+    "thinking": {
+        "colors": ((191, 90, 242), (99, 102, 241), (0, 212, 255)),
+        "sheen_speed": 0.44,
+        "sheen_opacity": 0.50,
+    },
+    "hitl": {
+        "colors": ((16, 185, 129), (52, 211, 153), (4, 120, 87)),
+        "sheen_speed": 0.28,
+        "sheen_opacity": 0.26,
+    },
+    "verified": {
+        "colors": ((48, 209, 88), (16, 185, 129), (0, 212, 255)),
+        "sheen_speed": 0.42,
+        "sheen_opacity": 0.65,
+    },
 }
 
 SPACING = {
