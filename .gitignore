@@ -55,4 +55,5 @@ signatures/
 .jarvis.lock
 jarvis.lock
 .jarvis_update.lock
+Data/faulthandler.log
 .jarvis_state.json

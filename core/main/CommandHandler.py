@@ -7,6 +7,7 @@ from core.brain.executor import execute_actions
 from core.brain.Memory.Memory import ContextMemory
 from core.voice import interrupt
 from core.utils.shutdown import is_shutdown as is_shutting_down
+from core.ui.terminalUi import terminal_ui
 
 _busy_lock = threading.Lock()
 _active_commands = 0
@@ -53,6 +54,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             "[%s] Processing command (%d chars, %d lines): %s",
             source, len(raw), line_count, preview,
         )
+        terminal_ui.show_user_command(raw, source=source)
 
         if source == "telegram_bot":
             if not hasattr(memory, "ephemeral") or not isinstance(memory.ephemeral, dict):
@@ -107,6 +109,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             modified_response = base_response + warning_text
             result["response"] = modified_response
             result["extraction_warning"] = True
+            terminal_ui.show_notice("Memory", "Could not save user message to LTM", level="warning")
 
             try:
                 from core.ui.typing_status import update_typing_status
@@ -141,6 +144,12 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                     "files_touched": [],
                 }
 
+        if source == "telegram_bot" and result.get("is_agentic"):
+            terminal_ui.show_response(
+                result.get("response", ""),
+                brain="AGENTIC · telegram",
+            )
+
         try:
             memory.add_message(
                 "JARVIS",
@@ -155,6 +164,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
 
     except Exception as exc:
         logging.error("[%s] Command processor crash: %s", source, exc, exc_info=True)
+        terminal_ui.show_notice("CommandHandler", f"Command error: {exc}", level="error")
 
     finally:
         with _busy_lock:

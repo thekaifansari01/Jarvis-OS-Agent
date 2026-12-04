@@ -16,6 +16,7 @@ from core.brain.Processor.FastBrain import make_result, clean_json_string
 from core.ui.typing_status import launch_popup, update_typing_status
 from core.utils.shutdown import is_shutdown
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
+from core.ui.terminalUi import terminal_ui
 
 try:
     TOKENIZER = tiktoken.get_encoding("cl100k_base")
@@ -243,6 +244,8 @@ def run_agentic_loop(
         except Exception as e2:
             logger.error(f"❌ All providers failed to initialize: {e2}")
             msg = "Bhai, AI provider start nahi ho pa raha. Check API keys."
+            if not silent:
+                terminal_ui.show_notice("Agentic", msg, level="error")
             send_telegram_update(final_response=msg)
             clear_telegram_context()
             return make_result(msg, priority="high")
@@ -360,6 +363,7 @@ User Command: "{raw_command}"
                     tokens=total_loop_tokens,
                 )
                 timeout_msg = mask_secrets_in_text("Task was taking too long and timed out. Please try again or provide a simpler command.")
+                terminal_ui.show_notice("Agentic", f"Task timed out after {elapsed:.0f}s", level="error")
                 launch_popup()
                 update_typing_status("completed", timeout_msg)
                 send_telegram_update(final_response=timeout_msg)
@@ -397,6 +401,8 @@ User Command: "{raw_command}"
         if live_feedback:
             had_live_override = True
             logger.warning(f"🚨 User injected live feedback: {live_feedback}")
+            if not silent:
+                terminal_ui.show_notice("Live Override", live_feedback[:120], level="info")
             override_block = (
                 f"[⚡ LIVE OVERRIDES]\n🛑 CRITICAL USER UPDATE: {live_feedback}"
             )
@@ -733,6 +739,12 @@ If the <Mission> is fully complete, call 'complete_task'.
                             logger.info(
                                 f"Switched to fallback provider: {current_provider.__class__.__name__}"
                             )
+                            if not silent:
+                                terminal_ui.show_notice(
+                                    "Provider",
+                                    f"Switched to {current_provider.__class__.__name__} ({switch_reason})",
+                                    level="warning",
+                                )
                             continue
                         except Exception as switch_err:
                             logger.error(f"Failed to switch to fallback: {switch_err}")
@@ -791,6 +803,8 @@ If the <Mission> is fully complete, call 'complete_task'.
 </Step>
 """
                 logger.warning("🚨 Truncation observation injected. Forcing agent to reduce output size on next attempt.")
+                if not silent:
+                    terminal_ui.show_notice("Agentic", "Provider truncated output — retrying smaller payload", level="warning")
                 step += 1
                 time.sleep(1.0)
                 continue
@@ -917,6 +931,13 @@ If the <Mission> is fully complete, call 'complete_task'.
                         action="",
                         action_detail="",
                         tokens=total_loop_tokens,
+                    )
+                    terminal_ui.show_response(
+                        final_text,
+                        brain="AGENTIC",
+                        steps=step + 1,
+                        tokens=total_loop_tokens,
+                        elapsed_s=time.time() - start_time,
                     )
                     launch_popup()
                     update_typing_status("completed", final_text)
@@ -1146,6 +1167,13 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     observation=clean_ui_obs,
                                     tokens=total_loop_tokens,
                                 )
+                                terminal_ui.show_tool_event(
+                                    action_key,
+                                    mask_secrets_in_text(action_detail),
+                                    status="ok",
+                                    step=step + 1,
+                                    total_steps=max_steps,
+                                )
                                 send_telegram_update(observation=clean_ui_obs)
                             break
                         else:
@@ -1156,6 +1184,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 f"⚠️ Tool execution error detected | prefix-based | preview: {obs_preview}"
                             )
                             logger.debug(f"Full observation for self-correction:\n{obs_str[:2000]}")
+                            if not silent:
+                                terminal_ui.show_tool_event(
+                                    action_key,
+                                    mask_secrets_in_text(action_detail),
+                                    status="error",
+                                    step=step + 1,
+                                    total_steps=max_steps,
+                                )
                             break
                     elif attempt < retry_limit - 1:
                         logger.warning(
@@ -1167,6 +1203,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                     observation = (
                         f"Observation: Tool execution error - {tool_err}"
                     )
+                    if not silent:
+                        terminal_ui.show_tool_event(
+                            action_key or "tool",
+                            str(tool_err)[:84],
+                            status="error",
+                            step=step + 1,
+                            total_steps=max_steps,
+                        )
                     break
             else:
                 had_system_failure = True
@@ -1242,6 +1286,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                         action_detail="",
                         tokens=total_loop_tokens,
                     )
+                    terminal_ui.show_notice("Agentic", fail_msg, level="error")
                     launch_popup()
                     update_typing_status("completed", fail_msg)
                     send_telegram_update(final_response=fail_msg)
@@ -1271,6 +1316,13 @@ If the <Mission> is fully complete, call 'complete_task'.
             tokens=total_loop_tokens,
         )
         limit_msg = mask_secrets_in_text(f"I have reached the maximum steps ({max_steps}). The task has hit the loop limit. Please provide a simpler command.")
+        terminal_ui.show_response(
+            limit_msg,
+            brain="AGENTIC",
+            steps=max_steps,
+            tokens=total_loop_tokens,
+            elapsed_s=time.time() - start_time,
+        )
         launch_popup()
         update_typing_status("completed", limit_msg)
         send_telegram_update(final_response=limit_msg)

@@ -16,16 +16,25 @@ jarvis_theme = Theme({
 
 console = Console(theme=jarvis_theme)
 
+_console_handler = RichHandler(
+    console=console,
+    rich_tracebacks=True,
+    markup=False,
+    show_path=False
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(message)s",
     datefmt="[%X]",
-    handlers=[
-        RichHandler(console=console, rich_tracebacks=True, markup=True, show_path=False)
-    ]
+    handlers=[_console_handler]
 )
 
 logger = logging.getLogger("rich")
+
+
+def set_console_logging(enabled: bool, level: int = logging.INFO) -> None:
+    _console_handler.setLevel(level if enabled else logging.CRITICAL + 10)
 
 for _noisy_logger in (
     "httpx",

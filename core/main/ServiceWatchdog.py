@@ -3,6 +3,7 @@ import logging
 import threading
 import os
 import platform
+from core.ui.terminalUi import terminal_ui
 from core.main.BackgroundServices import (
     start_agent_panel,
     start_baileys_server,
@@ -151,10 +152,20 @@ class ServiceWatchdog:
                     if not is_active:
                         if service_data["retries"] >= self.max_retries:
                             logging.warning(f"Watchdog: {service_name} failed {self.max_retries} times. Backing off for 120 seconds.")
+                            terminal_ui.show_notice(
+                                "Watchdog",
+                                f"{service_name} failed {self.max_retries}x — backing off 120s",
+                                level="error",
+                            )
                             service_data["next_retry_time"] = current_time + 120
                             service_data["retries"] = 0
                             continue
                         logging.warning(f"Watchdog: {service_name} is down. Restarting ({service_data['retries'] + 1}/{self.max_retries}).")
+                        terminal_ui.show_notice(
+                            "Watchdog",
+                            f"{service_name} is down — restarting ({service_data['retries'] + 1}/{self.max_retries})",
+                            level="warning",
+                        )
                         service_data["start_func"]()
                         service_data["retries"] += 1
                         service_data["last_restart"] = current_time

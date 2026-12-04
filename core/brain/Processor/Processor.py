@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 from core.logger.logger import logger
 from core.utils.utils import resolve_pronouns
+from core.ui.terminalUi import terminal_ui
 from core.brain.Processor.FastBrain import fetch_from_groq, make_result, clean_json_string
 from core.brain.Processor.AgenticBrain import run_agentic_loop
 from core.brain.prompts import (
@@ -204,6 +205,8 @@ class GenericSemanticRouter:
                     logger.warning(f"Router Tier1 JSON unparseable | raw_preview='{str(raw_json)[:150]}'")
                     raise ValueError("Tier1 router JSON parse failed")
                 parsed = self._parse_router_payload(data, command)
+                parsed["latency_ms"] = latency_ms
+                parsed["source"] = "tier1"
                 logger.info(
                     f"[ROUTER_TELEMETRY] source=tier1 | latency_ms={latency_ms:.1f} | "
                     f"route={parsed['route']} | domains={parsed['domains']} | "
@@ -253,6 +256,8 @@ class GenericSemanticRouter:
                             logger.warning(f"Router Tier2 JSON unparseable | raw_preview='{str(raw_json_fb)[:150]}'")
                             raise ValueError("Tier2 router JSON parse failed")
                         parsed_fb = self._parse_router_payload(data_fb, command)
+                        parsed_fb["latency_ms"] = latency_ms_fb
+                        parsed_fb["source"] = "tier2"
                         logger.info(
                             f"[ROUTER_TELEMETRY] source=tier2 | latency_ms={latency_ms_fb:.1f} | "
                             f"route={parsed_fb['route']} | domains={parsed_fb['domains']} | "
@@ -355,6 +360,7 @@ def get_route_decision(command: str, memory_instance=None) -> str:
                 memory_instance.ephemeral["current_domain"] = "general_none"
                 memory_instance.ephemeral["active_domains"] = normalize_domains(None, command)
                 logger.info("Proactive Confirmation detected -> Routing directly to AGENTIC")
+                terminal_ui.show_route("AGENTIC", domains=["proactive"], source="confirm")
                 return "AGENTIC"
             else:
                 if hasattr(memory_instance, "clear_pending_confirmation"):
@@ -376,6 +382,12 @@ def get_route_decision(command: str, memory_instance=None) -> str:
             memory_instance.ephemeral["current_english_query"] = cloud_result.get("english_query", command)
             memory_instance.ephemeral["current_domain"] = cloud_result.get("domain", "general_none")
             memory_instance.ephemeral["active_domains"] = cloud_result.get("domains", ["general_none"])
+        terminal_ui.show_route(
+            cloud_result["route"],
+            domains=cloud_result.get("domains"),
+            latency_ms=cloud_result.get("latency_ms"),
+            source=cloud_result.get("source", ""),
+        )
         return cloud_result["route"]
 
     logger.info("Using Local Rule-Based Fallback Router...")
@@ -384,11 +396,12 @@ def get_route_decision(command: str, memory_instance=None) -> str:
         f"[ROUTER_TELEMETRY] source=regex | route={fallback_route} | "
         f"cmd='{command[:80]}'"
     )
+    local_domains = normalize_domains(None, command)
     if memory_instance and hasattr(memory_instance, "ephemeral"):
-        local_domains = normalize_domains(None, command)
         memory_instance.ephemeral["current_english_query"] = command
         memory_instance.ephemeral["current_domain"] = select_behavioral_domain(local_domains)
         memory_instance.ephemeral["active_domains"] = local_domains
+    terminal_ui.show_route(fallback_route, domains=local_domains, source="regex")
     return fallback_route
 
 

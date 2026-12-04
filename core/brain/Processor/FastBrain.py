@@ -17,6 +17,7 @@ from core.brain.prompts import (
 from core.brain.config import FAST_BRAIN_API_KEY, FAST_BRAIN_MODEL, FAST_BRAIN_ENDPOINT
 from core.ui.typing_status import update_typing_status, launch_popup
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
+from core.ui.terminalUi import terminal_ui
 
 USER_NAME = os.getenv("USER_NAME", "Sir")
 FAST_MODEL = FAST_BRAIN_MODEL
@@ -212,6 +213,23 @@ def _handle_system_controller(tool_args_str: str, result: dict) -> Optional[str]
         f"vol={result['volume']} | bright={result['brightness']} | sys='{result['system_action']}'"
     )
 
+    sys_parts = []
+    if result["apps_to_open"]:
+        sys_parts.append(f"open {', '.join(result['apps_to_open'])}")
+    if result["apps_to_close"]:
+        sys_parts.append(f"close {', '.join(result['apps_to_close'])}")
+    if result["urls_to_open"]:
+        sys_parts.append(f"urls {', '.join(result['urls_to_open'])}")
+    if result["youtube_play"]:
+        sys_parts.append(f"youtube: {result['youtube_play']}")
+    if result["volume"]:
+        sys_parts.append(f"volume {result['volume'].get('action', '')} {result['volume'].get('value', '')}".strip())
+    if result["brightness"]:
+        sys_parts.append(f"brightness {result['brightness'].get('action', '')} {result['brightness'].get('value', '')}".strip())
+    if result["system_action"]:
+        sys_parts.append(result["system_action"])
+    terminal_ui.show_tool_event("system_controller", " · ".join(sys_parts) or "executed", status="ok")
+
     agent_reply = (args.get("agent_reply") or "").strip()
     return agent_reply if agent_reply else None
 
@@ -231,14 +249,17 @@ def _handle_quick_web_search(tool_args_str: str, raw_command: str) -> str:
         return "[sad] Sorry sir, search query empty tha."
 
     logger.info(f"🔍 Quick web search initiated | query='{query}'")
+    terminal_ui.show_tool_event("quick_web_search", query, status="running")
     update_typing_status("typing", agent_reply)
 
     try:
         from tools.SearchTools.WebSearch import quick_snippet_search
         search_data = quick_snippet_search(query, max_results=2)
         logger.info(f"✅ Snippets fetched | chars={len(str(search_data))}")
+        terminal_ui.show_tool_event("quick_web_search", query, status="ok")
     except Exception as e:
         logger.error(f"❌ Quick web search failed: {e}\n{traceback.format_exc()}")
+        terminal_ui.show_tool_event("quick_web_search", query, status="error")
         return "[sad] Sorry sir, abhi real-time data check karne me dikkat aa rahi hai."
 
     try:
@@ -292,6 +313,7 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
         agent_reply = "Bhai, ye task thoda complex hai, main apne Agentic Brain ko handoff kar raha hoon..."
 
     logger.info(f"🔀 Escalation triggered | reason: {reason or 'unspecified'} | command: '{raw_command[:80]}'")
+    terminal_ui.show_tool_event("escalate_to_agentic", reason or "handing off to Agentic Brain", status="escalate")
 
     update_typing_status("typing", agent_reply)
     time.sleep(0.4)
@@ -329,9 +351,11 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
 
 
 def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, any]]:
+    start_ts = time.perf_counter()
     if not fast_client:
         logger.error("❌ Fast Brain client not initialized. Check FAST_BRAIN_API_KEY.")
         err_msg = "Bhai, FAST_BRAIN_API_KEY missing hai .env mein. ACTION_REQUIRED: Add FAST_BRAIN_API_KEY to .env file and restart Jarvis. Get a key from your provider dashboard."
+        terminal_ui.show_notice("FastBrain", "FAST_BRAIN_API_KEY missing in .env", level="error")
         update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
@@ -451,10 +475,11 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         else:
             result["response"] = final_text_stripped
 
-        if result["response"]:
-            print(f"\n\033[96mJarvis:\033[0m {result['response']}\n", flush=True)
-        else:
-            print("\n\033[96mJarvis:\033[0m [silent execution]\n", flush=True)
+        terminal_ui.show_response(
+            result["response"] or "[silent execution]",
+            brain="FAST",
+            elapsed_s=time.perf_counter() - start_ts,
+        )
 
         logger.info(
             f"✅ Fast Brain final response ready | chars={len(result['response'])} | "
@@ -470,6 +495,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
     except Exception as e:
         logger.error(f"❌ Fast Brain fatal error: {e}\n{traceback.format_exc()}")
         err_msg = "Bhai, Fast Brain me kuch gadbad ho gayi. Please try again."
+        terminal_ui.show_notice("FastBrain", str(e)[:140], level="error")
         update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()

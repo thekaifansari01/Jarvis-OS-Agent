@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from core.brain.Memory.Memory import ContextMemory
 from core.voice.stt_status import hide_stt_popup
 from core.main.CommandHandler import main_command_processor, is_jarvis_busy
+from core.ui.terminalUi import terminal_ui
 
 _is_popup_open = False
 _is_agent_asking = False
@@ -135,6 +136,7 @@ def ask_user_via_popup(question: str, placeholder: str = "", timeout_sec: int = 
         _is_agent_asking = True
 
     try:
+        terminal_ui.show_ask_user(question)
         time.sleep(0.05)
         cmd = _spawn_and_capture_popup(
             question=question,
@@ -142,6 +144,7 @@ def ask_user_via_popup(question: str, placeholder: str = "", timeout_sec: int = 
             timeout_sec=timeout_sec,
         )
         logging.info("Agent ask_user InputPopup returned length: %d chars", len(cmd))
+        terminal_ui.show_ask_user(question, reply=cmd)
         return cmd
     except Exception as exc:
         logging.error("ask_user_via_popup failed: %s", exc, exc_info=True)
@@ -178,11 +181,12 @@ def run_popup_task(executor: ThreadPoolExecutor, memory: ContextMemory):
             try:
                 memory.add_live_feedback(cmd)
                 logging.info("Command injected as live feedback (Jarvis busy).")
+                terminal_ui.show_notice("Live Feedback", cmd[:120], level="info")
             except Exception as exc:
                 logging.error("Could not save typed input as live feedback: %s", exc, exc_info=True)
         else:
             logging.info("Submitting command to processor: %s", cmd[:100].replace("\n", " ⏎ "))
-            executor.submit(main_command_processor, cmd, executor, memory)
+            executor.submit(main_command_processor, cmd, executor, memory, "popup")
 
     except Exception as exc:
         logging.error("Popup logic failed: %s", exc, exc_info=True)
@@ -205,3 +209,4 @@ def setup_hotkeys(executor: ThreadPoolExecutor, memory: ContextMemory):
         logging.info("✅ Hotkey Ctrl+Shift+J registered for text input.")
     except Exception as exc:
         logging.error("Hotkey binding failed: %s", exc)
+        terminal_ui.show_notice("Hotkey", f"Ctrl+Shift+J registration failed: {exc}", level="warning")

@@ -7,6 +7,7 @@ import threading
 from dotenv import load_dotenv
 from core.utils.ProcessManager import proc_manager
 from core.voice.stt_status import exit_stt_popup
+from core.ui.terminalUi import terminal_ui
 from core.main.TelegramRemoteBot import (
     start_telegram_remote_listener,
     stop_telegram_remote_listener,
@@ -29,11 +30,13 @@ _portal_process = None
 def start_agent_panel():
     global _panel_process
     stop_agent_panel()
+    terminal_ui.set_service_status("agent_panel", "starting", "launching")
     try:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         panel_module_file = os.path.join(base_dir, "core", "ui", "AgentPanel", "AgentPanel.py")
         if not os.path.exists(panel_module_file):
             logging.warning(f"AgentPanel.py not found at {panel_module_file} — skipping start.")
+            terminal_ui.set_service_status("agent_panel", "skipped", "missing")
             return
         creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == 'Windows' else 0
         _panel_process = proc_manager.spawn(
@@ -44,8 +47,10 @@ def start_agent_panel():
             creationflags=creation_flags
         )
         logging.info("Agent panel started successfully (module mode).")
+        terminal_ui.set_service_status("agent_panel", "ready", "active")
     except Exception as e:
         logging.error(f"Agent panel start failed: {e}")
+        terminal_ui.set_service_status("agent_panel", "failed", "start error")
 
 def stop_agent_panel():
     global _panel_process
@@ -71,12 +76,15 @@ def start_stt_popup():
         from core.voice import stt
         if not getattr(stt.engine, 'mic_available', False):
             logging.info("Mic not available — skipping STT popup.")
+            terminal_ui.set_service_status("stt_popup", "skipped", "standby")
             return
     except Exception as e:
         logging.warning(f"Could not verify mic status, skipping STT popup: {e}")
+        terminal_ui.set_service_status("stt_popup", "skipped", "standby")
         return
 
     stop_stt_popup()
+    terminal_ui.set_service_status("stt_popup", "starting", "launching")
     try:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         popup_script = os.path.join(base_dir, "core", "ui", "SttPopup", "SttPopup.py")
@@ -91,10 +99,13 @@ def start_stt_popup():
                 creationflags=creation_flags
             )
             logging.info("STT popup started successfully.")
+            terminal_ui.set_service_status("stt_popup", "ready", "active")
         else:
             logging.warning("SttPopup.py not found. Skipping STT popup.")
+            terminal_ui.set_service_status("stt_popup", "skipped", "missing")
     except Exception as e:
         logging.error(f"STT popup start failed: {e}")
+        terminal_ui.set_service_status("stt_popup", "failed", "start error")
 
 def stop_stt_popup():
     global _stt_popup_process
@@ -128,7 +139,9 @@ def start_baileys_server():
         if os.path.exists(script_path):
             if not os.path.exists(session_creds_path):
                 logging.info("WhatsApp not logged in. Skipping server start.")
+                terminal_ui.set_service_status("baileys", "skipped", "not logged in")
                 return
+            terminal_ui.set_service_status("baileys", "starting", "connecting")
             creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == 'Windows' else 0
             _baileys_process = proc_manager.spawn(
                 ["node", script_path],
@@ -138,8 +151,12 @@ def start_baileys_server():
                 creationflags=creation_flags
             )
             logging.info("Baileys server started successfully.")
+            terminal_ui.set_service_status("baileys", "ready", "connected")
+        else:
+            terminal_ui.set_service_status("baileys", "skipped", "missing")
     except Exception as e:
         logging.error(f"Baileys server start failed: {e}")
+        terminal_ui.set_service_status("baileys", "failed", "start error")
 
 def stop_baileys_server():
     global _baileys_process
@@ -162,6 +179,7 @@ def start_mobile_bridge():
     global _mobile_bridge_process, _mobile_bridge_start_time
     import time
     stop_mobile_bridge()
+    terminal_ui.set_service_status("mobile_bridge", "starting", "launching")
     try:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         bridge_script = os.path.join(base_dir, "tools", "MobileBridge", "server.py")
@@ -175,10 +193,13 @@ def start_mobile_bridge():
             )
             _mobile_bridge_start_time = time.time()
             logging.info("Mobile Bridge server started successfully.")
+            terminal_ui.set_service_status("mobile_bridge", "ready", ":8090")
         else:
             logging.warning(f"Mobile Bridge script not found at {bridge_script}")
+            terminal_ui.set_service_status("mobile_bridge", "skipped", "missing")
     except Exception as e:
         logging.error(f"Mobile Bridge server start failed: {e}")
+        terminal_ui.set_service_status("mobile_bridge", "failed", "start error")
 
 def stop_mobile_bridge():
     global _mobile_bridge_process, _mobile_bridge_start_time
@@ -238,15 +259,18 @@ def start_unified_portal():
 
     if not rag_port:
         logging.warning("Unified portal: RAG dashboard port unavailable — skipping start.")
+        terminal_ui.set_service_status("unified_portal", "skipped", "rag unavailable")
         return
 
     mobile_port = 8090
+    terminal_ui.set_service_status("unified_portal", "starting", "binding :8000")
 
     try:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         portal_module_file = os.path.join(base_dir, "core", "ui", "UnifiedPortal", "portal.py")
         if not os.path.exists(portal_module_file):
             logging.warning(f"Unified portal: portal.py not found at {portal_module_file}")
+            terminal_ui.set_service_status("unified_portal", "skipped", "missing")
             return
 
         creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == 'Windows' else 0
@@ -264,8 +288,11 @@ def start_unified_portal():
             creationflags=creation_flags,
         )
         logging.info(f"Unified portal started at http://127.0.0.1:8000 (RAG: {rag_port}, Mobile: {mobile_port})")
+        terminal_ui.set_portal_url("http://127.0.0.1:8000")
+        terminal_ui.set_service_status("unified_portal", "ready", "http://127.0.0.1:8000")
     except Exception as e:
         logging.error(f"Unified portal start failed: {e}")
+        terminal_ui.set_service_status("unified_portal", "failed", "start error")
 
 def stop_unified_portal():
     global _portal_process
@@ -293,17 +320,22 @@ def is_unified_portal_running() -> bool:
 
 def start_rag_engine():
     global _rag_engine_init_started, _rag_engine_initialized
+    terminal_ui.set_service_status("rag_engine", "starting", "indexing")
     try:
         from core.brain.RagEngine import rag_engine
         _rag_engine_initialized = True
         _rag_engine_init_started = True
         logging.info("RAG Engine initialized successfully.")
+        terminal_ui.set_service_status("rag_engine", "ready", "loaded")
         start_indexer_dashboard()
         start_unified_portal()
     except Exception as e:
         _rag_engine_init_started = False
         _rag_engine_initialized = False
         logging.error(f"RAG Engine initialization failed: {e}")
+        terminal_ui.set_service_status("rag_engine", "failed", "init error")
+        terminal_ui.set_service_status("indexer", "skipped", "rag offline")
+        terminal_ui.set_service_status("unified_portal", "skipped", "rag offline")
 
 def stop_rag_engine():
     global _rag_engine_initialized, _rag_engine_init_started
@@ -321,22 +353,28 @@ def stop_rag_engine():
 
 def start_indexer_dashboard():
     global _rag_dashboard_active
+    terminal_ui.set_service_status("indexer", "starting", "starting")
     try:
         from core.brain.Indexer.dashboard import start_dashboard, is_dashboard_running
         if is_dashboard_running():
             _rag_dashboard_active = True
             logging.info("Indexer Dashboard already running.")
+            terminal_ui.set_service_status("indexer", "ready", "active")
             return
         port = start_dashboard()
         if port:
             _rag_dashboard_active = True
             logging.info(f"Indexer Dashboard started at http://127.0.0.1:{port}")
+            terminal_ui.set_service_status("indexer", "ready", f":{port}")
         else:
             logging.warning("Indexer Dashboard failed to start.")
+            terminal_ui.set_service_status("indexer", "failed", "start failed")
     except ImportError as e:
         logging.warning(f"Indexer Dashboard not available (missing dependency): {e}")
+        terminal_ui.set_service_status("indexer", "skipped", "missing dep")
     except Exception as e:
         logging.error(f"Indexer Dashboard start failed: {e}")
+        terminal_ui.set_service_status("indexer", "failed", "start error")
 
 def stop_indexer_dashboard():
     global _rag_dashboard_active
@@ -378,13 +416,20 @@ def start_telegram_remote_service():
         session_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Data", "SessionCookies")
         token_file = os.path.join(session_dir, "telegram_bot_token.enc")
         if not os.path.exists(token_file):
+            terminal_ui.set_service_status("telegram", "skipped", "not configured")
             return
         if is_telegram_remote_running():
+            terminal_ui.set_service_status("telegram", "ready", "active")
             return
+        terminal_ui.set_service_status("telegram", "starting", "connecting")
         if start_telegram_remote_listener():
             logging.info("Telegram Remote Bot Service started successfully.")
+            terminal_ui.set_service_status("telegram", "ready", "active")
+        else:
+            terminal_ui.set_service_status("telegram", "failed", "start failed")
     except Exception as e:
         logging.error(f"Telegram Remote Bot Service start failed: {e}")
+        terminal_ui.set_service_status("telegram", "failed", "start error")
 
 def stop_telegram_remote_service():
     global _telegram_remote_init_started
@@ -400,9 +445,15 @@ def is_telegram_remote_service_running() -> bool:
 def start_mcp_service():
     try:
         from core.mcp.MCPManager import mcp_manager
+        if not mcp_manager.is_enabled():
+            terminal_ui.set_service_status("mcp", "skipped", "disabled")
+            return
+        terminal_ui.set_service_status("mcp", "starting", "loading")
         mcp_manager.start()
+        terminal_ui.set_service_status("mcp", "ready", "active")
     except Exception as e:
         logging.error(f"MCP service start failed: {e}")
+        terminal_ui.set_service_status("mcp", "failed", "start error")
 
 def stop_mcp_service():
     try:

@@ -28,7 +28,7 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import (
     QColor, QPainter, QLinearGradient, QRadialGradient, QPainterPath,
-    QPen, QFontDatabase, QFont, QPixmap, QPalette
+    QPen, QFontDatabase, QFont, QPixmap, QPalette, QIcon
 )
 
 
@@ -512,6 +512,70 @@ class InputPopup(QDialog):
 
         self.base_dir = base_dir
 
+    def _load_jarvis_icon_pixmap(self, size=26):
+        dpr = 1.0
+        try:
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                dpr = max(1.0, min(float(screen.devicePixelRatio()), 4.0))
+        except Exception:
+            dpr = 1.0
+        px = max(size, int(round(size * dpr)))
+
+        svg_candidates = (
+            os.path.join(self.base_dir, "Data", "jarvis.svg"),
+            os.path.join(self.base_dir, "Data", "icons", "jarvis.svg"),
+        )
+        for svg_path in svg_candidates:
+            if not os.path.exists(svg_path):
+                continue
+            try:
+                from PyQt5.QtSvg import QSvgRenderer
+                renderer = QSvgRenderer(svg_path)
+                if renderer.isValid():
+                    pm = QPixmap(px, px)
+                    pm.fill(Qt.transparent)
+                    painter = QPainter(pm)
+                    painter.setRenderHint(QPainter.Antialiasing, True)
+                    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    default_sz = renderer.defaultSize()
+                    if default_sz.isValid() and default_sz.width() > 0 and default_sz.height() > 0:
+                        scale = min(px / float(default_sz.width()), px / float(default_sz.height()))
+                        w = default_sz.width() * scale
+                        h = default_sz.height() * scale
+                        target = QRectF((px - w) * 0.5, (px - h) * 0.5, w, h)
+                    else:
+                        target = QRectF(0.0, 0.0, float(px), float(px))
+                    renderer.render(painter, target)
+                    painter.end()
+                    pm.setDevicePixelRatio(dpr)
+                    return pm
+            except Exception:
+                pass
+            try:
+                pm = QIcon(svg_path).pixmap(QSize(px, px))
+                if not pm.isNull():
+                    scaled = pm.scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    scaled.setDevicePixelRatio(dpr)
+                    return scaled
+            except Exception:
+                pass
+
+        png_candidates = (
+            os.path.join(self.base_dir, "Data", "icons", ".jarvis_svg_cache.png"),
+            os.path.join(self.base_dir, "Data", "icons", "jarvis_icon.png"),
+        )
+        for png_path in png_candidates:
+            if not os.path.exists(png_path):
+                continue
+            pm = QPixmap(png_path)
+            if not pm.isNull():
+                scaled = pm.scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                scaled.setDevicePixelRatio(dpr)
+                return scaled
+
+        return QPixmap()
+
     def initUI(self):
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -611,14 +675,13 @@ class InputPopup(QDialog):
         self.icon_label.setFixedSize(28, 28)
         self.icon_label.setAlignment(Qt.AlignCenter)
 
-        icon_path = os.path.join(self.base_dir, "Data", "icons", "jarvis_icon.png")
-        pixmap = QPixmap(icon_path)
+        pixmap = self._load_jarvis_icon_pixmap(26)
         if not pixmap.isNull():
-            self.icon_label.setPixmap(pixmap.scaled(
-                26, 26, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.icon_label.setPixmap(pixmap)
             self.icon_label.setStyleSheet(
                 "background: transparent; border: none;"
             )
+            self.setWindowIcon(QIcon(pixmap))
         else:
             self.icon_label.setText("J")
             self.icon_label.setFont(QFont(self.font_eng.family(), 16, QFont.Black))
