@@ -11,9 +11,10 @@ from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkRepl
 from PyQt5.QtCore import Qt, QUrl, QTimer, QRectF, QPointF, QByteArray
 from PyQt5.QtWidgets import QTextBrowser, QFrame, QSizePolicy, QApplication
 from PyQt5.QtGui import (
-    QColor, QImage, QPainter, QPainterPath, QPen,
+    QColor, QImage, QPainter, QPainterPath, QPen, QBrush,
     QTextDocument, QPalette, QDesktopServices, QFont,
-    QFontMetrics, QLinearGradient, QTextBlockFormat, QTextCursor
+    QFontMetrics, QLinearGradient, QRadialGradient,
+    QTextBlockFormat, QTextCursor, QTextFormat, QTextTable
 )
 from PyQt5.QtSvg import QSvgRenderer
 
@@ -41,6 +42,10 @@ class AsyncTextBrowser(QTextBrowser):
     IMG_W = 656
     IMG_H = 308
 
+    _CODE_TABLE_MARKER = QColor(1, 2, 3)
+    _CODE_TABLE_PROP = QTextFormat.UserProperty + 10
+    _DEFAULT_TRI = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+
     USER_AGENT = (
         b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         b"AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -59,6 +64,8 @@ class AsyncTextBrowser(QTextBrowser):
         self.active_placeholders = {}
         self.active_replies = {}
         self.code_snippets = []
+        self._has_code_cards = False
+        self._code_cards_cache = None
         self.MAX_CACHE_SIZE = 100
         self.MAX_RAW_CACHE_SIZE = 35
         self.CACHE_TTL = 30
@@ -101,12 +108,30 @@ class AsyncTextBrowser(QTextBrowser):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setStyleSheet("background: transparent; border: none; outline: none;")
+        self.viewport().setAutoFillBackground(False)
         self.document().setDocumentMargin(0.0)
 
         palette = self.palette()
-        palette.setColor(QPalette.Highlight, QColor(191, 90, 242, 110))
+        palette.setColor(QPalette.Highlight, QColor(56, 189, 248, 92))
         palette.setColor(QPalette.HighlightedText, QColor(255, 255, 255, 255))
         self.setPalette(palette)
+
+    def _get_tri_colors(self):
+        tri = getattr(self.parent_popup, "current_tri", None)
+        if tri is not None and len(tri) == 3:
+            return tuple(
+                tuple(max(0, min(255, int(c))) for c in col)
+                for col in tri
+            )
+        return self._DEFAULT_TRI
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._code_cards_cache = None
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.viewport().update()
 
     def _on_scroll_activity(self):
         self.scroll_indicator_alpha = 1.0
@@ -116,7 +141,7 @@ class AsyncTextBrowser(QTextBrowser):
 
     def _tick_scroll_indicator(self):
         if self.underMouse():
-            target = 0.72
+            target = 0.78
         else:
             target = 0.0
         diff = target - self.scroll_indicator_alpha
@@ -130,7 +155,7 @@ class AsyncTextBrowser(QTextBrowser):
 
     def enterEvent(self, event):
         if self.verticalScrollBar().maximum() > 0:
-            self.scroll_indicator_alpha = max(self.scroll_indicator_alpha, 0.72)
+            self.scroll_indicator_alpha = max(self.scroll_indicator_alpha, 0.78)
             if not self.scroll_fade_timer.isActive():
                 self.scroll_fade_timer.start()
             self.viewport().update()
@@ -141,11 +166,40 @@ class AsyncTextBrowser(QTextBrowser):
             self.scroll_fade_timer.start()
         super().leaveEvent(event)
 
+    def _iter_tables(self, frame):
+        if frame is None:
+            return
+        for child in frame.childFrames():
+            if isinstance(child, QTextTable):
+                yield child
+            for sub in self._iter_tables(child):
+                yield sub
+
     def normalize_document_layout(self):
         doc = self.document()
         if doc is None:
             return
         doc.setDocumentMargin(0.0)
+
+        marker_rgb = self._CODE_TABLE_MARKER.rgb()
+        found_code = False
+        root = doc.rootFrame()
+        if root is not None:
+            for table in self._iter_tables(root):
+                tfmt = table.frameFormat()
+                bg = tfmt.background()
+                if (
+                    (bg.style() != Qt.NoBrush and bg.color().rgb() == marker_rgb)
+                    or (tfmt.hasProperty(self._CODE_TABLE_PROP) and bool(tfmt.property(self._CODE_TABLE_PROP)))
+                ):
+                    tfmt.setBackground(QBrush(Qt.NoBrush))
+                    tfmt.setBorder(0.0)
+                    tfmt.setProperty(self._CODE_TABLE_PROP, True)
+                    table.setFrameFormat(tfmt)
+                    found_code = True
+
+        self._has_code_cards = found_code
+        self._code_cards_cache = None
 
         block = doc.begin()
         while block.isValid():
@@ -181,6 +235,149 @@ class AsyncTextBrowser(QTextBrowser):
             else:
                 cursor = QTextCursor(last_block)
                 cursor.setBlockFormat(fmt)
+
+    def _get_code_card_rects(self):
+        if not self._has_code_cards:
+            return ()
+        if self._code_cards_cache is not None:
+            return self._code_cards_cache
+
+        doc = self.document()
+        if doc is None:
+            self._code_cards_cache = ()
+            return self._code_cards_cache
+        layout = doc.documentLayout()
+        root = doc.rootFrame()
+        if layout is None or root is None:
+            self._code_cards_cache = ()
+            return self._code_cards_cache
+
+        cards = []
+        for table in self._iter_tables(root):
+            tfmt = table.frameFormat()
+            if not (tfmt.hasProperty(self._CODE_TABLE_PROP) and bool(tfmt.property(self._CODE_TABLE_PROP))):
+                continue
+            r = layout.frameBoundingRect(table)
+            if r.width() <= 4.0 or r.height() <= 4.0:
+                continue
+            divider_y = -1.0
+            if table.rows() >= 2:
+                h_cell = table.cellAt(0, 0)
+                b_cell = table.cellAt(1, 0)
+                h_block = h_cell.lastCursorPosition().block()
+                b_block = b_cell.firstCursorPosition().block()
+                if h_block.isValid() and b_block.isValid():
+                    h_bot = layout.blockBoundingRect(h_block).bottom()
+                    b_top = layout.blockBoundingRect(b_block).top()
+                    if b_top > h_bot:
+                        divider_y = (h_bot + b_top) * 0.5
+                    else:
+                        divider_y = h_bot + 6.0
+            cards.append((r.top(), r.bottom(), r.left(), r.right(), divider_y))
+
+        self._code_cards_cache = tuple(cards)
+        return self._code_cards_cache
+
+    def _paint_code_cards(self, clip_rect):
+        cards = self._get_code_card_rects()
+        if not cards:
+            return
+
+        vbar = self.verticalScrollBar()
+        hbar = self.horizontalScrollBar()
+        offset_y = vbar.value() if vbar else 0
+        offset_x = hbar.value() if hbar else 0
+        clip_top = clip_rect.top() - 8
+        clip_bottom = clip_rect.bottom() + 8
+        vp_w = float(self.viewport().width())
+        c0, c1, c2 = self._get_tri_colors()
+
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setClipRect(clip_rect)
+
+        for top_d, bot_d, left_d, right_d, div_d in cards:
+            top = top_d - offset_y
+            bottom = bot_d - offset_y
+            if bottom < clip_top or top > clip_bottom:
+                continue
+            left = max(0.75, left_d - offset_x)
+            right = min(vp_w - 0.75, right_d - offset_x)
+            w = max(24.0, right - left)
+            h = max(24.0, bottom - top)
+            rect = QRectF(left, top, w, h)
+            radius = 12.0
+
+            card_clip = QPainterPath()
+            card_clip.addRoundedRect(rect, radius, radius)
+
+            painter.save()
+            painter.setClipPath(card_clip, Qt.IntersectClip)
+            painter.setPen(Qt.NoPen)
+
+            bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            bg_grad.setColorAt(0.0, QColor(10, 12, 19, 236))
+            bg_grad.setColorAt(0.45, QColor(7, 8, 14, 244))
+            bg_grad.setColorAt(1.0, QColor(5, 6, 11, 248))
+            painter.setBrush(bg_grad)
+            painter.drawRect(rect)
+
+            if div_d > 0.0:
+                div_y = div_d - offset_y
+                header_h = max(22.0, min(h * 0.45, div_y - top))
+
+                head_grad = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + header_h))
+                head_grad.setColorAt(0.0, QColor(255, 255, 255, 14))
+                head_grad.setColorAt(1.0, QColor(255, 255, 255, 6))
+                painter.setBrush(head_grad)
+                painter.drawRect(QRectF(rect.left(), rect.top(), rect.width(), header_h))
+
+                head_aura = QRadialGradient(
+                    QPointF(rect.left() + 18.0, rect.top() + header_h * 0.5),
+                    min(160.0, rect.width() * 0.35),
+                )
+                head_aura.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 24))
+                head_aura.setColorAt(1.0, QColor(c0[0], c0[1], c0[2], 0))
+                painter.setBrush(head_aura)
+                painter.drawRect(QRectF(rect.left(), rect.top(), rect.width(), header_h))
+
+                pill_h = max(8.0, header_h - 14.0)
+                pill_rect = QRectF(rect.left() + 7.5, rect.top() + (header_h - pill_h) * 0.5, 2.4, pill_h)
+                pill_grad = QLinearGradient(pill_rect.topLeft(), pill_rect.bottomLeft())
+                pill_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 240))
+                pill_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], 235))
+                pill_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 225))
+                painter.setBrush(pill_grad)
+                painter.drawRoundedRect(pill_rect, 1.2, 1.2)
+
+                div_grad = QLinearGradient(rect.left(), rect.top() + header_h, rect.right(), rect.top() + header_h)
+                div_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 45))
+                div_grad.setColorAt(0.35, QColor(255, 255, 255, 20))
+                div_grad.setColorAt(1.0, QColor(255, 255, 255, 8))
+                painter.setBrush(div_grad)
+                painter.drawRect(QRectF(rect.left(), rect.top() + header_h, rect.width(), 1.0))
+
+            glint_grad = QLinearGradient(rect.topLeft(), rect.topRight())
+            glint_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+            glint_grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], 110))
+            glint_grad.setColorAt(0.45, QColor(255, 255, 255, 48))
+            glint_grad.setColorAt(0.85, QColor(c2[0], c2[1], c2[2], 32))
+            glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setBrush(glint_grad)
+            painter.drawRect(QRectF(rect.left() + 10.0, rect.top() + 0.5, max(0.0, rect.width() - 20.0), 1.0))
+
+            painter.restore()
+
+            border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 88))
+            border_grad.setColorAt(0.32, QColor(255, 255, 255, 32))
+            border_grad.setColorAt(0.72, QColor(c1[0], c1[1], c1[2], 36))
+            border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 60))
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(border_grad, 1.0))
+            painter.drawRoundedRect(rect, radius, radius)
+
+        painter.end()
 
     def _get_dpr(self):
         screen = QApplication.primaryScreen()
@@ -283,13 +480,15 @@ class AsyncTextBrowser(QTextBrowser):
         painter = QPainter(img)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
+        c0, c1, c2 = self._get_tri_colors()
         rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
         path = QPainterPath()
         path.addRoundedRect(rect, 14.0, 14.0)
 
         grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, QColor(28, 30, 39, 242))
-        grad.setColorAt(1.0, QColor(16, 17, 23, 248))
+        grad.setColorAt(0.0, QColor(15, 18, 28, 240))
+        grad.setColorAt(0.55, QColor(10, 11, 18, 246))
+        grad.setColorAt(1.0, QColor(7, 8, 14, 250))
         painter.fillPath(path, grad)
 
         painter.save()
@@ -298,49 +497,60 @@ class AsyncTextBrowser(QTextBrowser):
         if is_card:
             hero_h = 222.0
             shimmer_rect = QRectF(1.0, 1.0, w - 2.0, hero_h)
-            painter.fillRect(shimmer_rect, QColor(255, 255, 255, 7))
-            painter.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+            painter.fillRect(shimmer_rect, QColor(255, 255, 255, 6))
+            painter.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
             painter.drawLine(QPointF(1.0, hero_h), QPointF(w - 1.0, hero_h))
 
             bar1 = QPainterPath()
-            bar1.addRoundedRect(QRectF(18.0, hero_h + 18.0, w * 0.48, 13.0), 6.5, 6.5)
-            painter.fillPath(bar1, QColor(255, 255, 255, 24))
+            bar1.addRoundedRect(QRectF(18.0, hero_h + 18.0, w * 0.48, 12.0), 6.0, 6.0)
+            painter.fillPath(bar1, QColor(255, 255, 255, 22))
 
             bar2 = QPainterPath()
-            bar2.addRoundedRect(QRectF(18.0, hero_h + 40.0, w * 0.74, 10.0), 5.0, 5.0)
-            painter.fillPath(bar2, QColor(255, 255, 255, 14))
+            bar2.addRoundedRect(QRectF(18.0, hero_h + 40.0, w * 0.74, 9.5), 4.8, 4.8)
+            painter.fillPath(bar2, QColor(255, 255, 255, 13))
 
             bar3 = QPainterPath()
-            bar3.addRoundedRect(QRectF(18.0, hero_h + 62.0, w * 0.24, 9.0), 4.5, 4.5)
-            painter.fillPath(bar3, QColor(191, 90, 242, 42))
+            bar3.addRoundedRect(QRectF(18.0, hero_h + 62.0, w * 0.24, 8.5), 4.2, 4.2)
+            painter.fillPath(bar3, QColor(c0[0], c0[1], c0[2], 52))
 
             text_rect = QRectF(0.0, 0.0, float(w), hero_h)
         else:
             text_rect = QRectF(0.0, 0.0, float(w), float(h))
 
         if phase >= 0.0:
-            sweep_span = w * 0.65
+            sweep_span = w * 0.62
             cx = -sweep_span + (w + sweep_span * 2.0) * phase
             shimmer_grad = QLinearGradient(
                 QPointF(cx - sweep_span * 0.5, 0.0),
                 QPointF(cx + sweep_span * 0.5, h * 0.35),
             )
             shimmer_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-            shimmer_grad.setColorAt(0.45, QColor(196, 138, 249, 18))
-            shimmer_grad.setColorAt(0.5, QColor(255, 255, 255, 32))
-            shimmer_grad.setColorAt(0.55, QColor(196, 138, 249, 18))
+            shimmer_grad.setColorAt(0.40, QColor(c0[0], c0[1], c0[2], 20))
+            shimmer_grad.setColorAt(0.50, QColor(255, 255, 255, 30))
+            shimmer_grad.setColorAt(0.60, QColor(c2[0], c2[1], c2[2], 18))
             shimmer_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.fillRect(rect, shimmer_grad)
 
+        glint_grad = QLinearGradient(rect.topLeft(), rect.topRight())
+        glint_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+        glint_grad.setColorAt(0.18, QColor(c0[0], c0[1], c0[2], 95))
+        glint_grad.setColorAt(0.50, QColor(255, 255, 255, 45))
+        glint_grad.setColorAt(0.84, QColor(c2[0], c2[1], c2[2], 32))
+        glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(QRectF(rect.left() + 12.0, rect.top() + 0.5, rect.width() - 24.0, 1.0), glint_grad)
+
         painter.restore()
 
-        painter.setPen(QColor(186, 188, 205, 215))
+        painter.setPen(QColor(203, 213, 225, 210))
         font = QFont(getattr(self.parent_popup, "eng_font", "Segoe UI"), 9, QFont.DemiBold)
         painter.setFont(font)
         painter.drawText(text_rect, Qt.AlignCenter, text)
 
-        pen = QPen(QColor(255, 255, 255, 30), 1.1)
-        painter.strokePath(path, pen)
+        border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 78))
+        border_grad.setColorAt(0.45, QColor(255, 255, 255, 26))
+        border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 48))
+        painter.strokePath(path, QPen(border_grad, 1.05))
         painter.end()
         return img
 
@@ -698,6 +908,7 @@ class AsyncTextBrowser(QTextBrowser):
     def _style_simple_image(self, raw_image, url):
         w, h = self.IMG_W, self.IMG_H
         styled_img, dpr = self._new_canvas(w, h)
+        c0, c1, c2 = self._get_tri_colors()
 
         painter = QPainter(styled_img)
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -706,7 +917,7 @@ class AsyncTextBrowser(QTextBrowser):
         rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
         path = QPainterPath()
         path.addRoundedRect(rect, 14.0, 14.0)
-        painter.fillPath(path, QColor(14, 15, 20))
+        painter.fillPath(path, QColor(9, 11, 17))
         painter.setClipPath(path)
 
         orig_w = max(1, raw_image.width())
@@ -733,7 +944,7 @@ class AsyncTextBrowser(QTextBrowser):
                 int(round(h * dpr)),
             )
             painter.drawImage(QRectF(0.0, 0.0, float(w), float(h)), blurred_bg)
-            painter.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QColor(11, 12, 17, 172))
+            painter.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QColor(8, 10, 16, 180))
 
             avail_w = w - 28.0
             avail_h = h - 24.0
@@ -751,7 +962,7 @@ class AsyncTextBrowser(QTextBrowser):
             shadow_rect = QRectF(fx - 2.0, fy + 2.0, fw + 4.0, fh + 4.0)
             shadow_path = QPainterPath()
             shadow_path.addRoundedRect(shadow_rect, 10.0, 10.0)
-            painter.fillPath(shadow_path, QColor(0, 0, 0, 95))
+            painter.fillPath(shadow_path, QColor(0, 0, 0, 105))
 
             inner_rect = QRectF(fx, fy, fw, fh)
             inner_path = QPainterPath()
@@ -760,35 +971,38 @@ class AsyncTextBrowser(QTextBrowser):
             painter.setClipPath(inner_path, Qt.IntersectClip)
             painter.drawImage(inner_rect, scaled_fit)
             painter.restore()
-            painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
+            painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
             painter.drawRoundedRect(inner_rect, 9.0, 9.0)
 
         if is_yt:
             footer_grad = QLinearGradient(0.0, h - 56.0, 0.0, float(h))
             footer_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-            footer_grad.setColorAt(1.0, QColor(8, 9, 13, 195))
+            footer_grad.setColorAt(1.0, QColor(6, 7, 12, 200))
             painter.fillRect(QRectF(0.0, h - 56.0, float(w), 56.0), footer_grad)
 
-            pill_w, pill_h = 62.0, 42.0
+            pill_w, pill_h = 64.0, 44.0
             pill_x, pill_y = (w - pill_w) / 2.0, (h - pill_h) / 2.0
             path_pill = QPainterPath()
-            path_pill.addRoundedRect(pill_x, pill_y, pill_w, pill_h, 12.0, 12.0)
-            painter.fillPath(path_pill, QColor(255, 18, 38, 238))
-            painter.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
+            path_pill.addRoundedRect(pill_x, pill_y, pill_w, pill_h, 13.0, 13.0)
+            yt_grad = QLinearGradient(pill_x, pill_y, pill_x, pill_y + pill_h)
+            yt_grad.setColorAt(0.0, QColor(255, 38, 56, 242))
+            yt_grad.setColorAt(1.0, QColor(215, 14, 34, 242))
+            painter.fillPath(path_pill, yt_grad)
+            painter.setPen(QPen(QColor(255, 255, 255, 72), 1.0))
             painter.drawPath(path_pill)
 
             triangle = QPainterPath()
-            tx, ty = pill_x + 25.0, pill_y + 12.5
+            tx, ty = pill_x + 26.0, pill_y + 13.5
             triangle.moveTo(tx, ty)
             triangle.lineTo(tx + 15.5, ty + 8.5)
             triangle.lineTo(tx, ty + 17.0)
             triangle.closeSubpath()
             painter.fillPath(triangle, QColor(255, 255, 255))
         else:
-            footer_grad = QLinearGradient(0.0, h - 52.0, 0.0, float(h))
+            footer_grad = QLinearGradient(0.0, h - 54.0, 0.0, float(h))
             footer_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-            footer_grad.setColorAt(1.0, QColor(8, 9, 13, 195))
-            painter.fillRect(QRectF(0.0, h - 52.0, float(w), 52.0), footer_grad)
+            footer_grad.setColorAt(1.0, QColor(6, 7, 12, 205))
+            painter.fillRect(QRectF(0.0, h - 54.0, float(w), 54.0), footer_grad)
 
             eng_font = getattr(self.parent_popup, "eng_font", "Segoe UI")
             domain = urllib.parse.urlparse(url).netloc if url.startswith("http") else "Local Media"
@@ -797,31 +1011,45 @@ class AsyncTextBrowser(QTextBrowser):
             badge_font = QFont(eng_font, 8, QFont.DemiBold)
             painter.setFont(badge_font)
             fm_info = QFontMetrics(badge_font)
-            info_w = min(w - 130.0, float(fm_info.horizontalAdvance(info_label) + 18))
+            info_w = min(w - 134.0, float(fm_info.horizontalAdvance(info_label) + 18))
 
-            info_rect = QRectF(12.0, h - 32.0, info_w, 22.0)
+            info_rect = QRectF(12.0, h - 33.0, info_w, 23.0)
             info_path = QPainterPath()
-            info_path.addRoundedRect(info_rect, 7.0, 7.0)
-            painter.fillPath(info_path, QColor(15, 16, 22, 175))
-            painter.setPen(QPen(QColor(255, 255, 255, 32), 0.8))
+            info_path.addRoundedRect(info_rect, 8.0, 8.0)
+            painter.fillPath(info_path, QColor(10, 12, 19, 195))
+            painter.setPen(QPen(QColor(255, 255, 255, 36), 0.9))
             painter.drawPath(info_path)
 
-            painter.setPen(QColor(235, 235, 245, 230))
+            painter.setPen(QColor(232, 238, 248, 236))
             painter.drawText(info_rect.adjusted(9.0, 0.0, -6.0, 0.0), Qt.AlignLeft | Qt.AlignVCenter, info_label)
 
-            zoom_rect = QRectF(w - 86.0, h - 32.0, 74.0, 22.0)
+            zoom_rect = QRectF(w - 88.0, h - 33.0, 76.0, 23.0)
             zoom_path = QPainterPath()
-            zoom_path.addRoundedRect(zoom_rect, 7.0, 7.0)
-            painter.fillPath(zoom_path, QColor(255, 255, 255, 32))
-            painter.setPen(QPen(QColor(255, 255, 255, 55), 0.9))
+            zoom_path.addRoundedRect(zoom_rect, 8.0, 8.0)
+            zoom_grad = QLinearGradient(zoom_rect.topLeft(), zoom_rect.bottomRight())
+            zoom_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 72))
+            zoom_grad.setColorAt(1.0, QColor(c1[0], c1[1], c1[2], 62))
+            painter.fillPath(zoom_path, zoom_grad)
+            painter.setPen(QPen(QColor(255, 255, 255, 72), 0.9))
             painter.drawPath(zoom_path)
 
-            painter.setPen(QColor(255, 255, 255, 242))
+            painter.setPen(QColor(248, 250, 252, 248))
             painter.drawText(zoom_rect, Qt.AlignCenter, "Expand ⤢")
 
+        glint_grad = QLinearGradient(rect.topLeft(), rect.topRight())
+        glint_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+        glint_grad.setColorAt(0.18, QColor(c0[0], c0[1], c0[2], 105))
+        glint_grad.setColorAt(0.50, QColor(255, 255, 255, 65))
+        glint_grad.setColorAt(0.84, QColor(c2[0], c2[1], c2[2], 42))
+        glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(QRectF(rect.left() + 14.0, rect.top() + 0.5, rect.width() - 28.0, 1.0), glint_grad)
+
         painter.setClipping(False)
-        pen = QPen(QColor(255, 255, 255, 38), 1.15)
-        painter.strokePath(path, pen)
+        border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 90))
+        border_grad.setColorAt(0.45, QColor(255, 255, 255, 36))
+        border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 58))
+        painter.strokePath(path, QPen(border_grad, 1.1))
         painter.end()
         return styled_img
 
@@ -830,6 +1058,7 @@ class AsyncTextBrowser(QTextBrowser):
         img_h = 222
         meta = meta or {}
         styled_img, dpr = self._new_canvas(w, h)
+        c0, c1, c2 = self._get_tri_colors()
 
         painter = QPainter(styled_img)
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -838,20 +1067,29 @@ class AsyncTextBrowser(QTextBrowser):
         rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
         path = QPainterPath()
         path.addRoundedRect(rect, 14.0, 14.0)
-        painter.fillPath(path, QColor(20, 21, 28, 250))
+        card_bg = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        card_bg.setColorAt(0.0, QColor(14, 16, 25, 246))
+        card_bg.setColorAt(1.0, QColor(8, 9, 15, 252))
+        painter.fillPath(path, card_bg)
         painter.setClipPath(path)
 
         if raw_image is None or raw_image.isNull():
             hero_grad = QLinearGradient(0.0, 0.0, float(w), float(img_h))
-            hero_grad.setColorAt(0.0, QColor(36, 32, 52))
-            hero_grad.setColorAt(1.0, QColor(21, 22, 31))
+            hero_grad.setColorAt(0.0, QColor(16, 22, 36))
+            hero_grad.setColorAt(0.55, QColor(12, 16, 28))
+            hero_grad.setColorAt(1.0, QColor(19, 15, 32))
             painter.fillRect(QRectF(0.0, 0.0, float(w), float(img_h)), hero_grad)
+
+            hero_glow = QRadialGradient(QPointF(w * 0.25, img_h * 0.35), w * 0.45)
+            hero_glow.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 32))
+            hero_glow.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
+            painter.fillRect(QRectF(0.0, 0.0, float(w), float(img_h)), hero_glow)
 
             domain_label = str(meta.get("domain") or "WEB").upper()
             eng_font = getattr(self.parent_popup, "eng_font", "Segoe UI")
             watermark_font = QFont(eng_font, 15, QFont.Bold)
             painter.setFont(watermark_font)
-            painter.setPen(QColor(196, 138, 249, 90))
+            painter.setPen(QColor(125, 211, 252, 105))
             painter.drawText(QRectF(0.0, 0.0, float(w), float(img_h)), Qt.AlignCenter, domain_label)
         else:
             scaled_hero = self._smooth_downscale(
@@ -867,11 +1105,19 @@ class AsyncTextBrowser(QTextBrowser):
             painter.save()
             painter.setClipRect(QRectF(0.0, 0.0, float(w), float(img_h)), Qt.IntersectClip)
             painter.drawImage(QRectF(img_x, img_y, sw, sh), scaled_hero)
-            hero_fade = QLinearGradient(0.0, img_h - 48.0, 0.0, float(img_h))
-            hero_fade.setColorAt(0.0, QColor(20, 21, 28, 0))
-            hero_fade.setColorAt(1.0, QColor(20, 21, 28, 165))
-            painter.fillRect(QRectF(0.0, img_h - 48.0, float(w), 48.0), hero_fade)
+            hero_fade = QLinearGradient(0.0, img_h - 52.0, 0.0, float(img_h))
+            hero_fade.setColorAt(0.0, QColor(10, 12, 19, 0))
+            hero_fade.setColorAt(1.0, QColor(10, 12, 19, 195))
+            painter.fillRect(QRectF(0.0, img_h - 52.0, float(w), 52.0), hero_fade)
             painter.restore()
+
+        glint_grad = QLinearGradient(rect.topLeft(), rect.topRight())
+        glint_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+        glint_grad.setColorAt(0.18, QColor(c0[0], c0[1], c0[2], 105))
+        glint_grad.setColorAt(0.50, QColor(255, 255, 255, 62))
+        glint_grad.setColorAt(0.84, QColor(c2[0], c2[1], c2[2], 42))
+        glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(QRectF(rect.left() + 14.0, rect.top() + 0.5, rect.width() - 28.0, 1.0), glint_grad)
 
         painter.setClipping(False)
 
@@ -881,31 +1127,37 @@ class AsyncTextBrowser(QTextBrowser):
 
         eng_font = getattr(self.parent_popup, "eng_font", "Segoe UI")
 
-        painter.setPen(QColor(255, 255, 255, 248))
+        painter.setPen(QColor(248, 250, 252, 248))
         title_font = QFont(eng_font, 10, QFont.Bold)
         painter.setFont(title_font)
         fm_title = QFontMetrics(title_font)
-        elided_title = fm_title.elidedText(title, Qt.ElideRight, w - 34)
-        painter.drawText(17, img_h + 26, elided_title)
+        elided_title = fm_title.elidedText(title, Qt.ElideRight, w - 36)
+        painter.drawText(18, img_h + 26, elided_title)
 
-        painter.setPen(QColor(175, 177, 194, 225))
+        painter.setPen(QColor(172, 182, 204, 224))
         desc_font = QFont(eng_font, 9, QFont.Normal)
         painter.setFont(desc_font)
         fm_desc = QFontMetrics(desc_font)
-        elided_desc = fm_desc.elidedText(desc, Qt.ElideRight, w - 34)
-        painter.drawText(17, img_h + 50, elided_desc)
+        elided_desc = fm_desc.elidedText(desc, Qt.ElideRight, w - 36)
+        painter.drawText(18, img_h + 50, elided_desc)
 
         if domain:
-            painter.setPen(QColor(196, 138, 249, 235))
+            painter.setPen(QColor(56, 189, 248, 240))
             dom_font = QFont(eng_font, 8, QFont.DemiBold)
             painter.setFont(dom_font)
-            painter.drawText(17, img_h + 74, f"{domain} ↗")
+            painter.drawText(18, img_h + 74, f"{domain} ↗")
 
-        pen = QPen(QColor(255, 255, 255, 36), 1.15)
-        painter.strokePath(path, pen)
+        border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 92))
+        border_grad.setColorAt(0.42, QColor(255, 255, 255, 34))
+        border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 58))
+        painter.strokePath(path, QPen(border_grad, 1.1))
 
-        line_pen = QPen(QColor(255, 255, 255, 20), 1.0)
-        painter.setPen(line_pen)
+        div_grad = QLinearGradient(1.5, float(img_h), float(w - 1.5), float(img_h))
+        div_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 55))
+        div_grad.setColorAt(0.45, QColor(255, 255, 255, 24))
+        div_grad.setColorAt(1.0, QColor(255, 255, 255, 10))
+        painter.setPen(QPen(div_grad, 1.0))
         painter.drawLine(QPointF(1.5, float(img_h)), QPointF(float(w - 1.5), float(img_h)))
 
         painter.end()
@@ -913,21 +1165,34 @@ class AsyncTextBrowser(QTextBrowser):
 
     def _draw_thinking_indicator(self, painter):
         phase = getattr(self.parent_popup, "glow_phase", 0.0)
+        tri = self._get_tri_colors()
         vp = self.viewport()
         cx = vp.width() / 2.0
         cy = vp.height() / 2.0
 
         for i in range(3):
-            offset = phase * 1.6 + i * 0.7
+            col = tri[i]
+            offset = phase * 1.65 + i * 0.78
             alpha_f = (math.sin(offset) + 1.0) * 0.5
-            alpha = int(55 + 165 * alpha_f)
             dot_x = cx - 26.0 + i * 26.0
-            radius = 4.2 + alpha_f * 1.8
+            center = QPointF(dot_x, cy)
+
+            glow_r = 9.5 + alpha_f * 4.5
+            halo = QRadialGradient(center, glow_r)
+            halo.setColorAt(0.0, QColor(col[0], col[1], col[2], int(55 + 95 * alpha_f)))
+            halo.setColorAt(1.0, QColor(col[0], col[1], col[2], 0))
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(191, 90, 242, alpha))
-            painter.drawEllipse(QPointF(dot_x, cy), radius, radius)
+            painter.setBrush(halo)
+            painter.drawEllipse(center, glow_r, glow_r)
+
+            radius = 3.8 + alpha_f * 1.6
+            painter.setBrush(QColor(col[0], col[1], col[2], int(105 + 145 * alpha_f)))
+            painter.drawEllipse(center, radius, radius)
 
     def paintEvent(self, event):
+        if self._has_code_cards:
+            self._paint_code_cards(event.rect())
+
         super().paintEvent(event)
 
         if self.parent_popup is not None:
@@ -947,20 +1212,21 @@ class AsyncTextBrowser(QTextBrowser):
         vp = self.viewport()
         vw = float(vp.width())
         vh = float(vp.height())
+        c0, c1, c2 = self._get_tri_colors()
 
         painter = QPainter(vp)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         if cur_v > 2:
-            top_grad = QLinearGradient(0.0, 0.0, 0.0, 18.0)
-            top_grad.setColorAt(0.0, QColor(18, 19, 25, 210))
-            top_grad.setColorAt(1.0, QColor(18, 19, 25, 0))
-            painter.fillRect(QRectF(0.0, 0.0, vw, 18.0), top_grad)
+            top_grad = QLinearGradient(0.0, 0.0, 0.0, 20.0)
+            top_grad.setColorAt(0.0, QColor(11, 13, 20, 232))
+            top_grad.setColorAt(1.0, QColor(11, 13, 20, 0))
+            painter.fillRect(QRectF(0.0, 0.0, vw, 20.0), top_grad)
 
         if cur_v < max_v - 2:
             bot_grad = QLinearGradient(0.0, vh - 22.0, 0.0, vh)
-            bot_grad.setColorAt(0.0, QColor(11, 12, 16, 0))
-            bot_grad.setColorAt(1.0, QColor(11, 12, 16, 220))
+            bot_grad.setColorAt(0.0, QColor(6, 7, 12, 0))
+            bot_grad.setColorAt(1.0, QColor(6, 7, 12, 238))
             painter.fillRect(QRectF(0.0, vh - 22.0, vw, 22.0), bot_grad)
 
         if self.scroll_indicator_alpha > 0.01:
@@ -972,11 +1238,21 @@ class AsyncTextBrowser(QTextBrowser):
             scroll_ratio = float(cur_v) / float(max_v)
             thumb_y = track_margin + scroll_ratio * (track_h - thumb_h)
 
-            thumb_rect = QRectF(vw - 4.5, thumb_y, 3.2, thumb_h)
+            thumb_rect = QRectF(vw - 4.4, thumb_y, 3.0, thumb_h)
+            a_scale = self.scroll_indicator_alpha
+
+            glow_rect = thumb_rect.adjusted(-1.6, -1.5, 1.6, 1.5)
+            glow_path = QPainterPath()
+            glow_path.addRoundedRect(glow_rect, 2.8, 2.8)
+            painter.fillPath(glow_path, QColor(c0[0], c0[1], c0[2], int(38 * a_scale)))
+
             thumb_path = QPainterPath()
-            thumb_path.addRoundedRect(thumb_rect, 1.6, 1.6)
-            alpha = int(145 * self.scroll_indicator_alpha)
-            painter.fillPath(thumb_path, QColor(215, 218, 235, alpha))
+            thumb_path.addRoundedRect(thumb_rect, 1.5, 1.5)
+            thumb_grad = QLinearGradient(thumb_rect.topLeft(), thumb_rect.bottomLeft())
+            thumb_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(195 * a_scale)))
+            thumb_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], int(175 * a_scale)))
+            thumb_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(185 * a_scale)))
+            painter.fillPath(thumb_path, thumb_grad)
 
         painter.end()
 

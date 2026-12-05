@@ -1,3 +1,4 @@
+import html as html_lib
 import re
 import base64
 import urllib.parse
@@ -45,11 +46,12 @@ class ParserWorker(QThread):
         re.IGNORECASE,
     )
 
-    def __init__(self, full_text, eng_font, hin_font, is_streaming=False):
+    def __init__(self, full_text, eng_font, hin_font, is_streaming=False, code_font=None):
         super().__init__()
         self.full_text = str(full_text or "")
         self.eng_font = eng_font
         self.hin_font = hin_font
+        self.code_font = code_font or "Cascadia Code"
         self.is_streaming = bool(is_streaming)
         self.protected_elements = {}
         self.code_snippets = []
@@ -98,7 +100,7 @@ class ParserWorker(QThread):
         if caption_text and caption_url:
             header_html = (
                 f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.35;">'
-                f'<a href="{caption_url}" style="text-decoration:none; color:#C48AF9; '
+                f'<a href="{caption_url}" style="text-decoration:none; color:#38BDF8; '
                 f'font-weight:600;">{caption_text} ↗</a></p>'
             )
         card_html = (
@@ -115,7 +117,7 @@ class ParserWorker(QThread):
         if caption_text:
             header_html = (
                 f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.35;">'
-                f'<a href="{url}" style="text-decoration:none; color:#C48AF9; '
+                f'<a href="{url}" style="text-decoration:none; color:#38BDF8; '
                 f'font-weight:600;">{caption_text} ↗</a></p>'
             )
         card_html = (
@@ -194,27 +196,32 @@ class ParserWorker(QThread):
                 lexer = get_lexer_by_name("text")
 
             highlighted = highlight(raw_code, lexer, formatter)
+            highlighted = highlighted.replace("color: #75715e", "color: #848DA8")
+            safe_lang = html_lib.escape(lang.upper())
+
             html = (
-                f'<table width="100%" cellspacing="0" cellpadding="0" bgcolor="#121318" '
-                f'style="margin-top: 10px; margin-bottom: 12px;">'
-                f'<tr><td bgcolor="#1C1D26" style="padding: 8px 14px;">'
-                f'<table width="100%" cellspacing="0" cellpadding="0" style="margin:0; border:none;">'
+                f'<table width="100%" cellspacing="0" cellpadding="0" bgcolor="#010203" '
+                f'style="margin-top: 10px; margin-bottom: 12px; border: none;">'
                 f'<tr>'
-                f'<td align="left" style="border:none; padding:0;">'
-                f'<span style="color: #9496A6; font-size: 8.5pt; font-weight: 700; '
-                f'font-family: \'{self.eng_font}\', sans-serif; letter-spacing: 1.2px;">{lang.upper()}</span>'
+                f'<td align="left" style="border: none; background: transparent; padding: 8px 8px 7px 17px;">'
+                f'<span style="color: #7DD3FC; font-size: 8pt; font-weight: 700; '
+                f'font-family: \'{self.code_font}\', \'{self.eng_font}\', monospace; '
+                f'letter-spacing: 1.1px;">{safe_lang}</span>'
                 f'</td>'
-                f'<td align="right" style="border:none; padding:0;">'
-                f'<a href="copycode://{code_idx}" style="color: #B4B6C8; text-decoration: none; '
-                f'font-size: 8.5pt; font-weight: 600; font-family: \'{self.eng_font}\', sans-serif;">Copy</a>'
+                f'<td align="right" style="border: none; background: transparent; padding: 8px 14px 7px 8px;">'
+                f'<a href="copycode://{code_idx}" style="color: #94A3B8; text-decoration: none; '
+                f'font-size: 8.2pt; font-weight: 600; '
+                f'font-family: \'{self.eng_font}\', sans-serif;">Copy</a>'
                 f'</td>'
-                f'</tr></table>'
-                f'</td></tr>'
-                f'<tr><td style="padding: 12px 15px;">'
-                f'<pre style="margin: 0; font-family: \'Cascadia Code\', Consolas, monospace; '
-                f'font-size: 10.2pt; line-height: 1.45; color: #E5E5EA; white-space: pre-wrap; word-wrap: break-word;">'
+                f'</tr>'
+                f'<tr>'
+                f'<td colspan="2" style="border: none; background: transparent; padding: 11px 16px 13px 16px;">'
+                f'<pre style="margin: 0; font-family: \'{self.code_font}\', \'Cascadia Code\', Consolas, monospace; '
+                f'font-size: 9.8pt; line-height: 1.48; color: #E8EEF8; white-space: pre-wrap; word-wrap: break-word;">'
                 f'{highlighted}</pre>'
-                f'</td></tr></table>'
+                f'</td>'
+                f'</tr>'
+                f'</table>'
             )
             return self.protect_block(html)
 
@@ -248,7 +255,7 @@ class ParserWorker(QThread):
                     vid_id = yt_match.group(1)
                     return self.protect_block(
                         f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.35;">'
-                        f'<a href="{url}" style="text-decoration:none; color:#C48AF9; font-weight:600;">{display_text} ↗</a></p>'
+                        f'<a href="{url}" style="text-decoration:none; color:#38BDF8; font-weight:600;">{display_text} ↗</a></p>'
                         f'<p style="margin-top: 4px; margin-bottom: 6px; line-height: 100%;">'
                         f'<a href="{url}" style="text-decoration:none;">'
                         f'<img src="img:{_encode_resource_payload(f"https://img.youtube.com/vi/{vid_id}/maxresdefault.jpg")}" width="{self.IMG_W}" height="{self.IMG_H}" alt="yt_preview"></a></p>'
@@ -266,7 +273,7 @@ class ParserWorker(QThread):
                 return self.build_preview_card_html(url, caption_text=clean_disp)
 
             return self.protect_inline(
-                f'<a href="{url}" style="color: #C48AF9; text-decoration: none; font-weight: 600;">{display_text} ↗</a>'
+                f'<a href="{url}" style="color: #38BDF8; text-decoration: none; font-weight: 600;">{display_text} ↗</a>'
             )
 
         return re.sub(pattern, replacer, text)
@@ -322,8 +329,8 @@ class ParserWorker(QThread):
         if not match:
             return md_html
         inline_style = (
-            'style="font-size: 13.2pt; color: #FFFFFF; font-weight: 500; '
-            'line-height: 1.5; margin-bottom: 10px;"'
+            'style="font-size: 12.6pt; color: #F8FAFC; font-weight: 500; '
+            'line-height: 1.54; margin-bottom: 10px;"'
         )
         if match.group(1):
             replacement = f"<p{match.group(1)} {inline_style}>"
@@ -337,31 +344,31 @@ class ParserWorker(QThread):
             body {{
                 margin: 0px;
                 padding: 0px;
-                color: #ECECF2;
+                color: #E6ECF8;
                 font-family: '{self.eng_font}', '{self.hin_font}', 'Segoe UI', sans-serif;
-                font-size: 12pt;
-                line-height: 1.56;
+                font-size: 11.6pt;
+                line-height: 1.58;
                 word-wrap: break-word;
             }}
             h1 {{
-                font-size: 16.5pt;
-                color: #FFFFFF;
+                font-size: 15.8pt;
+                color: #F8FAFC;
                 font-weight: 700;
-                margin-top: 18px;
+                margin-top: 16px;
                 margin-bottom: 8px;
-                border-bottom: 1px solid rgba(255,255,255,0.08);
+                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
                 padding-bottom: 5px;
             }}
             h2 {{
-                font-size: 14.2pt;
-                color: #F7F7FC;
+                font-size: 13.8pt;
+                color: #F1F5F9;
                 font-weight: 700;
                 margin-top: 14px;
                 margin-bottom: 6px;
             }}
             h3 {{
-                font-size: 12.6pt;
-                color: #E2E2F0;
+                font-size: 12.2pt;
+                color: #CBD5E1;
                 font-weight: 600;
                 margin-top: 10px;
                 margin-bottom: 5px;
@@ -372,15 +379,15 @@ class ParserWorker(QThread):
             }}
             blockquote {{
                 margin: 8px 0px 10px 0px;
-                padding: 8px 14px;
-                border-left: 3px solid #BF5AF2;
-                background-color: rgba(191, 90, 242, 0.085);
-                color: #DCDCE8;
+                padding: 9px 14px;
+                border-left: 3px solid #38BDF8;
+                background-color: rgba(56, 189, 248, 0.075);
+                color: #CBD5E1;
                 font-style: italic;
             }}
             ul, ol {{
                 margin-top: 3px;
-                margin-bottom: 8px;
+                margin-bottom: 9px;
                 padding-left: 22px;
             }}
             li {{
@@ -388,7 +395,7 @@ class ParserWorker(QThread):
             }}
             hr {{
                 border: none;
-                border-top: 1px solid rgba(255,255,255,0.08);
+                border-top: 1px solid rgba(255, 255, 255, 0.085);
                 margin: 10px 0px;
             }}
             table {{
@@ -398,31 +405,35 @@ class ParserWorker(QThread):
                 width: 100%;
             }}
             th, td {{
-                border: 1px solid rgba(255,255,255,0.09);
-                padding: 8px 11px;
+                border: 1px solid rgba(255, 255, 255, 0.085);
+                padding: 7px 11px;
                 text-align: left;
-                font-size: 11pt;
+                font-size: 10.6pt;
+                background-color: rgba(255, 255, 255, 0.015);
             }}
             th {{
-                background-color: rgba(255,255,255,0.065);
+                background-color: rgba(255, 255, 255, 0.065);
                 font-weight: 700;
-                color: #FFFFFF;
+                font-size: 9.8pt;
+                color: #F8FAFC;
+                letter-spacing: 0.3px;
             }}
             strong, b {{
-                color: #FFFFFF;
+                color: #F8FAFC;
                 font-weight: 700;
             }}
             code {{
-                background-color: #21222C;
-                color: #E6A8FA;
-                font-family: 'Cascadia Code', Consolas, monospace;
-                font-size: 10.4pt;
+                background-color: rgba(56, 189, 248, 0.11);
+                color: #7DD3FC;
+                font-family: '{self.code_font}', 'Cascadia Code', Consolas, monospace;
+                font-size: 10pt;
             }}
             pre code {{
                 background-color: transparent;
+                color: inherit;
             }}
             a {{
-                color: #C48AF9;
+                color: #38BDF8;
                 text-decoration: none;
                 font-weight: 600;
             }}
