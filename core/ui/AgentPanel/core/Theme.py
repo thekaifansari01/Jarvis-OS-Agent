@@ -1,22 +1,22 @@
 ACCENT_PALETTE = {
-    "search": [10, 132, 255],
-    "deep_task": [255, 65, 105],
-    "python": [48, 130, 200],
+    "search": [0, 229, 255],
+    "deep_task": [255, 45, 85],
+    "python": [56, 189, 248],
     "thinking": [191, 90, 242],
-    "workspace": [255, 159, 10],
-    "communication": [48, 209, 88],
+    "workspace": [56, 189, 248],
+    "communication": [16, 185, 129],
     "confirm_whatsapp": [37, 211, 102],
     "confirm_telegram": [0, 152, 234],
     "confirm_email": [255, 159, 10],
-    "gui": [94, 92, 230],
-    "mobile": [0, 212, 178],
-    "file_transfer": [0, 180, 160],
-    "file_ops": [255, 214, 10],
-    "terminal": [50, 215, 75],
-    "memory": [175, 82, 222],
-    "calendar": [90, 200, 250],
-    "clipboard": [255, 110, 140],
-    "image_gen": [240, 70, 100],
+    "gui": [244, 63, 94],
+    "mobile": [20, 184, 166],
+    "file_transfer": [6, 182, 212],
+    "file_ops": [245, 158, 11],
+    "terminal": [34, 197, 94],
+    "memory": [168, 85, 247],
+    "calendar": [129, 140, 248],
+    "clipboard": [96, 165, 250],
+    "image_gen": [236, 72, 153],
     "done": [48, 209, 88],
     "idle": [0, 240, 255],
     "hitl": [16, 185, 129],
@@ -39,10 +39,10 @@ SYNTAX_TOKENS = {
     "private": "color: #FF79C6; font-weight: bold;",
 }
 
-TEXT_PRIMARY = "#FFFFFF"
-TEXT_SECONDARY = "rgba(235, 235, 250, 0.92)"
-TEXT_BODY = "rgba(244, 244, 252, 0.95)"
-TEXT_MUTED = "rgba(255, 255, 255, 0.36)"
+TEXT_PRIMARY = "#F8FAFC"
+TEXT_SECONDARY = "rgba(226, 232, 240, 0.90)"
+TEXT_BODY = "rgba(241, 245, 255, 0.94)"
+TEXT_MUTED = "rgba(203, 213, 225, 0.42)"
 
 SURFACE_CODE_MARKER = "#010203"
 SURFACE_CODE_BG = "#0a0b10"
@@ -151,6 +151,26 @@ MORPH_STATES = {
         "sheen_opacity": 0.54,
     },
 }
+
+_EXTRA_TRI_COLORS = {
+    "done": MORPH_STATES["verified"]["colors"],
+    "confirm_whatsapp": ((37, 211, 102), (16, 185, 129), (6, 182, 212)),
+    "confirm_telegram": ((0, 152, 234), (56, 189, 248), (99, 102, 241)),
+    "confirm_email": ((255, 159, 10), (245, 158, 11), (236, 72, 153)),
+    "error": ((255, 69, 58), (244, 63, 94), (168, 85, 247)),
+    "warning": ((255, 159, 10), (251, 146, 60), (245, 158, 11)),
+}
+
+
+def get_tri_colors(action_type: str):
+    key = action_type or "idle"
+    if key in _EXTRA_TRI_COLORS:
+        return _EXTRA_TRI_COLORS[key]
+    state = MORPH_STATES.get(key)
+    if state is not None:
+        return state["colors"]
+    return MORPH_STATES["thinking"]["colors"]
+
 
 SPACING = {
     "xs": 4,

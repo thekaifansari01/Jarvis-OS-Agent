@@ -15,7 +15,7 @@ from .styles import PREMIUM_SINGLE_LINE_SCROLLBAR_CSS
 
 from PyQt5.QtCore import (
     Qt, QTimer, QPropertyAnimation, QEasingCurve,
-    QPoint, QRect, QParallelAnimationGroup,
+    QPoint, QPointF, QRect, QRectF, QParallelAnimationGroup,
     pyqtProperty, QSize, QEvent
 )
 from PyQt5.QtWidgets import (
@@ -23,7 +23,8 @@ from PyQt5.QtWidgets import (
     QFrame, QSizePolicy, QPushButton, QTextEdit, QLineEdit
 )
 from PyQt5.QtGui import (
-    QFont, QFontMetrics, QCursor
+    QFont, QFontMetrics, QCursor, QPainter, QLinearGradient,
+    QRadialGradient, QPen, QColor, QPainterPath
 )
 
 from .widgets.ThoughtViewer import ThoughtViewer
@@ -34,7 +35,114 @@ from .widgets.ObservationCard import ObservationCard
 from .core.FontRegistry import (
     install_substitutions, get_ui_font, get_hindi_font, get_code_font,
 )
-from .core.Theme import ACCENT_PALETTE, MOTION
+from .core.Theme import ACCENT_PALETTE, MOTION, get_tri_colors
+
+
+class _ChromaticHairline(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(1)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self._bucket = None
+
+    def set_tri_colors(self, tri_colors):
+        norm = tuple(
+            tuple(max(0, min(255, int(c))) for c in col)
+            for col in tri_colors
+        )
+        bucket = tuple(tuple((c // 12) * 12 for c in col) for col in norm)
+        if bucket != self._bucket:
+            self._tri_colors = norm
+            self._bucket = bucket
+            self.update()
+
+    def paintEvent(self, event):
+        w = float(self.width())
+        if w <= 4.0:
+            return
+        c0, c1, c2 = self._tri_colors
+        painter = QPainter(self)
+        grad = QLinearGradient(0.0, 0.0, w, 0.0)
+        grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+        grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], 88))
+        grad.setColorAt(0.45, QColor(c1[0], c1[1], c1[2], 58))
+        grad.setColorAt(0.82, QColor(c2[0], c2[1], c2[2], 42))
+        grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(grad)
+        painter.drawRect(QRectF(0.0, 0.0, w, 1.0))
+        painter.end()
+
+
+class _GlassPreviewCard(QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tri_colors = ((16, 185, 129), (6, 182, 212), (59, 130, 246))
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMinimumSize(0, 0)
+
+    def minimumSizeHint(self):
+        return QSize(0, 0)
+
+    def set_accent(self, tri_colors):
+        norm = tuple(
+            tuple(max(0, min(255, int(c))) for c in col)
+            for col in tri_colors
+        )
+        if norm != self.tri_colors:
+            self.tri_colors = norm
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = 15.0
+        c0, c1, c2 = self.tri_colors
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(rect, radius, radius)
+
+        painter.save()
+        painter.setClipPath(clip_path)
+
+        fill_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        fill_grad.setColorAt(0.0, QColor(255, 255, 255, 14))
+        fill_grad.setColorAt(0.35, QColor(255, 255, 255, 8))
+        fill_grad.setColorAt(1.0, QColor(255, 255, 255, 5))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(fill_grad)
+        painter.drawRect(rect)
+
+        top_glow = QRadialGradient(
+            QPointF(rect.left() + rect.width() * 0.18, rect.top()),
+            max(160.0, rect.width() * 0.55),
+        )
+        top_glow.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 34))
+        top_glow.setColorAt(0.50, QColor(c1[0], c1[1], c1[2], 12))
+        top_glow.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
+        painter.setBrush(top_glow)
+        painter.drawRect(rect)
+
+        glint_grad = QLinearGradient(rect.topLeft(), rect.topRight())
+        glint_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+        glint_grad.setColorAt(0.20, QColor(c0[0], c0[1], c0[2], 110))
+        glint_grad.setColorAt(0.55, QColor(255, 255, 255, 52))
+        glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setBrush(glint_grad)
+        painter.drawRect(QRectF(rect.left() + 14.0, rect.top() + 0.5, max(0.0, rect.width() - 28.0), 1.0))
+
+        painter.restore()
+
+        border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 95))
+        border_grad.setColorAt(0.45, QColor(255, 255, 255, 26))
+        border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 42))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(border_grad, 1.0))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.end()
 
 
 class AgentPanel(QWidget):
@@ -61,6 +169,8 @@ class AgentPanel(QWidget):
         self.MAX_WIDTH = 1280
         self.MIN_HEIGHT = 160
         self.MAX_HEIGHT = 860
+        self._CHROME_BASE_H = 109
+        self._LAYOUT_SPACING = 9
 
         self.user_width = self.DEFAULT_WIDTH
         self.user_height = self.DEFAULT_HEIGHT
@@ -82,6 +192,7 @@ class AgentPanel(QWidget):
         self._last_geom_key = None
         self._last_min_required_h = 0
         self._font_cache = {}
+        self._last_styled_action = None
 
         self._confirm_queue = deque()
 
@@ -96,8 +207,11 @@ class AgentPanel(QWidget):
         self.active_confirm_id = None
         self.active_confirm_platform = ""
 
-        self.current_rgb = [191.0, 90.0, 242.0]
-        self.target_rgb = [191, 90, 242]
+        init_tri = get_tri_colors("idle")
+        self.current_tri = [[float(c) for c in col] for col in init_tri]
+        self.target_tri = [list(col) for col in init_tri]
+        self.current_rgb = [float(c) for c in init_tri[0]]
+        self.target_rgb = list(init_tri[0])
 
         self.rgb_timer = QTimer(self)
         self.rgb_timer.timeout.connect(self.update_glow_effect)
@@ -195,14 +309,42 @@ class AgentPanel(QWidget):
     def anim_geometry(self, rect):
         self.setGeometry(rect)
 
-    def _get_cached_font(self, base_size, weight=QFont.Medium):
-        key = (self.font_eng, base_size, weight)
+    def _get_cached_font(self, base_size, weight=QFont.Medium, family=None):
+        fam = family if family is not None else self.font_eng
+        key = (fam, base_size, weight)
         f = self._font_cache.get(key)
         if f is None:
-            f = QFont(self.font_eng, base_size, weight)
+            f = QFont(fam, base_size, weight)
             f.setLetterSpacing(QFont.PercentageSpacing, 101)
             self._font_cache[key] = f
         return f
+
+    def _apply_state_chrome(self, action_type: str):
+        if action_type == self._last_styled_action:
+            return
+        self._last_styled_action = action_type
+        tri = get_tri_colors(action_type)
+        r, g, b = tri[0]
+        r2, g2, b2 = tri[2]
+
+        self.detail_pill.setStyleSheet(f"""
+            QLabel {{
+                color: rgba(242, 246, 255, 0.90);
+                background-color: rgba({r}, {g}, {b}, 0.11);
+                border: 1px solid rgba({r}, {g}, {b}, 0.28);
+                border-radius: 8px;
+                padding: 2px 9px;
+            }}
+        """)
+
+        self.meta_live_dot.setStyleSheet(f"""
+            QFrame {{
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                    stop:0 rgb({r}, {g}, {b}), stop:1 rgb({r2}, {g2}, {b2}));
+                border: 1px solid rgba(255, 255, 255, 0.35);
+                border-radius: 3px;
+            }}
+        """)
 
     def initUI(self):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -233,40 +375,31 @@ class AgentPanel(QWidget):
         self.wrapper_layout.addWidget(self.inner_island)
 
         self.layout = QVBoxLayout(self.inner_island)
-        self.layout.setContentsMargins(22, 16, 22, 16)
-        self.layout.setSpacing(10)
+        self.layout.setContentsMargins(20, 14, 20, 15)
+        self.layout.setSpacing(self._LAYOUT_SPACING)
         self.layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(9)
+        header_layout.setSpacing(10)
 
         self.pulse_dot = StatusOrb(self.inner_island)
         self.start_pulse_animation()
 
         self.status_tag = QLabel("Jarvis Ready")
-        self.status_tag.setFont(QFont(self.font_eng, 10, QFont.Bold))
+        self.status_tag.setFont(self._get_cached_font(10, QFont.Bold))
         self.status_tag.setStyleSheet("""
             QLabel {
-                color: rgba(255, 255, 255, 0.96);
+                color: #F8FAFC;
                 background: transparent;
                 border: none;
-                letter-spacing: 0.4px;
+                letter-spacing: 0.35px;
             }
         """)
         self.status_tag.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
         self.detail_pill = QLabel("")
         self.detail_pill.setFont(self._get_cached_font(8, QFont.Medium))
-        self.detail_pill.setStyleSheet("""
-            QLabel {
-                color: rgba(235, 235, 245, 0.82);
-                background-color: rgba(255, 255, 255, 0.07);
-                border: 1px solid rgba(255, 255, 255, 0.10);
-                border-radius: 8px;
-                padding: 2px 9px;
-            }
-        """)
         self.detail_pill.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.detail_pill.hide()
 
@@ -279,35 +412,46 @@ class AgentPanel(QWidget):
         self.meta_capsule.setAttribute(Qt.WA_StyledBackground, True)
         self.meta_capsule.setStyleSheet("""
             QFrame {
-                background-color: rgba(255, 255, 255, 0.048);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 9px;
+                background-color: rgba(255, 255, 255, 0.042);
+                border: 1px solid rgba(255, 255, 255, 0.088);
+                border-radius: 10px;
             }
         """)
         meta_capsule_layout = QHBoxLayout(self.meta_capsule)
-        meta_capsule_layout.setContentsMargins(10, 3, 10, 3)
-        meta_capsule_layout.setSpacing(6)
+        meta_capsule_layout.setContentsMargins(9, 4, 10, 4)
+        meta_capsule_layout.setSpacing(7)
+
+        self.meta_live_dot = QFrame(self.meta_capsule)
+        self.meta_live_dot.setFixedSize(6, 6)
 
         self.phase_label = QLabel("Step 00")
-        self.phase_label.setFont(QFont(self.font_eng, 8, QFont.Bold))
-        self.phase_label.setStyleSheet("color: rgba(255, 255, 255, 0.65); border: none; background: transparent;")
+        self.phase_label.setFont(self._get_cached_font(8, QFont.Bold, self.font_code))
+        self.phase_label.setStyleSheet(
+            "color: rgba(240, 244, 255, 0.80); border: none; background: transparent;"
+        )
         self.phase_label.setAlignment(Qt.AlignCenter)
 
-        self.meta_dot = QLabel("|")
-        self.meta_dot.setFont(QFont(self.font_eng, 8, QFont.Normal))
-        self.meta_dot.setStyleSheet("color: rgba(255, 255, 255, 0.22); border: none; background: transparent;")
+        self.meta_sep = QFrame(self.meta_capsule)
+        self.meta_sep.setFixedSize(1, 10)
+        self.meta_sep.setStyleSheet("background-color: rgba(255, 255, 255, 0.14); border: none;")
 
         self.token_label = QLabel("0 tok")
-        self.token_label.setFont(QFont(self.font_eng, 8, QFont.Medium))
-        self.token_label.setStyleSheet("color: rgba(255, 255, 255, 0.46); border: none; background: transparent;")
+        self.token_label.setFont(self._get_cached_font(8, QFont.Medium, self.font_code))
+        self.token_label.setStyleSheet(
+            "color: rgba(203, 213, 225, 0.56); border: none; background: transparent;"
+        )
         self.token_label.setAlignment(Qt.AlignCenter)
 
+        meta_capsule_layout.addWidget(self.meta_live_dot)
         meta_capsule_layout.addWidget(self.phase_label)
-        meta_capsule_layout.addWidget(self.meta_dot)
+        meta_capsule_layout.addWidget(self.meta_sep)
         meta_capsule_layout.addWidget(self.token_label)
 
         header_layout.addWidget(self.meta_capsule)
         self.layout.addLayout(header_layout)
+
+        self.header_hairline = _ChromaticHairline(self.inner_island)
+        self.layout.addWidget(self.header_hairline)
 
         self.thought_viewer = ThoughtViewer(self.inner_island)
         self.thought_viewer.setMinimumSize(0, 0)
@@ -316,21 +460,10 @@ class AgentPanel(QWidget):
         self.thought_viewer.viewport().setMouseTracking(True)
         self.layout.addWidget(self.thought_viewer, 1)
 
-        self.separator = QFrame()
-        self.separator.setMinimumSize(0, 1)
-        self.separator.setMaximumHeight(1)
-        self.separator.setStyleSheet(
-            "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
-            "stop:0 rgba(255,255,255,0), stop:0.5 rgba(255,255,255,0.16), stop:1 rgba(255,255,255,0)); "
-            "border: none;"
-        )
-        self.layout.addWidget(self.separator)
-        self.separator.hide()
-
         self.obs_card = ObservationCard(self.inner_island)
         self.obs_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         obs_card_layout = QHBoxLayout(self.obs_card)
-        obs_card_layout.setContentsMargins(15, 9, 13, 9)
+        obs_card_layout.setContentsMargins(16, 10, 14, 10)
         obs_card_layout.setSpacing(0)
 
         self.obs_label = QLabel("")
@@ -340,7 +473,7 @@ class AgentPanel(QWidget):
         self.obs_label.setFont(self._get_cached_font(9, QFont.Normal))
         self.obs_label.setStyleSheet("""
             QLabel {
-                color: rgba(232, 232, 244, 0.90);
+                color: rgba(236, 240, 252, 0.92);
                 border: none;
                 background: transparent;
             }
@@ -349,21 +482,12 @@ class AgentPanel(QWidget):
         self.layout.addWidget(self.obs_card)
         self.obs_card.hide()
 
-        self.preview_card = QFrame()
+        self.preview_card = _GlassPreviewCard(self.inner_island)
         self.preview_card.setObjectName("PreviewCard")
-        self.preview_card.setMinimumSize(0, 0)
-        self.preview_card.setAttribute(Qt.WA_StyledBackground, True)
-        self.preview_card.setStyleSheet("""
-            #PreviewCard {
-                background-color: rgba(255, 255, 255, 0.04);
-                border: 1px solid rgba(255, 255, 255, 0.095);
-                border-radius: 15px;
-            }
-        """)
 
         self.preview_layout = QVBoxLayout(self.preview_card)
-        self.preview_layout.setContentsMargins(14, 12, 14, 12)
-        self.preview_layout.setSpacing(8)
+        self.preview_layout.setContentsMargins(15, 14, 15, 13)
+        self.preview_layout.setSpacing(9)
         self.preview_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
         meta_layout = QHBoxLayout()
@@ -371,28 +495,18 @@ class AgentPanel(QWidget):
         meta_layout.setSpacing(8)
 
         self.preview_badge = QLabel("MESSAGE")
-        self.preview_badge.setFont(QFont(self.font_eng, 8, QFont.Bold))
+        self.preview_badge.setFont(self._get_cached_font(8, QFont.Bold))
         self.preview_badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.preview_badge.setStyleSheet("""
-            QLabel {
-                color: #FFFFFF;
-                background-color: rgba(50, 215, 75, 0.25);
-                border: 1px solid rgba(50, 215, 75, 0.55);
-                border-radius: 6px;
-                padding: 2px 8px;
-                letter-spacing: 0.7px;
-            }
-        """)
 
         self.preview_to_label = QLabel("")
-        self.preview_to_label.setFont(self._get_cached_font(9, QFont.Bold))
+        self.preview_to_label.setFont(self._get_cached_font(9, QFont.Medium))
         self.preview_to_label.setStyleSheet("""
             QLabel {
-                color: rgba(255, 255, 255, 0.92);
+                color: rgba(241, 245, 255, 0.92);
                 background-color: rgba(255, 255, 255, 0.055);
-                border: 1px solid rgba(255, 255, 255, 0.085);
-                border-radius: 6px;
-                padding: 2px 9px;
+                border: 1px solid rgba(255, 255, 255, 0.095);
+                border-radius: 7px;
+                padding: 2px 10px;
             }
         """)
         self.preview_to_label.setMinimumSize(0, 0)
@@ -405,104 +519,105 @@ class AgentPanel(QWidget):
 
         self.preview_subject_input = QLineEdit()
         self.preview_subject_input.setMinimumSize(0, 0)
-        self.preview_subject_input.setFixedHeight(30)
+        self.preview_subject_input.setFixedHeight(32)
         self.preview_subject_input.setCursor(Qt.IBeamCursor)
         self.preview_subject_input.setPlaceholderText("Subject...")
         self.preview_subject_input.setFont(self._get_cached_font(10, QFont.Medium))
-        self.preview_subject_input.setStyleSheet("""
-            QLineEdit {
-                background-color: rgba(0, 0, 0, 0.36);
-                color: rgba(255, 255, 255, 0.95);
-                border: 1px solid rgba(255, 255, 255, 0.085);
-                border-radius: 8px;
-                padding: 4px 10px;
-            }
-            QLineEdit:focus {
-                border: 1px solid rgba(255, 255, 255, 0.28);
-                background-color: rgba(0, 0, 0, 0.50);
-            }
-        """)
         self.preview_layout.addWidget(self.preview_subject_input)
         self.preview_subject_input.hide()
 
         self.preview_body_edit = QTextEdit()
         self.preview_body_edit.setMinimumSize(0, 0)
-        self.preview_body_edit.setFixedHeight(82)
+        self.preview_body_edit.setFixedHeight(86)
         self.preview_body_edit.setCursor(Qt.IBeamCursor)
         self.preview_body_edit.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.preview_body_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         body_font = self._get_cached_font(10, QFont.Normal)
         self.preview_body_edit.setFont(body_font)
         self.preview_body_edit.document().setDefaultFont(body_font)
-        self.preview_body_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: rgba(0, 0, 0, 0.36);
-                color: rgba(245, 245, 250, 0.95);
-                border: 1px solid rgba(255, 255, 255, 0.085);
-                border-radius: 10px;
-                padding: 6px 10px;
-                selection-background-color: rgba(191, 90, 242, 0.45);
-            }
-            QTextEdit:focus {
-                border: 1px solid rgba(255, 255, 255, 0.28);
-                background-color: rgba(0, 0, 0, 0.50);
-            }
-        """)
         self.preview_body_edit.verticalScrollBar().setStyleSheet(PREMIUM_SINGLE_LINE_SCROLLBAR_CSS)
         self.preview_layout.addWidget(self.preview_body_edit)
 
         self.preview_attachment_label = QLabel("")
         self.preview_attachment_label.setMinimumSize(0, 0)
-        self.preview_attachment_label.setFixedHeight(22)
-        self.preview_attachment_label.setFont(self._get_cached_font(8, QFont.Bold))
+        self.preview_attachment_label.setFixedHeight(24)
+        self.preview_attachment_label.setFont(self._get_cached_font(8, QFont.Medium))
         self.preview_attachment_label.setStyleSheet("""
             QLabel {
-                color: rgba(235, 235, 245, 0.82);
-                background-color: rgba(255, 255, 255, 0.055);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 6px;
-                padding: 2px 8px;
+                color: rgba(226, 232, 240, 0.86);
+                background-color: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 7px;
+                padding: 2px 9px;
             }
         """)
         self.preview_layout.addWidget(self.preview_attachment_label)
         self.preview_attachment_label.hide()
 
         btn_layout = QHBoxLayout()
-        btn_layout.setContentsMargins(0, 2, 0, 0)
-        btn_layout.setSpacing(8)
+        btn_layout.setContentsMargins(0, 4, 0, 0)
+        btn_layout.setSpacing(6)
 
-        self.preview_hint_label = QLabel("Click text to edit  |  Esc to cancel  |  Ctrl+Enter to send")
-        self.preview_hint_label.setFont(QFont(self.font_eng, 8, QFont.Normal))
-        self.preview_hint_label.setStyleSheet("color: rgba(255, 255, 255, 0.36); background: transparent; border: none;")
-        btn_layout.addWidget(self.preview_hint_label)
+        keycap_css = """
+            QLabel {
+                color: rgba(226, 232, 240, 0.72);
+                background-color: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(255, 255, 255, 0.13);
+                border-radius: 5px;
+                padding: 1px 6px;
+            }
+        """
+        hint_text_css = "color: rgba(203, 213, 225, 0.42); background: transparent; border: none;"
+
+        key_esc = QLabel("Esc")
+        key_esc.setFont(self._get_cached_font(7, QFont.Bold, self.font_code))
+        key_esc.setStyleSheet(keycap_css)
+
+        lbl_cancel = QLabel("cancel")
+        lbl_cancel.setFont(self._get_cached_font(8, QFont.Normal))
+        lbl_cancel.setStyleSheet(hint_text_css)
+
+        key_send = QLabel("Ctrl+Enter")
+        key_send.setFont(self._get_cached_font(7, QFont.Bold, self.font_code))
+        key_send.setStyleSheet(keycap_css)
+
+        lbl_send = QLabel("send")
+        lbl_send.setFont(self._get_cached_font(8, QFont.Normal))
+        lbl_send.setStyleSheet(hint_text_css)
+
+        btn_layout.addWidget(key_esc)
+        btn_layout.addWidget(lbl_cancel)
+        btn_layout.addSpacing(4)
+        btn_layout.addWidget(key_send)
+        btn_layout.addWidget(lbl_send)
         btn_layout.addStretch()
 
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
-        self.cancel_btn.setFixedSize(90, 30)
-        self.cancel_btn.setFont(QFont(self.font_eng, 9, QFont.Bold))
+        self.cancel_btn.setFixedSize(88, 32)
+        self.cancel_btn.setFont(self._get_cached_font(9, QFont.Bold))
         self.cancel_btn.setStyleSheet("""
             QPushButton {
-                background-color: rgba(255, 69, 58, 0.14);
-                color: #FF6961;
-                border: 1px solid rgba(255, 69, 58, 0.32);
-                border-radius: 9px;
+                background-color: rgba(255, 255, 255, 0.048);
+                color: rgba(241, 245, 255, 0.80);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 10px;
             }
             QPushButton:hover {
-                background-color: rgba(255, 69, 58, 0.28);
-                border: 1px solid rgba(255, 69, 58, 0.58);
+                background-color: rgba(255, 69, 58, 0.20);
+                border: 1px solid rgba(255, 69, 58, 0.48);
                 color: #FFFFFF;
             }
             QPushButton:pressed {
-                background-color: rgba(255, 69, 58, 0.40);
+                background-color: rgba(255, 69, 58, 0.34);
             }
         """)
         self.cancel_btn.clicked.connect(lambda: self.handle_confirm_decision(False))
 
         self.send_btn = QPushButton("Send Now")
         self.send_btn.setCursor(Qt.PointingHandCursor)
-        self.send_btn.setFixedSize(114, 30)
-        self.send_btn.setFont(QFont(self.font_eng, 9, QFont.Bold))
+        self.send_btn.setFixedSize(116, 32)
+        self.send_btn.setFont(self._get_cached_font(9, QFont.Bold))
         self.send_btn.clicked.connect(lambda: self.handle_confirm_decision(True))
 
         btn_layout.addWidget(self.cancel_btn)
@@ -513,6 +628,8 @@ class AgentPanel(QWidget):
         self.preview_card.hide()
 
         self.outer_layout.addWidget(self.container)
+
+        self._apply_state_chrome("idle")
 
         self.hide_timer = QTimer(self)
         self.hide_timer.setSingleShot(True)
@@ -663,7 +780,8 @@ class AgentPanel(QWidget):
             or (self.obs_card.isVisible() and bool(self.obs_label.text().strip()))
         )
         in_confirm = self.awaiting_confirmation and self.preview_card.isVisible()
-        height_offset = 122 if has_extra_card else 112
+        base_offset = self._CHROME_BASE_H + self._LAYOUT_SPACING
+        height_offset = base_offset + (self._LAYOUT_SPACING if has_extra_card else 0)
 
         if not self._current_thought_text.strip():
             if has_extra_card:
@@ -673,14 +791,14 @@ class AgentPanel(QWidget):
             self.thought_viewer.show()
             if self._user_resized and not in_confirm:
                 return max(28, self.user_height - height_offset)
-            return max(28, self.MIN_HEIGHT - 112)
+            return max(28, self.MIN_HEIGHT - base_offset)
 
         if in_confirm:
             max_h = 88
         elif self._user_resized:
             max_h = max(28, self.user_height - height_offset)
         else:
-            max_h = max(88, self.user_height - 112)
+            max_h = max(88, self.user_height - base_offset)
 
         if max_h != self._last_max_h:
             self._last_max_h = max_h
@@ -705,7 +823,7 @@ class AgentPanel(QWidget):
                 and self._last_sync_height > 0):
             return self._last_sync_height
 
-        avail_w = max(200, for_width - 98)
+        avail_w = max(200, for_width - 96)
         doc = self.thought_viewer.document()
         if not self.thought_viewer.isVisible() or for_width != self.width() or doc.textWidth() <= 0:
             if abs(doc.textWidth() - avail_w) > 8:
@@ -727,11 +845,11 @@ class AgentPanel(QWidget):
 
     def get_extra_cards_height(self, for_width: int) -> int:
         if self.awaiting_confirmation and self.preview_card.isVisible():
-            extra_height = 178
+            extra_height = 192
             if self.preview_subject_input.isVisible():
-                extra_height += 38
+                extra_height += 41
             if self.preview_attachment_label.isVisible():
-                extra_height += 30
+                extra_height += 33
             if self.preview_card.height() != extra_height:
                 self.preview_card.setFixedHeight(extra_height)
             return extra_height
@@ -741,7 +859,7 @@ class AgentPanel(QWidget):
             fm = QFontMetrics(self.obs_label.font())
             avail_w = max(180, for_width - 118)
             bound = fm.boundingRect(0, 0, avail_w, 300, Qt.TextWordWrap, self.obs_label.text())
-            obs_h = min(90, max(36, bound.height() + 20))
+            obs_h = min(92, max(38, bound.height() + 22))
             if self.obs_card.height() != obs_h:
                 self.obs_card.setFixedHeight(obs_h)
             return obs_h
@@ -753,6 +871,7 @@ class AgentPanel(QWidget):
         delta = global_pos - self.resize_start_mouse
         start = self.resize_start_geom
         x, y, w, h = start.x(), start.y(), start.width(), start.height()
+        sp = self._LAYOUT_SPACING
 
         is_vertical = "top" in self.resize_edge or "bottom" in self.resize_edge
         is_horizontal = "left" in self.resize_edge or "right" in self.resize_edge
@@ -766,7 +885,7 @@ class AgentPanel(QWidget):
         if self.awaiting_confirmation and self.preview_card.isVisible():
             preview_h = self.get_extra_cards_height(w)
             thought_h = self._last_sync_height if self._last_sync_height > 0 else self.sync_thought_viewer_height(w)
-            h = 102 + (10 + thought_h if thought_h > 0 else 0) + 10 + preview_h
+            h = self._CHROME_BASE_H + (sp + thought_h if thought_h > 0 else 0) + sp + preview_h
             avail = QApplication.primaryScreen().availableGeometry().height() - 24
             h = min(h, avail)
             if "top" in self.resize_edge:
@@ -774,7 +893,7 @@ class AgentPanel(QWidget):
             self.user_width = w
             self.user_height = max(
                 self.MIN_HEIGHT,
-                h - preview_h - (10 + thought_h if thought_h > 0 else 0) - 102,
+                h - preview_h - (sp + thought_h if thought_h > 0 else 0) - self._CHROME_BASE_H,
             )
         else:
             extra_h = self.get_extra_cards_height(w)
@@ -827,16 +946,17 @@ class AgentPanel(QWidget):
             return
 
         w = self.width()
+        sp = self._LAYOUT_SPACING
         thought_h = self.sync_thought_viewer_height(w)
 
         if self.awaiting_confirmation and self.preview_card.isVisible():
             preview_h = self.get_extra_cards_height(w)
-            new_h = 102 + (10 + thought_h if thought_h > 0 else 0) + 10 + preview_h
+            new_h = self._CHROME_BASE_H + (sp + thought_h if thought_h > 0 else 0) + sp + preview_h
             avail = QApplication.primaryScreen().availableGeometry().height() - 24
             new_h = min(new_h, avail)
         else:
             extra_h = self.get_extra_cards_height(w)
-            new_h = 102 + (10 + thought_h if thought_h > 0 else 0) + (10 + extra_h if extra_h > 0 else 0)
+            new_h = self._CHROME_BASE_H + (sp + thought_h if thought_h > 0 else 0) + (sp + extra_h if extra_h > 0 else 0)
 
         if self._last_min_required_h > 0 and new_h < self._last_min_required_h:
             new_h = self._last_min_required_h
@@ -992,7 +1112,7 @@ class AgentPanel(QWidget):
 
         if self._raw_detail_text and self.detail_pill.isVisible():
             fm = QFontMetrics(self.detail_pill.font())
-            max_detail_w = max(110, curr_w - 371)
+            max_detail_w = max(110, curr_w - 376)
             self.detail_pill.setText(fm.elidedText(self._raw_detail_text, Qt.ElideRight, max_detail_w))
 
         if self._raw_to_text and self.preview_card.isVisible():
@@ -1049,22 +1169,33 @@ class AgentPanel(QWidget):
         if self.gradient_phase >= math.pi * 2:
             self.gradient_phase -= math.pi * 2
 
-        self.target_rgb = ACCENT_PALETTE.get(self.current_action_type, [191, 90, 242])
+        target_tri = get_tri_colors(self.current_action_type)
+        self.target_tri = target_tri
+        self.target_rgb = list(target_tri[0])
 
         max_diff = 0.0
-        for i in range(3):
-            diff = self.target_rgb[i] - self.current_rgb[i]
-            if abs(diff) > max_diff:
-                max_diff = abs(diff)
-            if abs(diff) < 0.5:
-                self.current_rgb[i] = float(self.target_rgb[i])
-            else:
-                self.current_rgb[i] += diff * 0.18
+        for idx in range(3):
+            for c_i in range(3):
+                diff = target_tri[idx][c_i] - self.current_tri[idx][c_i]
+                if abs(diff) > max_diff:
+                    max_diff = abs(diff)
+                if abs(diff) < 0.5:
+                    self.current_tri[idx][c_i] = float(target_tri[idx][c_i])
+                else:
+                    self.current_tri[idx][c_i] += diff * 0.18
 
+        self.current_rgb = [
+            self.current_tri[0][0],
+            self.current_tri[0][1],
+            self.current_tri[0][2],
+        ]
+
+        tri_snapshot = tuple(tuple(col) for col in self.current_tri)
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
-        self.container.update_visuals(self.current_rgb, self.gradient_phase)
+        self.container.update_visuals(self.current_rgb, self.gradient_phase, tri_snapshot)
+        self.header_hairline.set_tri_colors(tri_snapshot)
         if self.obs_card.isVisible():
-            self.obs_card.set_accent(self.current_rgb)
+            self.obs_card.set_accent(self.current_rgb, tri_snapshot)
 
         if max_diff < 0.5 and self.current_action_type in ("done", "idle") and not self.awaiting_confirmation:
             self.rgb_timer.stop()
@@ -1076,7 +1207,10 @@ class AgentPanel(QWidget):
 
     def reset_island_style(self):
         self.current_action_type = "idle"
-        self.target_rgb = list(ACCENT_PALETTE.get("idle", [0, 240, 255]))
+        idle_tri = get_tri_colors("idle")
+        self.target_tri = [list(col) for col in idle_tri]
+        self.target_rgb = list(idle_tri[0])
+        self._apply_state_chrome("idle")
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self._invalidate_height_cache()
 
@@ -1107,10 +1241,15 @@ class AgentPanel(QWidget):
                 self.custom_pos = None
 
         fixed_width = self.user_width
+        sp = self._LAYOUT_SPACING
         thought_h = self.sync_thought_viewer_height(fixed_width)
         extra_height = self.get_extra_cards_height(fixed_width)
 
-        fixed_height = 102 + (10 + thought_h if thought_h > 0 else 0) + (10 + extra_height if extra_height > 0 else 0)
+        fixed_height = (
+            self._CHROME_BASE_H
+            + (sp + thought_h if thought_h > 0 else 0)
+            + (sp + extra_height if extra_height > 0 else 0)
+        )
 
         geom_key = (
             fixed_width,
@@ -1155,35 +1294,41 @@ class AgentPanel(QWidget):
             "whatsapp": (
                 "WHATSAPP",
                 "confirm_whatsapp",
-                "rgba(37, 211, 102, 0.22)",
-                "rgba(37, 211, 102, 0.65)",
+                (37, 211, 102),
                 "#25D366",
-                "#1DA851",
+                "#10B981",
+                "#2EE070",
+                "#14C98E",
             ),
             "telegram": (
                 "TELEGRAM",
                 "confirm_telegram",
-                "rgba(0, 152, 234, 0.22)",
-                "rgba(0, 152, 234, 0.65)",
+                (0, 152, 234),
                 "#0098EA",
-                "#007ACC",
+                "#0284C7",
+                "#14A8F8",
+                "#0EA5E9",
             ),
             "email": (
                 "EMAIL",
                 "confirm_email",
-                "rgba(255, 149, 0, 0.22)",
-                "rgba(255, 149, 0, 0.65)",
-                "#FF9500",
-                "#CC7700",
+                (255, 159, 10),
+                "#FF9F0A",
+                "#E86A17",
+                "#FFAE2B",
+                "#F07926",
             ),
         }
 
-        badge_text, action_type, badge_bg, badge_border, btn_bg, btn_hover = theme_styles.get(
+        badge_text, action_type, rgb_p, g_start, g_end, h_start, h_end = theme_styles.get(
             platform,
-            ("MESSAGE", "communication", "rgba(50, 215, 75, 0.22)", "rgba(50, 215, 75, 0.65)", "#32D74B", "#28B43E"),
+            ("MESSAGE", "communication", (16, 185, 129), "#10B981", "#0891B2", "#14C98E", "#06B6D4"),
         )
+        pr, pg, pb = rgb_p
 
         self.current_action_type = action_type
+        self._apply_state_chrome(action_type)
+        self.preview_card.set_accent(get_tri_colors(action_type))
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.status_tag.setText(f"Approve {badge_text.capitalize()}")
         self.detail_pill.hide()
@@ -1192,26 +1337,59 @@ class AgentPanel(QWidget):
         self.preview_badge.setStyleSheet(f"""
             QLabel {{
                 color: #FFFFFF;
-                background-color: {badge_bg};
-                border: 1px solid {badge_border};
-                border-radius: 6px;
-                padding: 2px 8px;
-                letter-spacing: 0.7px;
+                background-color: rgba({pr}, {pg}, {pb}, 0.20);
+                border: 1px solid rgba({pr}, {pg}, {pb}, 0.58);
+                border-radius: 7px;
+                padding: 2px 9px;
+                letter-spacing: 0.8px;
+            }}
+        """)
+
+        self.preview_subject_input.setStyleSheet(f"""
+            QLineEdit {{
+                background-color: rgba(4, 5, 10, 0.56);
+                color: #F8FAFC;
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 9px;
+                padding: 4px 11px;
+                selection-background-color: rgba({pr}, {pg}, {pb}, 0.42);
+            }}
+            QLineEdit:focus {{
+                border: 1px solid rgba({pr}, {pg}, {pb}, 0.62);
+                background-color: rgba(4, 5, 10, 0.72);
+            }}
+        """)
+
+        self.preview_body_edit.setStyleSheet(f"""
+            QTextEdit {{
+                background-color: rgba(4, 5, 10, 0.56);
+                color: rgba(244, 247, 255, 0.96);
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 10px;
+                padding: 7px 11px;
+                selection-background-color: rgba({pr}, {pg}, {pb}, 0.42);
+            }}
+            QTextEdit:focus {{
+                border: 1px solid rgba({pr}, {pg}, {pb}, 0.62);
+                background-color: rgba(4, 5, 10, 0.72);
             }}
         """)
 
         self.send_btn.setStyleSheet(f"""
             QPushButton {{
-                background-color: {btn_bg};
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                    stop:0 {g_start}, stop:1 {g_end});
                 color: #FFFFFF;
-                border: none;
-                border-radius: 9px;
+                border: 1px solid rgba(255, 255, 255, 0.24);
+                border-radius: 10px;
             }}
             QPushButton:hover {{
-                background-color: {btn_hover};
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                    stop:0 {h_start}, stop:1 {h_end});
+                border: 1px solid rgba(255, 255, 255, 0.38);
             }}
             QPushButton:pressed {{
-                background-color: rgba(255, 255, 255, 0.25);
+                background-color: {g_end};
             }}
         """)
 
@@ -1241,7 +1419,6 @@ class AgentPanel(QWidget):
             self.preview_attachment_label.hide()
 
         self.obs_card.hide()
-        self.separator.hide()
         self.preview_card.show()
         self._invalidate_height_cache()
         self.show_panel()
@@ -1262,7 +1439,6 @@ class AgentPanel(QWidget):
         self.preview_card.hide()
         self.preview_subject_input.hide()
         self.preview_attachment_label.hide()
-        self.separator.hide()
         self._invalidate_height_cache()
 
         if approved:
@@ -1271,6 +1447,8 @@ class AgentPanel(QWidget):
         else:
             self.current_action_type = "idle"
             self.status_tag.setText("Message Cancelled")
+
+        self._apply_state_chrome(self.current_action_type)
 
         if not self.rgb_timer.isActive():
             self.rgb_timer.start(MOTION["rgb_tick_ms"])
@@ -1573,7 +1751,7 @@ class AgentPanel(QWidget):
                 if clean_detail != self._raw_detail_text or not self.detail_pill.isVisible():
                     self._raw_detail_text = clean_detail
                     fm = QFontMetrics(self.detail_pill.font())
-                    max_detail_w = max(110, self.user_width - 371)
+                    max_detail_w = max(110, self.user_width - 376)
                     elided_detail = fm.elidedText(clean_detail, Qt.ElideRight, max_detail_w)
                     self.detail_pill.setText(elided_detail)
                     self.detail_pill.show()
@@ -1589,6 +1767,7 @@ class AgentPanel(QWidget):
                 self.phase_label.setText(f"Step {step:02}")
                 self.current_step = step
 
+        self._apply_state_chrome(self.current_action_type)
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
 
         if observation and not is_task_complete:
@@ -1598,13 +1777,11 @@ class AgentPanel(QWidget):
 
             if self.obs_label.text() != clean_obs or not self.obs_card.isVisible():
                 self.obs_label.setText(clean_obs)
-                self.obs_card.set_accent(self.current_rgb)
-                self.separator.hide()
+                self.obs_card.set_accent(self.current_rgb, tuple(tuple(col) for col in self.current_tri))
                 self.obs_card.show()
         else:
             if self.obs_card.isVisible():
                 self.obs_label.setText("")
-                self.separator.hide()
                 self.obs_card.hide()
 
         self.schedule_thought_render(thought if thought else "")

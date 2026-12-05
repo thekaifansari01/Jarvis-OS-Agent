@@ -165,10 +165,10 @@ class MarkdownRenderer:
             idx = len(inline_vault)
             code_content = html.escape(m.group(1))
             inline_vault.append(
-                f'<span style="background-color: rgba(255, 255, 255, 0.11); '
-                f'color: {SYNTAX_TOKENS["keyword"].split("color: ")[1].split(";")[0]}; '
+                f'<span style="background-color: rgba(255, 255, 255, 0.09); '
+                f'color: #E2E8F0; '
                 f'font-family: \'{code_family}\', \'Consolas\', monospace; '
-                f'font-size: 9.5pt;">&nbsp;{code_content}&nbsp;</span>'
+                f'font-size: 9pt;">&nbsp;{code_content}&nbsp;</span>'
             )
             return f"@@INLINECODE_{idx}@@"
 
@@ -215,21 +215,21 @@ class MarkdownRenderer:
     @classmethod
     def _render_table_html(cls, headers, rows, accent_hex: str) -> str:
         td_style = (
-            'border: 1px solid rgba(255, 255, 255, 0.12); '
-            'padding: 5px 10px; text-align: left; font-size: 9pt; '
-            f'color: {TEXT_BODY};'
+            'border: 1px solid rgba(255, 255, 255, 0.09); '
+            'padding: 6px 11px; text-align: left; font-size: 9pt; '
+            f'color: {TEXT_BODY}; background-color: rgba(255, 255, 255, 0.015);'
         )
         th_style = (
-            'border: 1px solid rgba(255, 255, 255, 0.12); '
-            'padding: 5px 10px; text-align: left; font-size: 9pt; '
-            'font-weight: bold; color: #FFFFFF; '
-            'background-color: rgba(255, 255, 255, 0.06);'
+            'border: 1px solid rgba(255, 255, 255, 0.10); '
+            'padding: 6px 11px; text-align: left; font-size: 8.5pt; '
+            'font-weight: bold; color: #F8FAFC; letter-spacing: 0.3px; '
+            'background-color: rgba(255, 255, 255, 0.065);'
         )
         col_count = max(1, len(headers))
         parts = [
             '<table cellspacing="0" cellpadding="0" '
-            'style="border-collapse: collapse; margin: 6px 0px; '
-            'border: 1px solid rgba(255, 255, 255, 0.12);">'
+            'style="border-collapse: collapse; margin: 7px 0px; '
+            'border: 1px solid rgba(255, 255, 255, 0.10);">'
         ]
         parts.append('<tr>')
         for h in headers:
@@ -257,8 +257,8 @@ class MarkdownRenderer:
             res = '<div style="height: 5px; font-size: 1pt;">&nbsp;</div>'
         elif stripped in ("---", "***", "___"):
             res = (
-                '<hr style="border: none; background-color: rgba(255, 255, 255, 0.12); '
-                'height: 1px; margin: 6px 0px;" />'
+                '<hr style="border: none; background-color: rgba(255, 255, 255, 0.09); '
+                'height: 1px; margin: 7px 0px;" />'
             )
         else:
             h_match = cls.HEADING_RE.match(stripped) if stripped.startswith("#") else None
@@ -352,12 +352,14 @@ class MarkdownRenderer:
             highlighted = cls.highlight_code_cached(raw_code)
             block_html = (
                 f'<div style="background-color: {SURFACE_CODE_BG}; '
-                f'font-family: \'{font_family}\', sans-serif; font-size: 7.5pt; '
-                f'font-weight: bold; color: {accent_hex}; letter-spacing: 0.8px;">'
+                f'font-family: \'{code_family}\', \'{font_family}\', monospace; font-size: 7.5pt; '
+                f'font-weight: bold; color: {accent_hex}; letter-spacing: 1.0px; '
+                f'line-height: 1.55;">'
                 f'{html.escape(lang)}</div>'
                 f'<pre style="background-color: {SURFACE_CODE_BG}; margin: 0px; '
                 f'font-family: \'{code_family}\', \'Consolas\', \'Courier New\', monospace; '
-                f'font-size: 9.5pt; color: {SYNTAX_TOKENS["default"].split("color: ")[1].split(";")[0]}; '
+                f'font-size: 9.2pt; line-height: 1.45; '
+                f'color: {SYNTAX_TOKENS["default"].split("color: ")[1].split(";")[0]}; '
                 f'white-space: pre-wrap; word-wrap: break-word;">{highlighted}</pre>'
             )
             idx = len(code_blocks)

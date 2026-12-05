@@ -614,7 +614,7 @@ def _animate_state_layers(state_key: str, phase: float, smooth_settle: float):
         out = [
             _transform_layer(base[0], 256.0, 279.0, 0.0, 1.0, 1.0, 0.0, dy),
             _transform_layer(base[1], 166.0, 97.0, 0.0, 1.0, 1.0, 0.0, dy - peg_bob),
-            _transform_layer(base[2], 179.0, 257.0, 0.0, 1.0 + 0.03 * Math.sin(phase * 2.6) * smooth_settle, 1.0 + 0.03 * math.sin(phase * 2.6) * smooth_settle, 0.0, dy),
+            _transform_layer(base[2], 179.0, 257.0, 0.0, 1.0 + 0.03 * math.sin(phase * 2.6) * smooth_settle, 1.0 + 0.03 * math.sin(phase * 2.6) * smooth_settle, 0.0, dy),
             _transform_layer(base[3], 346.0, 97.0, 0.0, 1.0, 1.0, 0.0, dy + peg_bob),
             _transform_layer(base[4], 179.0, 353.0, 0.0, 1.0 + 0.03 * math.sin(phase * 2.6 + 1.2) * smooth_settle, 1.0, 0.0, dy),
             _transform_layer(base[5], 337.0, 304.0, math.sin(phase * 1.6) * 0.03 * smooth_settle, ev_pulse, ev_pulse, 0.0, dy),
