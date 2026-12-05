@@ -38,12 +38,55 @@ from .core.FontRegistry import (
 from .core.Theme import ACCENT_PALETTE, MOTION, get_tri_colors
 
 
+class _GlowingDot(QWidget):
+    def __init__(self, size_px=10, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size_px, size_px)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._color = (0, 224, 255)
+        self._pulse = 0.5
+
+    def set_visual(self, rgb, pulse=0.5):
+        col = tuple(max(0, min(255, int(round(c)))) for c in rgb)
+        p = max(0.0, min(1.0, float(pulse)))
+        if col != self._color or abs(p - self._pulse) > 0.03:
+            self._color = col
+            self._pulse = p
+            self.update()
+
+    def paintEvent(self, event):
+        r, g, b = self._color
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        center = QPointF(cx, cy)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+
+        halo_r = min(cx, cy)
+        halo = QRadialGradient(center, halo_r)
+        halo.setColorAt(0.0, QColor(r, g, b, int(92 + 68 * self._pulse)))
+        halo.setColorAt(0.55, QColor(r, g, b, int(34 + 28 * self._pulse)))
+        halo.setColorAt(1.0, QColor(r, g, b, 0))
+        painter.setBrush(halo)
+        painter.drawEllipse(center, halo_r, halo_r)
+
+        core_r = max(2.2, halo_r * 0.48)
+        painter.setBrush(QColor(r, g, b, 245))
+        painter.drawEllipse(center, core_r, core_r)
+
+        painter.setBrush(QColor(255, 255, 255, 165))
+        painter.drawEllipse(QPointF(cx - 0.55, cy - 0.55), core_r * 0.36, core_r * 0.36)
+        painter.end()
+
+
 class _ChromaticHairline(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(1)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self._tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self._tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self._bucket = None
 
     def set_tri_colors(self, tri_colors):
@@ -61,13 +104,13 @@ class _ChromaticHairline(QWidget):
         w = float(self.width())
         if w <= 4.0:
             return
-        c0, c1, c2 = self._tri_colors
+        c0, _, c2 = self._tri_colors
         painter = QPainter(self)
         grad = QLinearGradient(0.0, 0.0, w, 0.0)
-        grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
-        grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], 88))
-        grad.setColorAt(0.45, QColor(c1[0], c1[1], c1[2], 58))
-        grad.setColorAt(0.82, QColor(c2[0], c2[1], c2[2], 42))
+        grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+        grad.setColorAt(0.10, QColor(c0[0], c0[1], c0[2], 54))
+        grad.setColorAt(0.45, QColor(255, 255, 255, 24))
+        grad.setColorAt(0.86, QColor(c2[0], c2[1], c2[2], 26))
         grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setPen(Qt.NoPen)
         painter.setBrush(grad)
@@ -98,7 +141,7 @@ class _GlassPreviewCard(QFrame):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        radius = 15.0
+        radius = 14.0
         c0, c1, c2 = self.tri_colors
 
         clip_path = QPainterPath()
@@ -108,27 +151,27 @@ class _GlassPreviewCard(QFrame):
         painter.setClipPath(clip_path)
 
         fill_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        fill_grad.setColorAt(0.0, QColor(255, 255, 255, 14))
-        fill_grad.setColorAt(0.35, QColor(255, 255, 255, 8))
-        fill_grad.setColorAt(1.0, QColor(255, 255, 255, 5))
+        fill_grad.setColorAt(0.0, QColor(255, 255, 255, 11))
+        fill_grad.setColorAt(0.40, QColor(255, 255, 255, 6))
+        fill_grad.setColorAt(1.0, QColor(255, 255, 255, 4))
         painter.setPen(Qt.NoPen)
         painter.setBrush(fill_grad)
         painter.drawRect(rect)
 
         top_glow = QRadialGradient(
             QPointF(rect.left() + rect.width() * 0.18, rect.top()),
-            max(160.0, rect.width() * 0.55),
+            max(150.0, rect.width() * 0.48),
         )
-        top_glow.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 34))
-        top_glow.setColorAt(0.50, QColor(c1[0], c1[1], c1[2], 12))
+        top_glow.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 24))
+        top_glow.setColorAt(0.50, QColor(c1[0], c1[1], c1[2], 8))
         top_glow.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
         painter.setBrush(top_glow)
         painter.drawRect(rect)
 
         glint_grad = QLinearGradient(rect.topLeft(), rect.topRight())
         glint_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        glint_grad.setColorAt(0.20, QColor(c0[0], c0[1], c0[2], 110))
-        glint_grad.setColorAt(0.55, QColor(255, 255, 255, 52))
+        glint_grad.setColorAt(0.20, QColor(c0[0], c0[1], c0[2], 74))
+        glint_grad.setColorAt(0.55, QColor(255, 255, 255, 38))
         glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(glint_grad)
         painter.drawRect(QRectF(rect.left() + 14.0, rect.top() + 0.5, max(0.0, rect.width() - 28.0), 1.0))
@@ -136,9 +179,9 @@ class _GlassPreviewCard(QFrame):
         painter.restore()
 
         border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 95))
+        border_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 64))
         border_grad.setColorAt(0.45, QColor(255, 255, 255, 26))
-        border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 42))
+        border_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 30))
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(border_grad, 1.0))
         painter.drawRoundedRect(rect, radius, radius)
@@ -325,26 +368,20 @@ class AgentPanel(QWidget):
         self._last_styled_action = action_type
         tri = get_tri_colors(action_type)
         r, g, b = tri[0]
-        r2, g2, b2 = tri[2]
 
         self.detail_pill.setStyleSheet(f"""
             QLabel {{
-                color: rgba(242, 246, 255, 0.90);
-                background-color: rgba({r}, {g}, {b}, 0.11);
-                border: 1px solid rgba({r}, {g}, {b}, 0.28);
-                border-radius: 8px;
+                color: rgba(236, 242, 255, 0.90);
+                background-color: rgba({r}, {g}, {b}, 0.09);
+                border: 1px solid rgba({r}, {g}, {b}, 0.24);
+                border-radius: 9px;
                 padding: 2px 9px;
             }}
         """)
 
-        self.meta_live_dot.setStyleSheet(f"""
-            QFrame {{
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 rgb({r}, {g}, {b}), stop:1 rgb({r2}, {g2}, {b2}));
-                border: 1px solid rgba(255, 255, 255, 0.35);
-                border-radius: 3px;
-            }}
-        """)
+        self.meta_live_dot.set_visual((r, g, b), 0.72)
+        if hasattr(self, "thought_viewer"):
+            self.thought_viewer.set_accent(list(tri[0]), tri)
 
     def initUI(self):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -354,7 +391,7 @@ class AgentPanel(QWidget):
         self.setStyleSheet("background: transparent; border: none; outline: none;")
 
         self.outer_layout = QVBoxLayout(self)
-        self.outer_layout.setContentsMargins(14, 10, 14, 12)
+        self.outer_layout.setContentsMargins(4, 3, 4, 3)
         self.outer_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
         self.container = IslandContainer(self)
@@ -418,11 +455,10 @@ class AgentPanel(QWidget):
             }
         """)
         meta_capsule_layout = QHBoxLayout(self.meta_capsule)
-        meta_capsule_layout.setContentsMargins(9, 4, 10, 4)
-        meta_capsule_layout.setSpacing(7)
+        meta_capsule_layout.setContentsMargins(8, 3, 10, 3)
+        meta_capsule_layout.setSpacing(6)
 
-        self.meta_live_dot = QFrame(self.meta_capsule)
-        self.meta_live_dot.setFixedSize(6, 6)
+        self.meta_live_dot = _GlowingDot(10, self.meta_capsule)
 
         self.phase_label = QLabel("Step 00")
         self.phase_label.setFont(self._get_cached_font(8, QFont.Bold, self.font_code))
@@ -463,7 +499,7 @@ class AgentPanel(QWidget):
         self.obs_card = ObservationCard(self.inner_island)
         self.obs_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         obs_card_layout = QHBoxLayout(self.obs_card)
-        obs_card_layout.setContentsMargins(16, 10, 14, 10)
+        obs_card_layout.setContentsMargins(20, 8, 8, 6)
         obs_card_layout.setSpacing(0)
 
         self.obs_label = QLabel("")
@@ -473,7 +509,7 @@ class AgentPanel(QWidget):
         self.obs_label.setFont(self._get_cached_font(9, QFont.Normal))
         self.obs_label.setStyleSheet("""
             QLabel {
-                color: rgba(236, 240, 252, 0.92);
+                color: rgba(218, 226, 242, 0.88);
                 border: none;
                 background: transparent;
             }
@@ -857,9 +893,9 @@ class AgentPanel(QWidget):
         self.preview_card.setMaximumHeight(16777215)
         if self.obs_card.isVisible() and self.obs_label.text().strip():
             fm = QFontMetrics(self.obs_label.font())
-            avail_w = max(180, for_width - 118)
+            avail_w = max(180, for_width - 114)
             bound = fm.boundingRect(0, 0, avail_w, 300, Qt.TextWordWrap, self.obs_label.text())
-            obs_h = min(92, max(38, bound.height() + 22))
+            obs_h = min(84, max(32, bound.height() + 16))
             if self.obs_card.height() != obs_h:
                 self.obs_card.setFixedHeight(obs_h)
             return obs_h
@@ -1191,6 +1227,12 @@ class AgentPanel(QWidget):
         ]
 
         tri_snapshot = tuple(tuple(col) for col in self.current_tri)
+        dot_pulse = (
+            0.5 + 0.5 * math.sin(self.gradient_phase * 2.0)
+            if self.current_action_type not in ("done", "idle")
+            else 0.35
+        )
+        self.meta_live_dot.set_visual(tri_snapshot[0], dot_pulse)
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.container.update_visuals(self.current_rgb, self.gradient_phase, tri_snapshot)
         self.header_hairline.set_tri_colors(tri_snapshot)

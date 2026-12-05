@@ -165,8 +165,8 @@ class MarkdownRenderer:
             idx = len(inline_vault)
             code_content = html.escape(m.group(1))
             inline_vault.append(
-                f'<span style="background-color: rgba(255, 255, 255, 0.09); '
-                f'color: #E2E8F0; '
+                f'<span style="background-color: rgba(148, 163, 184, 0.14); '
+                f'color: #BAE6FD; '
                 f'font-family: \'{code_family}\', \'Consolas\', monospace; '
                 f'font-size: 9pt;">&nbsp;{code_content}&nbsp;</span>'
             )
@@ -257,8 +257,10 @@ class MarkdownRenderer:
             res = '<div style="height: 5px; font-size: 1pt;">&nbsp;</div>'
         elif stripped in ("---", "***", "___"):
             res = (
-                '<hr style="border: none; background-color: rgba(255, 255, 255, 0.09); '
-                'height: 1px; margin: 7px 0px;" />'
+                '<table width="100%" cellspacing="0" cellpadding="0" '
+                'style="margin: 6px 0px; border: none;">'
+                '<tr><td style="background-color: rgba(255, 255, 255, 0.085); '
+                'height: 1px; padding: 0px; border: none;"></td></tr></table>'
             )
         else:
             h_match = cls.HEADING_RE.match(stripped) if stripped.startswith("#") else None
@@ -298,7 +300,8 @@ class MarkdownRenderer:
                             content = content[4:]
                         b_text = cls.format_inline(content, accent_hex)
                         res = (
-                            f'<div style="margin-left: {indent_px}px; margin-top: 2px; margin-bottom: 2px;">'
+                            f'<div style="margin-left: {indent_px}px; margin-top: 2px; margin-bottom: 2px; '
+                            f'line-height: 1.30;">'
                             f'<span style="color: {accent_hex}; font-weight: bold;">{marker}&nbsp;</span>{b_text}</div>'
                         )
                     else:
@@ -308,12 +311,13 @@ class MarkdownRenderer:
                             num_str = n_match.group(2)
                             n_text = cls.format_inline(n_match.group(3), accent_hex)
                             res = (
-                                f'<div style="margin-left: {indent_px}px; margin-top: 2px; margin-bottom: 2px;">'
+                                f'<div style="margin-left: {indent_px}px; margin-top: 2px; margin-bottom: 2px; '
+                                f'line-height: 1.30;">'
                                 f'<span style="color: {accent_hex}; font-weight: bold;">{num_str}.&nbsp;</span>{n_text}</div>'
                             )
                         else:
                             res = (
-                                f'<div style="margin-top: 2px; margin-bottom: 2px; line-height: 1.46; '
+                                f'<div style="margin-top: 2px; margin-bottom: 3px; line-height: 1.30; '
                                 f'word-wrap: break-word;">{cls.format_inline(line, accent_hex)}</div>'
                             )
 

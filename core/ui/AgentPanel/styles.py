@@ -10,16 +10,16 @@ PREMIUM_SINGLE_LINE_SCROLLBAR_CSS = """
     QScrollBar:vertical {
         border: none;
         background: transparent;
-        width: 6px;
-        margin: 0px;
+        width: 5px;
+        margin: 2px 0px 2px 0px;
     }
     QScrollBar::handle:vertical {
-        background: rgba(255, 255, 255, 0.22);
-        border-radius: 3px;
-        min-height: 20px;
+        background: rgba(203, 213, 225, 0.20);
+        border-radius: 2px;
+        min-height: 22px;
     }
     QScrollBar::handle:vertical:hover {
-        background: rgba(191, 90, 242, 0.65);
+        background: rgba(226, 232, 240, 0.44);
     }
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
         border: none;
