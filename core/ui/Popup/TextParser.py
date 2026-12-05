@@ -25,6 +25,8 @@ class ParserWorker(QThread):
     CARD_H = 316
     IMG_W = 656
     IMG_H = 308
+    HR_W = 656
+    HR_H = 10
 
     IMAGE_EXT_RE = re.compile(
         r"\.(?:png|jpg|jpeg|gif|webp|bmp|svg|avif|ico|tiff)(?:[?#][^\s<>\"')]*)?$",
@@ -92,6 +94,12 @@ class ParserWorker(QThread):
             return "file:///" + encoded_path
         return "file://" + encoded_path
 
+    def build_hr_html(self):
+        return (
+            f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
+            f'<img src="divider://hr" width="{self.HR_W}" height="{self.HR_H}" alt="divider"></p>'
+        )
+
     def build_image_card_html(self, img_url, alt="img_preview", caption_text="", caption_url=""):
         safe_url = self.format_local_or_web_url(img_url)
         encoded = _encode_resource_payload(safe_url)
@@ -99,8 +107,8 @@ class ParserWorker(QThread):
         header_html = ""
         if caption_text and caption_url:
             header_html = (
-                f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.35;">'
-                f'<a href="{caption_url}" style="text-decoration:none; color:#38BDF8; '
+                f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.28;">'
+                f'<a href="{caption_url}" style="text-decoration:none; color:#7DD3FC; '
                 f'font-weight:600;">{caption_text} ↗</a></p>'
             )
         card_html = (
@@ -116,8 +124,8 @@ class ParserWorker(QThread):
         header_html = ""
         if caption_text:
             header_html = (
-                f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.35;">'
-                f'<a href="{url}" style="text-decoration:none; color:#38BDF8; '
+                f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.28;">'
+                f'<a href="{url}" style="text-decoration:none; color:#7DD3FC; '
                 f'font-weight:600;">{caption_text} ↗</a></p>'
             )
         card_html = (
@@ -196,28 +204,28 @@ class ParserWorker(QThread):
                 lexer = get_lexer_by_name("text")
 
             highlighted = highlight(raw_code, lexer, formatter)
-            highlighted = highlighted.replace("color: #75715e", "color: #848DA8")
+            highlighted = highlighted.replace("color: #75715e", "color: #7E88A6")
             safe_lang = html_lib.escape(lang.upper())
 
             html = (
                 f'<table width="100%" cellspacing="0" cellpadding="0" bgcolor="#010203" '
-                f'style="margin-top: 10px; margin-bottom: 12px; border: none;">'
+                f'style="margin-top: 9px; margin-bottom: 11px; border: none;">'
                 f'<tr>'
-                f'<td align="left" style="border: none; background: transparent; padding: 8px 8px 7px 17px;">'
-                f'<span style="color: #7DD3FC; font-size: 8pt; font-weight: 700; '
+                f'<td align="left" style="border: none; background: transparent; padding: 7px 8px 6px 17px;">'
+                f'<span style="color: #93C5FD; font-size: 7.8pt; font-weight: 700; '
                 f'font-family: \'{self.code_font}\', \'{self.eng_font}\', monospace; '
-                f'letter-spacing: 1.1px;">{safe_lang}</span>'
+                f'letter-spacing: 1.0px;">{safe_lang}</span>'
                 f'</td>'
-                f'<td align="right" style="border: none; background: transparent; padding: 8px 14px 7px 8px;">'
-                f'<a href="copycode://{code_idx}" style="color: #94A3B8; text-decoration: none; '
-                f'font-size: 8.2pt; font-weight: 600; '
+                f'<td align="right" style="border: none; background: transparent; padding: 7px 14px 6px 8px;">'
+                f'<a href="copycode://{code_idx}" style="color: #CBD5E1; text-decoration: none; '
+                f'font-size: 8pt; font-weight: 600; '
                 f'font-family: \'{self.eng_font}\', sans-serif;">Copy</a>'
                 f'</td>'
                 f'</tr>'
                 f'<tr>'
-                f'<td colspan="2" style="border: none; background: transparent; padding: 11px 16px 13px 16px;">'
+                f'<td colspan="2" style="border: none; background: transparent; padding: 10px 15px 12px 15px;">'
                 f'<pre style="margin: 0; font-family: \'{self.code_font}\', \'Cascadia Code\', Consolas, monospace; '
-                f'font-size: 9.8pt; line-height: 1.48; color: #E8EEF8; white-space: pre-wrap; word-wrap: break-word;">'
+                f'font-size: 9.6pt; line-height: 1.42; color: #E8EEF8; white-space: pre-wrap; word-wrap: break-word;">'
                 f'{highlighted}</pre>'
                 f'</td>'
                 f'</tr>'
@@ -254,8 +262,8 @@ class ParserWorker(QThread):
                 if yt_match:
                     vid_id = yt_match.group(1)
                     return self.protect_block(
-                        f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.35;">'
-                        f'<a href="{url}" style="text-decoration:none; color:#38BDF8; font-weight:600;">{display_text} ↗</a></p>'
+                        f'<p style="margin-top: 8px; margin-bottom: 4px; line-height: 1.28;">'
+                        f'<a href="{url}" style="text-decoration:none; color:#7DD3FC; font-weight:600;">{display_text} ↗</a></p>'
                         f'<p style="margin-top: 4px; margin-bottom: 6px; line-height: 100%;">'
                         f'<a href="{url}" style="text-decoration:none;">'
                         f'<img src="img:{_encode_resource_payload(f"https://img.youtube.com/vi/{vid_id}/maxresdefault.jpg")}" width="{self.IMG_W}" height="{self.IMG_H}" alt="yt_preview"></a></p>'
@@ -273,7 +281,7 @@ class ParserWorker(QThread):
                 return self.build_preview_card_html(url, caption_text=clean_disp)
 
             return self.protect_inline(
-                f'<a href="{url}" style="color: #38BDF8; text-decoration: none; font-weight: 600;">{display_text} ↗</a>'
+                f'<a href="{url}" style="color: #7DD3FC; text-decoration: none; font-weight: 600;">{display_text} ↗</a>'
             )
 
         return re.sub(pattern, replacer, text)
@@ -329,8 +337,8 @@ class ParserWorker(QThread):
         if not match:
             return md_html
         inline_style = (
-            'style="font-size: 12.6pt; color: #F8FAFC; font-weight: 500; '
-            'line-height: 1.54; margin-bottom: 10px;"'
+            'style="font-size: 12.2pt; color: #F8FAFC; font-weight: 500; '
+            'line-height: 1.32; margin-bottom: 10px;"'
         )
         if match.group(1):
             replacement = f"<p{match.group(1)} {inline_style}>"
@@ -344,59 +352,59 @@ class ParserWorker(QThread):
             body {{
                 margin: 0px;
                 padding: 0px;
-                color: #E6ECF8;
+                color: #E2E8F4;
                 font-family: '{self.eng_font}', '{self.hin_font}', 'Segoe UI', sans-serif;
-                font-size: 11.6pt;
-                line-height: 1.58;
+                font-size: 11.4pt;
+                line-height: 1.28;
                 word-wrap: break-word;
             }}
             h1 {{
-                font-size: 15.8pt;
+                font-size: 15pt;
                 color: #F8FAFC;
                 font-weight: 700;
-                margin-top: 16px;
-                margin-bottom: 8px;
-                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-                padding-bottom: 5px;
+                line-height: 1.28;
+                margin-top: 14px;
+                margin-bottom: 7px;
             }}
             h2 {{
-                font-size: 13.8pt;
+                font-size: 13.2pt;
                 color: #F1F5F9;
                 font-weight: 700;
-                margin-top: 14px;
+                line-height: 1.28;
+                margin-top: 13px;
                 margin-bottom: 6px;
             }}
             h3 {{
-                font-size: 12.2pt;
-                color: #CBD5E1;
+                font-size: 12pt;
+                color: #E2E8F0;
                 font-weight: 600;
+                line-height: 1.28;
                 margin-top: 10px;
                 margin-bottom: 5px;
             }}
             p {{
                 margin-top: 0px;
-                margin-bottom: 8px;
+                margin-bottom: 9px;
+                line-height: 1.28;
             }}
             blockquote {{
                 margin: 8px 0px 10px 0px;
-                padding: 9px 14px;
+                padding: 8px 14px;
                 border-left: 3px solid #38BDF8;
-                background-color: rgba(56, 189, 248, 0.075);
+                background-color: rgba(56, 189, 248, 0.065);
                 color: #CBD5E1;
                 font-style: italic;
+                line-height: 1.30;
             }}
             ul, ol {{
-                margin-top: 3px;
-                margin-bottom: 9px;
-                padding-left: 22px;
+                margin-top: 4px;
+                margin-bottom: 10px;
+                padding-left: 20px;
             }}
             li {{
-                margin-bottom: 4px;
-            }}
-            hr {{
-                border: none;
-                border-top: 1px solid rgba(255, 255, 255, 0.085);
-                margin: 10px 0px;
+                color: #E2E8F4;
+                margin-bottom: 5px;
+                line-height: 1.28;
             }}
             table {{
                 border-collapse: collapse;
@@ -408,13 +416,14 @@ class ParserWorker(QThread):
                 border: 1px solid rgba(255, 255, 255, 0.085);
                 padding: 7px 11px;
                 text-align: left;
-                font-size: 10.6pt;
+                font-size: 10.4pt;
+                line-height: 1.28;
                 background-color: rgba(255, 255, 255, 0.015);
             }}
             th {{
-                background-color: rgba(255, 255, 255, 0.065);
+                background-color: rgba(255, 255, 255, 0.06);
                 font-weight: 700;
-                font-size: 9.8pt;
+                font-size: 9.6pt;
                 color: #F8FAFC;
                 letter-spacing: 0.3px;
             }}
@@ -423,17 +432,17 @@ class ParserWorker(QThread):
                 font-weight: 700;
             }}
             code {{
-                background-color: rgba(56, 189, 248, 0.11);
-                color: #7DD3FC;
+                background-color: rgba(148, 163, 184, 0.14);
+                color: #BAE6FD;
                 font-family: '{self.code_font}', 'Cascadia Code', Consolas, monospace;
-                font-size: 10pt;
+                font-size: 9.8pt;
             }}
             pre code {{
                 background-color: transparent;
                 color: inherit;
             }}
             a {{
-                color: #38BDF8;
+                color: #7DD3FC;
                 text-decoration: none;
                 font-weight: 600;
             }}
@@ -466,12 +475,18 @@ class ParserWorker(QThread):
             ],
         )
 
+        md_html = re.sub(r"<hr\s*/?>", self.build_hr_html(), md_html, flags=re.IGNORECASE)
+
         md_html = re.sub(
             r"<code>([^<\n]+?)</code>",
             r"<code>&nbsp;\1&nbsp;</code>",
             md_html,
         )
-        md_html = re.sub(r"<p>\s*(?:<br\s*/?>\s*)*(<jarvis-token-\d+/>)\s*(?:<br\s*/?>\s*)*</p>", r"\1", md_html)
+        md_html = re.sub(
+            r"<p>\s*(?:<br\s*/?>\s*)*(<jarvis-token-\d+/>)\s*(?:<br\s*/?>\s*)*</p>",
+            r"\1",
+            md_html,
+        )
 
         for token, value in self.protected_elements.items():
             md_html = md_html.replace(token, value)

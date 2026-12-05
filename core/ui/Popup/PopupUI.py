@@ -32,10 +32,10 @@ TTS_COMMAND_FILE = "Data/tts_command.json"
 TTS_WORD_SYNC_FILE = "Data/tts_word_sync.json"
 
 _TRI_PALETTES = {
-    "typing": ((191, 90, 242), (99, 102, 241), (0, 212, 255)),
-    "speaking": ((0, 240, 255), (56, 189, 248), (168, 85, 247)),
-    "completed": ((0, 240, 255), (0, 102, 255), (168, 85, 247)),
-    "idle": ((0, 240, 255), (0, 102, 255), (168, 85, 247)),
+    "typing": ((168, 120, 255), (99, 102, 241), (56, 189, 248)),
+    "speaking": ((56, 218, 255), (59, 130, 246), (168, 85, 247)),
+    "completed": ((0, 224, 255), (26, 128, 255), (152, 92, 246)),
+    "idle": ((0, 224, 255), (26, 128, 255), (152, 92, 246)),
 }
 
 _JARVIS_IDLE_PATHS_RAW = (
@@ -169,19 +169,62 @@ def _render_svg_icon(svg_text, size_px, color):
         return QPixmap()
 
 
+class _GlowingDot(QWidget):
+    def __init__(self, size_px=10, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size_px, size_px)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._color = (56, 218, 255)
+        self._pulse = 0.5
+
+    def set_visual(self, rgb, pulse=0.5):
+        col = tuple(max(0, min(255, int(round(c)))) for c in rgb)
+        p = max(0.0, min(1.0, float(pulse)))
+        if col != self._color or abs(p - self._pulse) > 0.03:
+            self._color = col
+            self._pulse = p
+            self.update()
+
+    def paintEvent(self, event):
+        r, g, b = self._color
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        center = QPointF(cx, cy)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+
+        halo_r = min(cx, cy)
+        halo = QRadialGradient(center, halo_r)
+        halo.setColorAt(0.0, QColor(r, g, b, int(95 + 70 * self._pulse)))
+        halo.setColorAt(0.55, QColor(r, g, b, int(35 + 30 * self._pulse)))
+        halo.setColorAt(1.0, QColor(r, g, b, 0))
+        painter.setBrush(halo)
+        painter.drawEllipse(center, halo_r, halo_r)
+
+        core_r = max(2.2, halo_r * 0.48)
+        painter.setBrush(QColor(r, g, b, 245))
+        painter.drawEllipse(center, core_r, core_r)
+
+        painter.setBrush(QColor(255, 255, 255, 165))
+        painter.drawEllipse(QPointF(cx - 0.55, cy - 0.55), core_r * 0.36, core_r * 0.36)
+        painter.end()
+
+
 class StatusOrb(QWidget):
-    _ORB_SIZE = 32
+    _ORB_SIZE = 34
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(self._ORB_SIZE, self._ORB_SIZE)
-        self.tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self.mode = "typing"
         self._scale = 1.0
         self._anim_phase = 0.0
         self._sheen_phase = 0.0
         self._sheen_x = -560.0
-        self._sheen_op = 0.40
+        self._sheen_op = 0.38
         self._last_time = time.perf_counter()
         self._buf = None
         self._buf_key = None
@@ -189,7 +232,7 @@ class StatusOrb(QWidget):
 
     def set_state(self, tri_colors, mode):
         now = time.perf_counter()
-        dt = min(0.05, max(0.001, now - self._last_time))
+        dt = min(0.06, max(0.001, now - self._last_time))
         self._last_time = now
 
         if tri_colors is not None and len(tri_colors) == 3:
@@ -200,20 +243,20 @@ class StatusOrb(QWidget):
         self.mode = mode
 
         if mode == "typing":
-            motion_speed = 1.45
-            sheen_speed = 0.46
-            sheen_peak = 0.54
+            motion_speed = 1.42
+            sheen_speed = 0.44
+            sheen_peak = 0.52
         elif mode == "speaking":
-            motion_speed = 1.28
-            sheen_speed = 0.40
-            sheen_peak = 0.48
+            motion_speed = 1.24
+            sheen_speed = 0.36
+            sheen_peak = 0.44
         else:
-            motion_speed = 1.0
-            sheen_speed = 0.24
-            sheen_peak = 0.36
+            motion_speed = 0.96
+            sheen_speed = 0.22
+            sheen_peak = 0.34
 
         self._anim_phase = (self._anim_phase + dt * motion_speed) % (math.pi * 40.0)
-        self._sheen_phase = (self._sheen_phase + sheen_speed * dt) % 1.45
+        self._sheen_phase = (self._sheen_phase + sheen_speed * dt) % 1.50
         sheen_progress = min(1.0, self._sheen_phase / 0.85)
         self._sheen_x = -560.0 + sheen_progress * 1240.0
         self._sheen_op = sheen_peak if self._sheen_phase < 0.85 else 0.0
@@ -255,7 +298,10 @@ class StatusOrb(QWidget):
         bp = QPainter(buf)
         bp.setRenderHint(QPainter.Antialiasing, True)
 
-        scale_f = min(w, h) / 512.0
+        scale_f = (min(w, h) * 0.94) / 512.0
+        pad_x = (w - 512.0 * scale_f) * 0.5
+        pad_y = (h - 512.0 * scale_f) * 0.5
+        bp.translate(pad_x, pad_y)
         bp.scale(scale_f, scale_f)
 
         c0, c1, c2 = self.tri_colors
@@ -274,20 +320,20 @@ class StatusOrb(QWidget):
         g2.setColorAt(1.0, q0)
 
         p = self._anim_phase
-        dy = math.sin(p * 1.4) * 5.2
+        dy = math.sin(p * 1.4) * 5.0
         wv = math.sin(p * 1.65)
         cv = (1.0 - math.cos(p * 1.65)) * 0.5
 
         transforms = (
-            (256.0, 52.0, 1.0, 1.0, wv * 1.8, dy - cv * 2.4),
+            (256.0, 52.0, 1.0, 1.0, wv * 1.8, dy - cv * 2.2),
             (304.0, 144.0, 1.0, 1.0, cv * 1.5, dy),
-            (92.0, 228.0, 1.0 + 0.018 * wv, 1.0 + 0.018 * wv, -wv * 2.8, dy),
+            (92.0, 228.0, 1.0 + 0.018 * wv, 1.0 + 0.018 * wv, -wv * 2.6, dy),
             (256.0, 228.0, 1.0 + 0.014 * cv, 1.0 + 0.014 * cv, 0.0, dy),
-            (420.0, 228.0, 1.0 - 0.018 * wv, 1.0 - 0.018 * wv, wv * 2.8, dy),
-            (222.0, 356.0, 1.0, 1.0, 0.0, dy + math.sin(p * 1.4 + 0.55) * 2.4),
+            (420.0, 228.0, 1.0 - 0.018 * wv, 1.0 - 0.018 * wv, wv * 2.6, dy),
+            (222.0, 356.0, 1.0, 1.0, 0.0, dy + math.sin(p * 1.4 + 0.55) * 2.2),
         )
 
-        stroke_pen = QPen(QColor(6, 8, 18, 150), 3.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        stroke_pen = QPen(QColor(8, 10, 18, 105), 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         bp.setPen(stroke_pen)
 
         paths = _get_idle_qpaths()
@@ -311,7 +357,7 @@ class StatusOrb(QWidget):
             bp.rotate(28.0)
             bp.translate(-256.0, -256.0)
             sheen_grad = QLinearGradient(-160.0, 0.0, 10.0, 0.0)
-            peak_a = max(0, min(255, int(round(255.0 * 0.78 * self._sheen_op))))
+            peak_a = max(0, min(255, int(round(255.0 * 0.72 * self._sheen_op))))
             sheen_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
             sheen_grad.setColorAt(0.5, QColor(255, 255, 255, peak_a))
             sheen_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
@@ -337,7 +383,7 @@ class AnimatedSeparator(QWidget):
         super().__init__(parent)
         self.setFixedHeight(1)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self.phase = 0.0
         self.intensity = 0.0
 
@@ -349,10 +395,10 @@ class AnimatedSeparator(QWidget):
             )
 
     def tick(self, active=False):
-        speed = 0.011 if active else 0.0045
+        speed = 0.016 if active else 0.006
         self.phase = (self.phase + speed) % 1.0
         if self.intensity > 0.005:
-            self.intensity *= 0.96
+            self.intensity *= 0.93
         else:
             self.intensity = 0.0
         self.update()
@@ -370,17 +416,17 @@ class AnimatedSeparator(QWidget):
         painter.setPen(Qt.NoPen)
 
         base = QLinearGradient(0.0, 0.0, w, 0.0)
-        base.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
-        base.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], int(85 + 75 * self.intensity)))
-        base.setColorAt(0.48, QColor(c1[0], c1[1], c1[2], int(56 + 65 * self.intensity)))
-        base.setColorAt(0.84, QColor(c2[0], c2[1], c2[2], int(46 + 55 * self.intensity)))
+        base.setColorAt(0.0, QColor(255, 255, 255, 0))
+        base.setColorAt(0.10, QColor(c0[0], c0[1], c0[2], int(46 + 64 * self.intensity)))
+        base.setColorAt(0.45, QColor(255, 255, 255, int(24 + 34 * self.intensity)))
+        base.setColorAt(0.86, QColor(c2[0], c2[1], c2[2], int(26 + 44 * self.intensity)))
         base.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(base)
         painter.drawRect(QRectF(0.0, 0.0, w, 1.0))
 
         pos = self.phase
-        peak_a = int(52 + 150 * self.intensity)
-        span = 0.16
+        peak_a = int(38 + 135 * self.intensity)
+        span = 0.14
         sweep = QLinearGradient(0.0, 0.0, w, 0.0)
         sweep.setColorAt(0.0, QColor(255, 255, 255, 0))
         if pos - span > 0.0:
@@ -408,9 +454,9 @@ class _SubtleDivider(QWidget):
         painter.setPen(Qt.NoPen)
         grad = QLinearGradient(0.0, 0.0, w, 0.0)
         grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        grad.setColorAt(0.18, QColor(255, 255, 255, 18))
-        grad.setColorAt(0.50, QColor(255, 255, 255, 26))
-        grad.setColorAt(0.82, QColor(255, 255, 255, 18))
+        grad.setColorAt(0.16, QColor(255, 255, 255, 16))
+        grad.setColorAt(0.50, QColor(255, 255, 255, 24))
+        grad.setColorAt(0.84, QColor(255, 255, 255, 16))
         grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(grad)
         painter.drawRect(QRectF(0.0, 0.0, w, 1.0))
@@ -418,26 +464,26 @@ class _SubtleDivider(QWidget):
 
 
 class IslandContainer(QFrame):
+    _PAD_L = 20.0
+    _PAD_T = 14.0
+    _PAD_R = 20.0
+    _PAD_B = 22.0
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self.phase = 0.0
         self.border_energy = 1.0
         self.dismiss_progress = 0.0
         self.breathe = 0.0
         self.completion_wave = -1.0
-        self._entry_scale = 1.0
         self.corner_radius = 24.0
 
         self._static_pixmap = None
         self._static_size = None
         self._static_bucket = None
         self._static_dpr = 1.0
-        self._fast_resize = False
-
-        self._sheen_cycle = 0.0
-        self._was_sheening = False
-        self._last_tick = time.perf_counter()
+        self._is_resizing = False
 
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMinimumSize(0, 0)
@@ -445,10 +491,10 @@ class IslandContainer(QFrame):
     def minimumSizeHint(self):
         return QSize(0, 0)
 
-    def set_fast_resize(self, active: bool):
+    def set_resizing(self, active: bool):
         active = bool(active)
-        if self._fast_resize != active:
-            self._fast_resize = active
+        if self._is_resizing != active:
+            self._is_resizing = active
             if not active:
                 self._static_pixmap = None
                 self.update()
@@ -460,13 +506,14 @@ class IslandContainer(QFrame):
             for col in src
         )
 
-    def _perimeter_region(self):
+    def _dynamic_region(self):
         w, h = self.width(), self.height()
-        if w <= 110 or h <= 110:
+        if w <= 120 or h <= 120:
             return QRegion(self.rect())
-        inner_exclude = QRect(38, 36, max(1, w - 76), max(1, h - 76))
+        pl, pt, pr, pb = int(self._PAD_L), int(self._PAD_T), int(self._PAD_R), int(self._PAD_B)
+        inner_exclude = QRect(pl + 26, pt + 26, max(1, w - pl - pr - 52), max(1, h - pt - pb - 52))
         region = QRegion(self.rect()) - QRegion(inner_exclude)
-        region += QRect(10, 8, min(148, w - 20), min(86, h - 16))
+        region += QRect(pl, pt, min(230, w - pl - pr), min(185, h - pt - pb))
         return region
 
     def update_visuals(
@@ -478,11 +525,6 @@ class IslandContainer(QFrame):
         breathe=0.0,
         completion_wave=-1.0,
     ):
-        now = time.perf_counter()
-        dt = min(0.06, max(0.001, now - self._last_tick))
-        self._last_tick = now
-        self._sheen_cycle = (self._sheen_cycle + dt * 0.14) % 1.0
-
         if tri_colors is not None and len(tri_colors) == 3:
             new_tri = tuple(
                 tuple(max(0, min(255, int(round(c)))) for c in col)
@@ -499,137 +541,86 @@ class IslandContainer(QFrame):
         self.breathe = breathe
         self.completion_wave = completion_wave
 
-        sheening = self._sheen_cycle < 0.18
-        needs_full = (
-            bucket_changed
-            or self._static_size != self.size()
-            or self._fast_resize
-            or abs(self._entry_scale - 1.0) > 0.001
-            or sheening
-            or self._was_sheening
-            or self.completion_wave >= 0.0
-        )
-        self._was_sheening = sheening
-        if needs_full:
+        if bucket_changed or self._static_size != self.size() or self._is_resizing:
             self.update()
         else:
-            self.update(self._perimeter_region())
+            self.update(self._dynamic_region())
 
-    @pyqtProperty(float)
-    def entryScale(self):
-        return self._entry_scale
-
-    @entryScale.setter
-    def entryScale(self, val):
-        self._entry_scale = val
-        self.update()
-
-    def _draw_static_layers(self, painter, size, bucket, fast_mode=False):
+    def _draw_static_layers(self, painter, size, bucket):
         rect = QRectF(0.0, 0.0, float(size.width()), float(size.height()))
-        island_rect = rect.adjusted(10.0, 8.0, -10.0, -12.0)
+        island_rect = rect.adjusted(self._PAD_L, self._PAD_T, -self._PAD_R, -self._PAD_B)
         radius = self.corner_radius
         c0, c1, c2 = bucket
 
-        if fast_mode:
-            shadow_rect = island_rect.adjusted(2.0, 3.0, -2.0, 5.0)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 50))
-            painter.drawRoundedRect(shadow_rect, radius, radius)
-        else:
-            for offset, alpha in [(8, 8), (6, 14), (4, 22), (2, 32), (1, 44)]:
-                shadow_rect = island_rect.adjusted(1.5, float(offset), -1.5, float(offset + 2.5))
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QColor(0, 0, 0, alpha))
-                painter.drawRoundedRect(shadow_rect, radius, radius)
-
-            under_rect = island_rect.adjusted(4.0, 5.0, -4.0, 7.0)
-            under_grad = QLinearGradient(under_rect.bottomLeft(), under_rect.bottomRight())
-            under_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 14))
-            under_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], 10))
-            under_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 14))
-            painter.setBrush(under_grad)
-            painter.drawRoundedRect(under_rect, radius, radius)
+        painter.setPen(Qt.NoPen)
+        shadow_layers = (
+            (-11.0, -5.0, 11.0, 14.0, 32.0, 5),
+            (-8.0, -3.5, 8.0, 11.0, 30.0, 9),
+            (-5.5, -2.0, 5.5, 8.0, 28.0, 14),
+            (-3.0, -1.0, 3.0, 5.0, 26.0, 21),
+            (-1.0, 0.0, 1.0, 2.5, 24.8, 30),
+        )
+        for dl, dt, dr, db, s_rad, alpha in shadow_layers:
+            s_rect = island_rect.adjusted(dl, dt, dr, db)
+            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.drawRoundedRect(s_rect, s_rad, s_rad)
 
         clip_path = QPainterPath()
         clip_path.addRoundedRect(island_rect, radius, radius)
 
         painter.save()
         painter.setClipPath(clip_path)
-        painter.setPen(Qt.NoPen)
 
         bg_grad = QLinearGradient(island_rect.topLeft(), island_rect.bottomLeft())
-        bg_grad.setColorAt(0.0, QColor(20, 23, 33, 250))
-        bg_grad.setColorAt(0.22, QColor(12, 14, 21, 252))
-        bg_grad.setColorAt(0.68, QColor(8, 9, 15, 254))
-        bg_grad.setColorAt(1.0, QColor(5, 6, 10, 255))
+        bg_grad.setColorAt(0.0, QColor(20, 23, 33, 248))
+        bg_grad.setColorAt(0.16, QColor(12, 14, 21, 252))
+        bg_grad.setColorAt(0.76, QColor(11, 13, 19, 254))
+        bg_grad.setColorAt(1.0, QColor(10, 12, 18, 255))
         painter.setBrush(bg_grad)
         painter.drawRect(island_rect)
 
-        header_h = min(60.0, island_rect.height())
+        header_h = min(62.0, island_rect.height())
         header_band = QRectF(island_rect.left(), island_rect.top(), island_rect.width(), header_h)
         header_sheen = QLinearGradient(header_band.topLeft(), header_band.bottomLeft())
-        header_sheen.setColorAt(0.0, QColor(255, 255, 255, 15))
-        header_sheen.setColorAt(0.45, QColor(255, 255, 255, 4))
+        header_sheen.setColorAt(0.0, QColor(255, 255, 255, 13))
+        header_sheen.setColorAt(0.55, QColor(255, 255, 255, 3))
         header_sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(header_sheen)
         painter.drawRect(header_band)
 
-        orb_center = QPointF(island_rect.left() + 40.0, island_rect.top() + 31.0)
-        orb_halo = QRadialGradient(orb_center, min(260.0, max(150.0, island_rect.width() * 0.42)))
-        orb_halo.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 50))
-        orb_halo.setColorAt(0.32, QColor(c1[0], c1[1], c1[2], 22))
-        orb_halo.setColorAt(0.68, QColor(c2[0], c2[1], c2[2], 7))
+        orb_center = QPointF(island_rect.left() + 43.0, island_rect.top() + 32.0)
+        orb_halo = QRadialGradient(orb_center, min(220.0, max(140.0, island_rect.width() * 0.34)))
+        orb_halo.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 32))
+        orb_halo.setColorAt(0.38, QColor(c1[0], c1[1], c1[2], 13))
+        orb_halo.setColorAt(0.76, QColor(c2[0], c2[1], c2[2], 3))
         orb_halo.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
         painter.setBrush(orb_halo)
         painter.drawRect(island_rect)
 
         top_right_bloom = QRadialGradient(
-            QPointF(island_rect.right() - 56.0, island_rect.top() + 22.0),
-            min(210.0, island_rect.width() * 0.34),
+            QPointF(island_rect.right() - 60.0, island_rect.top() + 24.0),
+            min(180.0, island_rect.width() * 0.28),
         )
-        top_right_bloom.setColorAt(0.0, QColor(c2[0], c2[1], c2[2], 20))
-        top_right_bloom.setColorAt(0.52, QColor(c1[0], c1[1], c1[2], 7))
+        top_right_bloom.setColorAt(0.0, QColor(c2[0], c2[1], c2[2], 12))
+        top_right_bloom.setColorAt(0.60, QColor(c1[0], c1[1], c1[2], 4))
         top_right_bloom.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
         painter.setBrush(top_right_bloom)
         painter.drawRect(island_rect)
 
-        bottom_bloom = QRadialGradient(
-            QPointF(island_rect.right() - 34.0, island_rect.bottom() - 14.0),
-            min(240.0, max(120.0, island_rect.width() * 0.34)),
-        )
-        bottom_bloom.setColorAt(0.0, QColor(c2[0], c2[1], c2[2], 18))
-        bottom_bloom.setColorAt(0.55, QColor(c1[0], c1[1], c1[2], 6))
-        bottom_bloom.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-        painter.setBrush(bottom_bloom)
-        painter.drawRect(island_rect)
-
         shine_rect = QRectF(
-            island_rect.left() + 20.0,
-            island_rect.top() + 1.0,
-            max(0.0, island_rect.width() - 40.0),
-            1.15,
+            island_rect.left() + 22.0,
+            island_rect.top() + 0.9,
+            max(0.0, island_rect.width() - 44.0),
+            1.0,
         )
         shine_grad = QLinearGradient(shine_rect.topLeft(), shine_rect.topRight())
         shine_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        shine_grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], 128))
-        shine_grad.setColorAt(0.46, QColor(255, 255, 255, 114))
-        shine_grad.setColorAt(0.84, QColor(c2[0], c2[1], c2[2], 78))
+        shine_grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], 78))
+        shine_grad.setColorAt(0.48, QColor(255, 255, 255, 76))
+        shine_grad.setColorAt(0.86, QColor(c2[0], c2[1], c2[2], 44))
         shine_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(shine_grad)
         painter.drawRect(shine_rect)
-
-        bottom_glint = QRectF(
-            island_rect.left() + 28.0,
-            island_rect.bottom() - 1.8,
-            max(0.0, island_rect.width() - 56.0),
-            1.0,
-        )
-        b_glint_grad = QLinearGradient(bottom_glint.topLeft(), bottom_glint.topRight())
-        b_glint_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        b_glint_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], 30))
-        b_glint_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setBrush(b_glint_grad)
-        painter.drawRect(bottom_glint)
 
         painter.restore()
 
@@ -653,7 +644,7 @@ class IslandContainer(QFrame):
         pixmap.fill(Qt.transparent)
         p = QPainter(pixmap)
         p.setRenderHint(QPainter.Antialiasing, True)
-        self._draw_static_layers(p, current_size, current_bucket, fast_mode=False)
+        self._draw_static_layers(p, current_size, current_bucket)
         p.end()
         self._static_pixmap = pixmap
         self._static_size = current_size
@@ -670,157 +661,97 @@ class IslandContainer(QFrame):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setClipRegion(event.region())
 
-        rect = QRectF(self.rect())
-        if abs(self._entry_scale - 1.0) > 0.001:
-            ccx, ccy = rect.center().x(), rect.center().y()
-            painter.translate(ccx, ccy)
-            painter.scale(self._entry_scale, self._entry_scale)
-            painter.translate(-ccx, -ccy)
-
-        if self._fast_resize:
-            self._draw_static_layers(painter, current_size, self._tri_bucket(), fast_mode=True)
+        if self._is_resizing:
+            self._draw_static_layers(painter, current_size, self._tri_bucket())
         else:
             if not self._ensure_static():
                 painter.end()
                 return
             painter.drawPixmap(0, 0, self._static_pixmap)
 
-        island_rect = rect.adjusted(10.0, 8.0, -10.0, -12.0)
+        rect = QRectF(self.rect())
+        island_rect = rect.adjusted(self._PAD_L, self._PAD_T, -self._PAD_R, -self._PAD_B)
         radius = self.corner_radius
         c0, c1, c2 = self.tri_colors
         energy = self.border_energy
 
-        if not self._fast_resize:
-            clip_path = QPainterPath()
-            clip_path.addRoundedRect(island_rect, radius, radius)
-            painter.save()
-            painter.setClipPath(clip_path, Qt.IntersectClip)
-            painter.setPen(Qt.NoPen)
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(island_rect, radius, radius)
+        painter.save()
+        painter.setClipPath(clip_path, Qt.IntersectClip)
+        painter.setPen(Qt.NoPen)
 
-            orb_pulse = QRadialGradient(
-                QPointF(island_rect.left() + 40.0, island_rect.top() + 31.0),
-                90.0,
-            )
-            orb_pulse.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(22 + 22 * self.breathe + 12 * energy)))
-            orb_pulse.setColorAt(0.52, QColor(c1[0], c1[1], c1[2], int(8 + 8 * self.breathe)))
-            orb_pulse.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-            painter.setBrush(orb_pulse)
-            painter.drawRect(QRectF(island_rect.left(), island_rect.top(), 144.0, 84.0))
+        orb_center = QPointF(island_rect.left() + 43.0, island_rect.top() + 32.0)
+        orb_pulse = QRadialGradient(orb_center, 105.0)
+        orb_pulse.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(14 + 14 * self.breathe + 8 * energy)))
+        orb_pulse.setColorAt(0.48, QColor(c1[0], c1[1], c1[2], int(5 + 5 * self.breathe)))
+        orb_pulse.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
+        painter.setBrush(orb_pulse)
+        painter.drawRect(QRectF(island_rect.left(), island_rect.top(), 220.0, 175.0))
 
-            if self._sheen_cycle < 0.18:
-                sheen_p = self._sheen_cycle / 0.18
-                sheen_ease = sheen_p * sheen_p * (3.0 - 2.0 * sheen_p)
-                sheen_w = max(120.0, island_rect.width() * 0.20)
-                sheen_x = island_rect.left() - sheen_w + sheen_ease * (island_rect.width() + sheen_w * 2.0)
-                sheen_env = math.sin(sheen_p * math.pi)
-                peak_a = max(0, min(255, int(15.0 * sheen_env)))
+        if 0.0 <= self.completion_wave < 1.0:
+            cw = self.completion_wave
+            cw_ease = cw * cw * (3.0 - 2.0 * cw)
+            cw_env = math.sin(cw * math.pi)
+            band_w = island_rect.width() * 0.36
+            band_x = island_rect.left() - band_w + cw_ease * (island_rect.width() + band_w * 2.0)
+            top_wave = QLinearGradient(band_x, island_rect.top(), band_x + band_w, island_rect.top())
+            top_wave.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+            top_wave.setColorAt(0.5, QColor(255, 255, 255, int(165 * cw_env)))
+            top_wave.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
+            painter.setBrush(top_wave)
+            painter.drawRect(QRectF(island_rect.left() + 16.0, island_rect.top() + 0.8, island_rect.width() - 32.0, 1.8))
 
-                painter.save()
-                painter.translate(sheen_x, island_rect.center().y())
-                painter.rotate(22.0)
-                s_rect = QRectF(-sheen_w * 0.5, -island_rect.height() * 1.5, sheen_w, island_rect.height() * 3.0)
-                s_grad = QLinearGradient(s_rect.topLeft(), s_rect.topRight())
-                s_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-                s_grad.setColorAt(0.35, QColor(c0[0], c0[1], c0[2], int(peak_a * 0.55)))
-                s_grad.setColorAt(0.5, QColor(255, 255, 255, peak_a))
-                s_grad.setColorAt(0.65, QColor(c2[0], c2[1], c2[2], int(peak_a * 0.45)))
-                s_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.setBrush(s_grad)
-                painter.drawRect(s_rect)
-                painter.restore()
+        if self.dismiss_progress > 0.01:
+            rem = 1.0 - self.dismiss_progress
+            bar_max_w = island_rect.width() - 64.0
+            bar_w = max(0.0, bar_max_w * rem)
+            bar_h = 2.0
+            center_x = island_rect.center().x()
+            bar_rect = QRectF(center_x - bar_w * 0.5, island_rect.bottom() - 3.6, bar_w, bar_h)
 
-            if 0.0 <= self.completion_wave < 1.0:
-                cw = self.completion_wave
-                cw_ease = cw * cw * (3.0 - 2.0 * cw)
-                cw_env = math.sin(cw * math.pi)
-                band_w = island_rect.width() * 0.42
-                band_x = island_rect.left() - band_w + cw_ease * (island_rect.width() + band_w * 2.0)
-                top_wave = QLinearGradient(band_x, island_rect.top(), band_x + band_w, island_rect.top())
-                top_wave.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
-                top_wave.setColorAt(0.5, QColor(255, 255, 255, int(195 * cw_env)))
-                top_wave.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-                painter.setBrush(top_wave)
-                painter.drawRect(QRectF(island_rect.left() + 14.0, island_rect.top() + 0.8, island_rect.width() - 28.0, 2.0))
+            bar_grad = QLinearGradient(bar_rect.topLeft(), bar_rect.topRight())
+            bar_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 95))
+            bar_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], 185))
+            bar_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 210))
+            painter.setBrush(bar_grad)
+            painter.drawRoundedRect(bar_rect, 1.0, 1.0)
 
-            side_h = min(40.0, max(16.0, island_rect.height() * 0.22))
-            left_glint = QRectF(island_rect.left() + 1.4, island_rect.center().y() - side_h * 0.5, 1.4, side_h)
-            lg_grad = QLinearGradient(left_glint.topLeft(), left_glint.bottomLeft())
-            lg_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
-            lg_grad.setColorAt(0.5, QColor(c0[0], c0[1], c0[2], int(58 + 42 * self.breathe)))
-            lg_grad.setColorAt(1.0, QColor(c0[0], c0[1], c0[2], 0))
-            painter.setBrush(lg_grad)
-            painter.drawRoundedRect(left_glint, 0.7, 0.7)
+            head_glow = QRadialGradient(QPointF(bar_rect.right(), bar_rect.center().y()), 5.5)
+            head_glow.setColorAt(0.0, QColor(255, 255, 255, 210))
+            head_glow.setColorAt(0.5, QColor(c0[0], c0[1], c0[2], 115))
+            head_glow.setColorAt(1.0, QColor(c0[0], c0[1], c0[2], 0))
+            painter.setBrush(head_glow)
+            painter.drawEllipse(QPointF(bar_rect.right(), bar_rect.center().y()), 5.5, 5.5)
 
-            right_glint = QRectF(island_rect.right() - 2.8, island_rect.center().y() - side_h * 0.5, 1.4, side_h)
-            rg_grad = QLinearGradient(right_glint.topLeft(), right_glint.bottomLeft())
-            rg_grad.setColorAt(0.0, QColor(c2[0], c2[1], c2[2], 0))
-            rg_grad.setColorAt(0.5, QColor(c2[0], c2[1], c2[2], int(50 + 40 * (1.0 - self.breathe))))
-            rg_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-            painter.setBrush(rg_grad)
-            painter.drawRoundedRect(right_glint, 0.7, 0.7)
-
-            if self.dismiss_progress > 0.01:
-                rem = 1.0 - self.dismiss_progress
-                bar_max_w = island_rect.width() - 60.0
-                bar_w = max(0.0, bar_max_w * rem)
-                bar_h = 2.0
-                center_x = island_rect.center().x()
-                bar_rect = QRectF(center_x - bar_w * 0.5, island_rect.bottom() - 3.4, bar_w, bar_h)
-
-                bar_grad = QLinearGradient(bar_rect.topLeft(), bar_rect.topRight())
-                bar_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 120))
-                bar_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], 210))
-                bar_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 235))
-                painter.setBrush(bar_grad)
-                painter.drawRoundedRect(bar_rect, 1.0, 1.0)
-
-                head_glow = QRadialGradient(QPointF(bar_rect.right(), bar_rect.center().y()), 6.0)
-                head_glow.setColorAt(0.0, QColor(255, 255, 255, 230))
-                head_glow.setColorAt(0.45, QColor(c0[0], c0[1], c0[2], 140))
-                head_glow.setColorAt(1.0, QColor(c0[0], c0[1], c0[2], 0))
-                painter.setBrush(head_glow)
-                painter.drawEllipse(QPointF(bar_rect.right(), bar_rect.center().y()), 6.0, 6.0)
-
-            painter.restore()
+        painter.restore()
 
         cx = island_rect.center().x()
         cy = island_rect.center().y()
-        span = max(island_rect.width(), island_rect.height()) * 0.68
+        span = max(island_rect.width(), island_rect.height()) * 0.65
         dx = math.cos(self.phase) * span
         dy = math.sin(self.phase) * span
 
-        halo_a0 = int(34 + 22 * energy)
-        halo_a1 = int(16 + 12 * energy)
-        halo_a2 = int(30 + 20 * energy)
-        halo_grad = QLinearGradient(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
-        halo_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], halo_a0))
-        halo_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], halo_a1))
-        halo_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], halo_a2))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(halo_grad, 2.5))
-        painter.drawRoundedRect(
-            island_rect.adjusted(0.65, 0.65, -0.65, -0.65), radius, radius
-        )
-
         border_grad = QLinearGradient(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
-        border_grad.setColorAt(0.0, QColor(255, 255, 255, int(118 + 38 * energy)))
-        border_grad.setColorAt(0.20, QColor(c0[0], c0[1], c0[2], int(165 + 60 * energy)))
-        border_grad.setColorAt(0.48, QColor(c1[0], c1[1], c1[2], int(64 + 34 * energy)))
-        border_grad.setColorAt(0.76, QColor(c2[0], c2[1], c2[2], int(152 + 58 * energy)))
-        border_grad.setColorAt(1.0, QColor(255, 255, 255, int(58 + 24 * energy)))
-        painter.setPen(QPen(border_grad, 1.25))
+        border_grad.setColorAt(0.0, QColor(255, 255, 255, int(62 + 32 * energy)))
+        border_grad.setColorAt(0.22, QColor(c0[0], c0[1], c0[2], int(68 + 56 * energy)))
+        border_grad.setColorAt(0.52, QColor(255, 255, 255, 24))
+        border_grad.setColorAt(0.78, QColor(c2[0], c2[1], c2[2], int(54 + 44 * energy)))
+        border_grad.setColorAt(1.0, QColor(255, 255, 255, 32))
+
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(border_grad, 1.05))
         painter.drawRoundedRect(
-            island_rect.adjusted(0.65, 0.65, -0.65, -0.65), radius, radius
+            island_rect.adjusted(0.55, 0.55, -0.55, -0.55), radius, radius
         )
 
-        inner_rect = island_rect.adjusted(1.85, 1.85, -1.85, -1.85)
+        inner_rect = island_rect.adjusted(1.55, 1.55, -1.55, -1.55)
         bevel_grad = QLinearGradient(inner_rect.topLeft(), inner_rect.bottomLeft())
-        bevel_grad.setColorAt(0.0, QColor(255, 255, 255, 34))
-        bevel_grad.setColorAt(0.28, QColor(c0[0], c0[1], c0[2], 26))
-        bevel_grad.setColorAt(0.72, QColor(255, 255, 255, 6))
-        bevel_grad.setColorAt(1.0, QColor(0, 0, 0, 44))
-        painter.setPen(QPen(bevel_grad, 0.85))
-        painter.drawRoundedRect(inner_rect, radius - 1.85, radius - 1.85)
+        bevel_grad.setColorAt(0.0, QColor(255, 255, 255, 22))
+        bevel_grad.setColorAt(0.30, QColor(255, 255, 255, 6))
+        bevel_grad.setColorAt(1.0, QColor(0, 0, 0, 26))
+        painter.setPen(QPen(bevel_grad, 0.75))
+        painter.drawRoundedRect(inner_rect, radius - 1.55, radius - 1.55)
         painter.end()
 
 
@@ -833,12 +764,12 @@ class PremiumCopyButton(QPushButton):
         self.hover_alpha = 0.0
         self.target_alpha = 0.0
         self.copied_state = False
-        self.tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self._visual_scale = 1.0
         self._scale_anim = None
 
         self._icon_size = 12
-        self._icon_copy = _render_svg_icon(_SVG_COPY, self._icon_size, QColor(235, 242, 255))
+        self._icon_copy = _render_svg_icon(_SVG_COPY, self._icon_size, QColor(226, 234, 248))
         self._icon_check = _render_svg_icon(_SVG_CHECK, self._icon_size, QColor(110, 245, 155))
 
         self.hover_timer = QTimer(self)
@@ -873,10 +804,10 @@ class PremiumCopyButton(QPushButton):
         if self._scale_anim is not None:
             self._scale_anim.stop()
         self._scale_anim = QPropertyAnimation(self, b"visualScale")
-        self._scale_anim.setDuration(320)
+        self._scale_anim.setDuration(300)
         self._scale_anim.setKeyValueAt(0.0, 1.0)
-        self._scale_anim.setKeyValueAt(0.28, 0.88)
-        self._scale_anim.setKeyValueAt(0.64, 1.06)
+        self._scale_anim.setKeyValueAt(0.28, 0.90)
+        self._scale_anim.setKeyValueAt(0.64, 1.05)
         self._scale_anim.setKeyValueAt(1.0, 1.0)
         self._scale_anim.setEasingCurve(QEasingCurve.OutQuad)
         self._scale_anim.start()
@@ -922,23 +853,23 @@ class PremiumCopyButton(QPushButton):
 
         if self.copied_state:
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            bg_grad.setColorAt(0.0, QColor(16, 185, 129, 54))
-            bg_grad.setColorAt(1.0, QColor(6, 182, 212, 40))
-            border_pen = QPen(QColor(52, 211, 153, 165), 1.0)
+            bg_grad.setColorAt(0.0, QColor(16, 185, 129, 44))
+            bg_grad.setColorAt(1.0, QColor(6, 182, 212, 30))
+            border_pen = QPen(QColor(52, 211, 153, 145), 1.0)
             text_col = QColor(134, 249, 184, 255)
             label = "Copied"
             icon_pix = self._icon_check
         else:
             h_a = self.hover_alpha
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            bg_grad.setColorAt(0.0, QColor(255, 255, 255, int(16 + h_a * 20)))
-            bg_grad.setColorAt(1.0, QColor(255, 255, 255, int(7 + h_a * 12)))
+            bg_grad.setColorAt(0.0, QColor(255, 255, 255, int(13 + h_a * 16)))
+            bg_grad.setColorAt(1.0, QColor(255, 255, 255, int(6 + h_a * 10)))
             b_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            b_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(34 + h_a * 105)))
-            b_grad.setColorAt(0.5, QColor(255, 255, 255, int(24 + h_a * 42)))
-            b_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(26 + h_a * 75)))
+            b_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(22 + h_a * 82)))
+            b_grad.setColorAt(0.5, QColor(255, 255, 255, int(24 + h_a * 32)))
+            b_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(18 + h_a * 58)))
             border_pen = QPen(b_grad, 1.0)
-            text_col = QColor(235, 242, 255, int(185 + h_a * 68))
+            text_col = QColor(226, 234, 248, int(190 + h_a * 60))
             label = "Copy"
             icon_pix = self._icon_copy
 
@@ -949,7 +880,7 @@ class PremiumCopyButton(QPushButton):
         painter.setPen(Qt.NoPen)
         glint = QLinearGradient(rect.topLeft(), rect.topRight())
         glint.setColorAt(0.0, QColor(255, 255, 255, 0))
-        glint.setColorAt(0.5, QColor(255, 255, 255, int(38 + self.hover_alpha * 34)))
+        glint.setColorAt(0.5, QColor(255, 255, 255, int(28 + self.hover_alpha * 28)))
         glint.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(glint)
         painter.drawRect(QRectF(rect.left() + 8.0, rect.top() + 0.8, rect.width() - 16.0, 0.9))
@@ -1011,7 +942,7 @@ class PremiumCloseButton(QPushButton):
         if self._rotation_anim is not None:
             self._rotation_anim.stop()
         self._rotation_anim = QPropertyAnimation(self, b"visualRotation")
-        self._rotation_anim.setDuration(250)
+        self._rotation_anim.setDuration(240)
         self._rotation_anim.setStartValue(self._visual_rotation)
         self._rotation_anim.setEndValue(90.0)
         self._rotation_anim.setEasingCurve(QEasingCurve.OutBack)
@@ -1027,7 +958,7 @@ class PremiumCloseButton(QPushButton):
         if self._rotation_anim is not None:
             self._rotation_anim.stop()
         self._rotation_anim = QPropertyAnimation(self, b"visualRotation")
-        self._rotation_anim.setDuration(210)
+        self._rotation_anim.setDuration(200)
         self._rotation_anim.setStartValue(self._visual_rotation)
         self._rotation_anim.setEndValue(0.0)
         self._rotation_anim.setEasingCurve(QEasingCurve.OutCubic)
@@ -1061,23 +992,23 @@ class PremiumCloseButton(QPushButton):
         t = self.hover_alpha / 255.0
         if t > 0.01:
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            bg_grad.setColorAt(0.0, QColor(244, 63, 94, int(195 * t)))
-            bg_grad.setColorAt(1.0, QColor(225, 29, 72, int(210 * t)))
+            bg_grad.setColorAt(0.0, QColor(244, 63, 94, int(190 * t)))
+            bg_grad.setColorAt(1.0, QColor(225, 29, 72, int(205 * t)))
             painter.fillPath(path, bg_grad)
-            painter.setPen(QPen(QColor(255, 135, 155, int(215 * t)), 1.0))
+            painter.setPen(QPen(QColor(255, 135, 155, int(205 * t)), 1.0))
             painter.drawPath(path)
         else:
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            bg_grad.setColorAt(0.0, QColor(255, 255, 255, 16))
-            bg_grad.setColorAt(1.0, QColor(255, 255, 255, 7))
+            bg_grad.setColorAt(0.0, QColor(255, 255, 255, 13))
+            bg_grad.setColorAt(1.0, QColor(255, 255, 255, 6))
             painter.fillPath(path, bg_grad)
-            painter.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
+            painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
             painter.drawPath(path)
 
         icon_alpha = int(185 + t * 70)
-        pen = QPen(QColor(248, 250, 252, icon_alpha), 1.6, Qt.SolidLine, Qt.RoundCap)
+        pen = QPen(QColor(248, 250, 252, icon_alpha), 1.55, Qt.SolidLine, Qt.RoundCap)
         painter.setPen(pen)
-        d = 4.1
+        d = 4.0
         painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
         painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
         painter.end()
@@ -1093,11 +1024,11 @@ class PremiumSpeakerButton(QPushButton):
         self.target_alpha = 0.0
         self.speaking = False
         self.has_content = False
-        self.tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self.phase = 0.0
 
-        self._icon_size = 14
-        self._icon_speaker = _render_svg_icon(_SVG_SPEAKER, self._icon_size, QColor(235, 242, 255))
+        self._icon_size = 13
+        self._icon_speaker = _render_svg_icon(_SVG_SPEAKER, self._icon_size, QColor(226, 234, 248))
         self._icon_mute = _render_svg_icon(_SVG_MUTE, self._icon_size, QColor(248, 250, 252))
 
         self.hover_timer = QTimer(self)
@@ -1162,36 +1093,39 @@ class PremiumSpeakerButton(QPushButton):
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         rect = QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6)
         center = rect.center()
-        c0, c1, c2 = self.tri_colors
+        c0, _, c2 = self.tri_colors
         radius = 9.0
 
         if self.speaking:
             pulse = (math.sin(self.phase * 2.4) + 1.0) * 0.5
+            h_a = self.hover_alpha
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            bg_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(46 + 26 * pulse)))
-            bg_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(34 + 22 * pulse)))
+            bg_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(26 + 14 * pulse + 16 * h_a)))
+            bg_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(18 + 10 * pulse + 12 * h_a)))
             b_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            b_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(155 + 65 * pulse)))
-            b_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(110 + 55 * pulse)))
+            b_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(108 + 48 * pulse)))
+            b_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], int(72 + 36 * pulse)))
             painter.setBrush(bg_grad)
             painter.setPen(QPen(b_grad, 1.0))
             painter.drawRoundedRect(rect, radius, radius)
 
-            glow_r = 12.0 + pulse * 3.5
-            halo = QRadialGradient(center, glow_r)
-            halo.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(95 + 55 * pulse)))
-            halo.setColorAt(1.0, QColor(c1[0], c1[1], c1[2], 0))
+            bar_w = 10.0 + 6.0 * pulse
+            bar_rect = QRectF(center.x() - bar_w * 0.5, rect.bottom() - 2.6, bar_w, 1.5)
+            bar_grad = QLinearGradient(bar_rect.topLeft(), bar_rect.topRight())
+            bar_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
+            bar_grad.setColorAt(0.5, QColor(c0[0], c0[1], c0[2], int(170 + 75 * pulse)))
+            bar_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
             painter.setPen(Qt.NoPen)
-            painter.setBrush(halo)
-            painter.drawEllipse(center, glow_r, glow_r)
+            painter.setBrush(bar_grad)
+            painter.drawRoundedRect(bar_rect, 0.75, 0.75)
         elif self.has_content:
             h_a = self.hover_alpha
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            bg_grad.setColorAt(0.0, QColor(255, 255, 255, int(14 + h_a * 22)))
-            bg_grad.setColorAt(1.0, QColor(255, 255, 255, int(6 + h_a * 12)))
+            bg_grad.setColorAt(0.0, QColor(255, 255, 255, int(13 + h_a * 16)))
+            bg_grad.setColorAt(1.0, QColor(255, 255, 255, int(6 + h_a * 10)))
             b_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            b_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(26 + h_a * 95)))
-            b_grad.setColorAt(1.0, QColor(255, 255, 255, int(22 + h_a * 38)))
+            b_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(20 + h_a * 80)))
+            b_grad.setColorAt(1.0, QColor(255, 255, 255, int(22 + h_a * 30)))
             painter.setBrush(bg_grad)
             painter.setPen(QPen(b_grad, 1.0))
             painter.drawRoundedRect(rect, radius, radius)
@@ -1206,15 +1140,16 @@ class PremiumSpeakerButton(QPushButton):
             return
 
         if self.speaking:
-            painter.setOpacity(1.0)
+            painter.setOpacity(0.96)
         elif self.has_content:
-            painter.setOpacity(0.68 + self.hover_alpha * 0.32)
+            painter.setOpacity(0.72 + self.hover_alpha * 0.28)
         else:
             painter.setOpacity(0.28)
 
+        icon_y_offset = -0.8 if self.speaking else 0.0
         icon_rect = QRectF(
             center.x() - self._icon_size * 0.5,
-            center.y() - self._icon_size * 0.5,
+            center.y() - self._icon_size * 0.5 + icon_y_offset,
             self._icon_size,
             self._icon_size,
         )
@@ -1229,7 +1164,7 @@ class ImagePreviewOverlay(QWidget):
         self.on_close_callback = on_close_callback
         self.raw_image = None
         self.source_url = ""
-        self.tri_colors = ((0, 240, 255), (0, 102, 255), (168, 85, 247))
+        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
         self.open_btn_rect = QRectF()
         self.close_btn_rect = QRectF()
         self.hover_open = False
@@ -1316,15 +1251,15 @@ class ImagePreviewOverlay(QWidget):
 
         t = max(0.0, min(1.0, self.anim_progress))
         painter.setOpacity(t)
-        c0, c1, c2 = self.tri_colors
+        c0, _, c2 = self.tri_colors
 
         full_rect = QRectF(self.rect())
         bg_path = QPainterPath()
-        bg_path.addRoundedRect(full_rect, 22.0, 22.0)
+        bg_path.addRoundedRect(full_rect, 23.0, 23.0)
 
         bg_grad = QLinearGradient(full_rect.topLeft(), full_rect.bottomLeft())
-        bg_grad.setColorAt(0.0, QColor(12, 14, 22, 248))
-        bg_grad.setColorAt(1.0, QColor(6, 7, 12, 252))
+        bg_grad.setColorAt(0.0, QColor(14, 16, 24, 248))
+        bg_grad.setColorAt(1.0, QColor(9, 11, 17, 252))
         painter.fillPath(bg_path, bg_grad)
 
         pad_x = 24.0
@@ -1358,10 +1293,10 @@ class ImagePreviewOverlay(QWidget):
         painter.restore()
 
         img_border = QLinearGradient(img_rect.topLeft(), img_rect.bottomRight())
-        img_border.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 115))
-        img_border.setColorAt(0.5, QColor(255, 255, 255, 45))
-        img_border.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 82))
-        painter.setPen(QPen(img_border, 1.15))
+        img_border.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 78))
+        img_border.setColorAt(0.5, QColor(255, 255, 255, 36))
+        img_border.setColorAt(1.0, QColor(255, 255, 255, 22))
+        painter.setPen(QPen(img_border, 1.05))
         painter.drawRoundedRect(img_rect, 12.0, 12.0)
 
         res_text = f"{self.raw_image.width()} × {self.raw_image.height()} px"
@@ -1372,27 +1307,27 @@ class ImagePreviewOverlay(QWidget):
         res_rect = QRectF(22.0, 12.0, pill_w, 24.0)
         res_path = QPainterPath()
         res_path.addRoundedRect(res_rect, 8.0, 8.0)
-        painter.fillPath(res_path, QColor(255, 255, 255, 14))
-        painter.setPen(QPen(QColor(255, 255, 255, 28), 0.9))
+        painter.fillPath(res_path, QColor(255, 255, 255, 13))
+        painter.setPen(QPen(QColor(255, 255, 255, 26), 0.9))
         painter.drawPath(res_path)
-        painter.setPen(QColor(226, 232, 240, 232))
+        painter.setPen(QColor(226, 232, 240, 230))
         painter.drawText(res_rect, Qt.AlignCenter, res_text)
 
         self.close_btn_rect = QRectF(full_rect.width() - 50.0, 11.0, 28.0, 28.0)
         close_path = QPainterPath()
         close_path.addRoundedRect(self.close_btn_rect, 14.0, 14.0)
         if self.hover_close:
-            painter.fillPath(close_path, QColor(244, 63, 94, 210))
-            painter.setPen(QPen(QColor(255, 135, 155, 230), 1.0))
+            painter.fillPath(close_path, QColor(244, 63, 94, 205))
+            painter.setPen(QPen(QColor(255, 135, 155, 220), 1.0))
         else:
-            painter.fillPath(close_path, QColor(255, 255, 255, 16))
-            painter.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+            painter.fillPath(close_path, QColor(255, 255, 255, 15))
+            painter.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
         painter.drawPath(close_path)
 
         cx = self.close_btn_rect.center().x()
         cy = self.close_btn_rect.center().y()
-        d = 4.1
-        painter.setPen(QPen(QColor(248, 250, 252, 242), 1.6, Qt.SolidLine, Qt.RoundCap))
+        d = 4.0
+        painter.setPen(QPen(QColor(248, 250, 252, 242), 1.55, Qt.SolidLine, Qt.RoundCap))
         painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
         painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
 
@@ -1407,19 +1342,19 @@ class ImagePreviewOverlay(QWidget):
         btn_path.addRoundedRect(self.open_btn_rect, 10.0, 10.0)
         btn_grad = QLinearGradient(self.open_btn_rect.topLeft(), self.open_btn_rect.bottomRight())
         if self.hover_open:
-            btn_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 95))
-            btn_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 85))
+            btn_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 82))
+            btn_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 70))
             painter.fillPath(btn_path, btn_grad)
-            painter.setPen(QPen(QColor(255, 255, 255, 120), 1.0))
+            painter.setPen(QPen(QColor(255, 255, 255, 95), 1.0))
         else:
-            btn_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 54))
-            btn_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 46))
+            btn_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 42))
+            btn_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 34))
             painter.fillPath(btn_path, btn_grad)
-            painter.setPen(QPen(QColor(c0[0], c0[1], c0[2], 135), 1.0))
+            painter.setPen(QPen(QColor(c0[0], c0[1], c0[2], 105), 1.0))
         painter.drawPath(btn_path)
 
         painter.setFont(QFont(self.eng_font, 9, QFont.Bold))
-        painter.setPen(QColor(248, 250, 252, 250))
+        painter.setPen(QColor(248, 250, 252, 248))
         painter.drawText(self.open_btn_rect, Qt.AlignCenter, "Open Original ↗")
         painter.end()
 
@@ -1430,8 +1365,8 @@ class TypingPopup(QWidget):
         qInstallMessageHandler(_popup_qt_message_handler)
 
         self.max_width = max_width
-        self.chrome_height = 180
-        self.padding_h = 166
+        self.chrome_height = 186
+        self.padding_h = 176
         self.target_height = self.padding_h
         self.current_height = float(self.padding_h)
         self._height_velocity = 0.0
@@ -1445,6 +1380,7 @@ class TypingPopup(QWidget):
         self.current_rgb = [float(c) for c in init_tri[0]]
         self.target_rgb = list(init_tri[0])
         self._last_visual_mode = None
+        self._visual_tick = 0
 
         self._last_mtime = 0.0
         self._poll_tick_counter = 0
@@ -1551,61 +1487,45 @@ class TypingPopup(QWidget):
 
         if mode == "typing":
             badge_text = "Responding"
-            dot_border = "rgba(255, 255, 255, 0.45)"
         elif mode == "speaking":
             badge_text = "Speaking"
-            dot_border = "rgba(255, 255, 255, 0.50)"
         else:
             badge_text = "Ready"
-            dot_border = "rgba(255, 255, 255, 0.35)"
 
         self.status_tag.setText(badge_text)
         self.status_capsule.setStyleSheet(f"""
             QFrame {{
-                background-color: rgba({r}, {g}, {b}, 0.11);
-                border: 1px solid rgba({r}, {g}, {b}, 0.28);
-                border-radius: 9px;
+                background-color: rgba({r}, {g}, {b}, 0.09);
+                border: 1px solid rgba({r}, {g}, {b}, 0.24);
+                border-radius: 10px;
             }}
         """)
-        self.status_live_dot.setStyleSheet(f"""
-            QFrame {{
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 rgb({r}, {g}, {b}), stop:1 rgb({r2}, {g2}, {b2}));
-                border: 1px solid {dot_border};
-                border-radius: 3px;
-            }}
-        """)
+        self.status_live_dot.set_visual((r, g, b), 0.7)
+
         self.mood_pill.setStyleSheet(f"""
             QLabel {{
-                color: rgba(236, 242, 255, 0.90);
-                background-color: rgba({r2}, {g2}, {b2}, 0.12);
-                border: 1px solid rgba({r2}, {g2}, {b2}, 0.28);
-                border-radius: 8px;
+                color: rgba(226, 232, 245, 0.88);
+                background-color: rgba({r2}, {g2}, {b2}, 0.09);
+                border: 1px solid rgba({r2}, {g2}, {b2}, 0.22);
+                border-radius: 9px;
                 padding: 2px 9px;
             }}
         """)
 
         if mode == "speaking":
             self.footer_keycap.hide()
-            self.footer_voice_dot.setStyleSheet(f"""
-                QFrame {{
-                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                        stop:0 rgb({r}, {g}, {b}), stop:1 rgb({r2}, {g2}, {b2}));
-                    border: none;
-                    border-radius: 3px;
-                }}
-            """)
+            self.footer_voice_dot.set_visual((r, g, b), 0.8)
             self.footer_voice_dot.show()
             self.footer_hint_label.setText("Voice Sync Active")
             self.footer_hint_label.setStyleSheet(
-                f"color: rgba({r}, {g}, {b}, 0.85); background: transparent; border: none;"
+                f"color: rgba({r}, {g}, {b}, 0.82); background: transparent; border: none;"
             )
         else:
             self.footer_voice_dot.hide()
             self.footer_keycap.show()
             self.footer_hint_label.setText("close")
             self.footer_hint_label.setStyleSheet(
-                "color: rgba(203, 213, 225, 0.44); background: transparent; border: none;"
+                "color: rgba(203, 213, 225, 0.42); background: transparent; border: none;"
             )
 
         if hasattr(self, "text_browser"):
@@ -1618,7 +1538,7 @@ class TypingPopup(QWidget):
         self.setStyleSheet("background: transparent; border: none; outline: none;")
 
         self.outer_layout = QVBoxLayout(self)
-        self.outer_layout.setContentsMargins(16, 12, 16, 16)
+        self.outer_layout.setContentsMargins(4, 4, 4, 4)
         self.outer_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
         self.container = IslandContainer(self)
@@ -1626,7 +1546,7 @@ class TypingPopup(QWidget):
         self.container.setMinimumSize(0, 0)
 
         self.wrapper_layout = QVBoxLayout(self.container)
-        self.wrapper_layout.setContentsMargins(10, 8, 10, 12)
+        self.wrapper_layout.setContentsMargins(20, 14, 20, 22)
         self.wrapper_layout.setSpacing(0)
         self.wrapper_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
@@ -1637,7 +1557,7 @@ class TypingPopup(QWidget):
         self.wrapper_layout.addWidget(self.inner_island)
 
         self.container_layout = QVBoxLayout(self.inner_island)
-        self.container_layout.setContentsMargins(24, 15, 24, 16)
+        self.container_layout.setContentsMargins(26, 15, 26, 15)
         self.container_layout.setSpacing(10)
         self.container_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
@@ -1649,7 +1569,7 @@ class TypingPopup(QWidget):
 
         self.brand_label = QLabel("Jarvis")
         brand_font = QFont(self.eng_font, 10, QFont.Bold)
-        brand_font.setLetterSpacing(QFont.PercentageSpacing, 103)
+        brand_font.setLetterSpacing(QFont.PercentageSpacing, 102)
         self.brand_label.setFont(brand_font)
         self.brand_label.setStyleSheet(
             "color: #F8FAFC; background: transparent; border: none;"
@@ -1659,15 +1579,14 @@ class TypingPopup(QWidget):
         self.status_capsule = QFrame(self.inner_island)
         self.status_capsule.setAttribute(Qt.WA_StyledBackground, True)
         status_capsule_layout = QHBoxLayout(self.status_capsule)
-        status_capsule_layout.setContentsMargins(8, 3, 9, 3)
-        status_capsule_layout.setSpacing(6)
+        status_capsule_layout.setContentsMargins(7, 3, 10, 3)
+        status_capsule_layout.setSpacing(5)
 
-        self.status_live_dot = QFrame(self.status_capsule)
-        self.status_live_dot.setFixedSize(6, 6)
+        self.status_live_dot = _GlowingDot(10, self.status_capsule)
 
         self.status_tag = QLabel("Responding")
         tag_font = QFont(self.eng_font, 8, QFont.DemiBold)
-        tag_font.setLetterSpacing(QFont.PercentageSpacing, 104)
+        tag_font.setLetterSpacing(QFont.PercentageSpacing, 103)
         self.status_tag.setFont(tag_font)
         self.status_tag.setStyleSheet(
             "color: rgba(241, 245, 255, 0.92); background: transparent; border: none;"
@@ -1710,19 +1629,18 @@ class TypingPopup(QWidget):
 
         self.footer_layout = QHBoxLayout()
         self.footer_layout.setContentsMargins(0, 0, 0, 0)
-        self.footer_layout.setSpacing(7)
+        self.footer_layout.setSpacing(6)
 
-        self.footer_voice_dot = QFrame(self.footer_box)
-        self.footer_voice_dot.setFixedSize(6, 6)
+        self.footer_voice_dot = _GlowingDot(10, self.footer_box)
         self.footer_voice_dot.hide()
 
         self.footer_keycap = QLabel("Esc")
         self.footer_keycap.setFont(QFont(self.code_font, 7, QFont.Bold))
         self.footer_keycap.setStyleSheet("""
             QLabel {
-                color: rgba(226, 232, 240, 0.70);
-                background-color: rgba(255, 255, 255, 0.055);
-                border: 1px solid rgba(255, 255, 255, 0.12);
+                color: rgba(226, 232, 240, 0.68);
+                background-color: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.11);
                 border-radius: 5px;
                 padding: 1px 6px;
             }
@@ -1732,7 +1650,7 @@ class TypingPopup(QWidget):
         self.footer_hint_label = QLabel("close")
         self.footer_hint_label.setFont(QFont(self.eng_font, 8, QFont.Normal))
         self.footer_hint_label.setStyleSheet(
-            "color: rgba(203, 213, 225, 0.44); background: transparent; border: none;"
+            "color: rgba(203, 213, 225, 0.42); background: transparent; border: none;"
         )
 
         self.speak_btn = PremiumSpeakerButton(self.eng_font, self.footer_box)
@@ -1767,7 +1685,7 @@ class TypingPopup(QWidget):
         screen = QApplication.primaryScreen().availableGeometry()
         self.max_allowed_height = int(screen.height() * 0.82)
         self.x_pos = (screen.width() - self.max_width) // 2
-        self.start_y = screen.top() + 36
+        self.start_y = screen.top() + 34
 
         self.setFixedWidth(self.max_width)
         self.setGeometry(self.x_pos, self.start_y, self.max_width, int(self.current_height))
@@ -1999,8 +1917,6 @@ class TypingPopup(QWidget):
             cursor.setPosition(span[0])
             cursor.setPosition(span[1], QTextCursor.KeepAnchor)
             fmt = QTextCharFormat()
-            r, g, b = [max(0, min(255, int(c))) for c in self.current_tri[0]]
-            fmt.setBackground(QColor(r, g, b, 72))
             fmt.setForeground(QColor(255, 255, 255, 255))
             sel = QTextEdit.ExtraSelection()
             sel.cursor = cursor
@@ -2050,42 +1966,34 @@ class TypingPopup(QWidget):
         target_y = self.custom_pos.y() if self.custom_pos is not None else self.start_y
 
         self.resize(self.max_width, int(round(self.current_height)))
-        self.move(target_x, target_y - 24)
+        self.move(target_x, target_y - 16)
         self.show()
         self.raise_()
 
-        self.container.entryScale = 0.88
-        self.status_orb.orbScale = 0.0
+        self.status_orb.orbScale = 0.45
 
         self.anim_group = QParallelAnimationGroup(self)
 
         fade_in = QPropertyAnimation(self, b"windowOpacity")
-        fade_in.setDuration(250)
+        fade_in.setDuration(220)
         fade_in.setStartValue(self.windowOpacity())
         fade_in.setEndValue(1.0)
         fade_in.setEasingCurve(QEasingCurve.OutCubic)
 
         slide_down = QPropertyAnimation(self, b"pos")
-        slide_down.setDuration(310)
-        slide_down.setStartValue(QPoint(target_x, target_y - 24))
+        slide_down.setDuration(280)
+        slide_down.setStartValue(QPoint(target_x, target_y - 16))
         slide_down.setEndValue(QPoint(target_x, target_y))
         slide_down.setEasingCurve(QEasingCurve.OutQuint)
 
-        scale_container = QPropertyAnimation(self.container, b"entryScale")
-        scale_container.setDuration(380)
-        scale_container.setStartValue(0.88)
-        scale_container.setEndValue(1.0)
-        scale_container.setEasingCurve(QEasingCurve.OutQuart)
-
         scale_orb = QPropertyAnimation(self.status_orb, b"orbScale")
-        scale_orb.setDuration(420)
-        scale_orb.setStartValue(0.0)
+        scale_orb.setDuration(340)
+        scale_orb.setStartValue(0.45)
         scale_orb.setEndValue(1.0)
         scale_orb.setEasingCurve(QEasingCurve.OutBack)
 
         self.anim_group.addAnimation(fade_in)
         self.anim_group.addAnimation(slide_down)
-        self.anim_group.addAnimation(scale_container)
         self.anim_group.addAnimation(scale_orb)
         self.anim_group.start()
 
@@ -2245,9 +2153,9 @@ class TypingPopup(QWidget):
         height_animating = abs(diff_h) > 0.35 or abs(self._height_velocity) > 0.15
 
         if height_animating:
-            self.container.set_fast_resize(True)
-            spring_force = diff_h * 0.28
-            self._height_velocity = (self._height_velocity + spring_force) * 0.56
+            self.container.set_resizing(True)
+            spring_force = diff_h * 0.24
+            self._height_velocity = (self._height_velocity + spring_force) * 0.58
             self.current_height += self._height_velocity
             if abs(effective_target_h - self.current_height) < 0.45:
                 self.current_height = effective_target_h
@@ -2256,7 +2164,7 @@ class TypingPopup(QWidget):
             if self.height() != new_h:
                 self.resize(self.max_width, new_h)
         else:
-            self.container.set_fast_resize(False)
+            self.container.set_resizing(False)
             if int(round(self.current_height)) != int(effective_target_h):
                 self.current_height = effective_target_h
                 self._height_velocity = 0.0
@@ -2289,48 +2197,6 @@ class TypingPopup(QWidget):
         visual_mode = self._effective_visual_mode()
         self._apply_mode_chrome(visual_mode)
 
-        active_motion = visual_mode in ("typing", "speaking")
-        target_energy = 1.0 if active_motion else 0.22
-        self.border_energy += (target_energy - self.border_energy) * 0.08
-
-        self.glow_phase += 0.012 + (0.026 * self.border_energy)
-        if self.glow_phase > math.pi * 2:
-            self.glow_phase -= math.pi * 2
-
-        for idx in range(3):
-            for c_i in range(3):
-                diff = self.target_tri[idx][c_i] - self.current_tri[idx][c_i]
-                if abs(diff) < 0.4:
-                    self.current_tri[idx][c_i] = float(self.target_tri[idx][c_i])
-                else:
-                    self.current_tri[idx][c_i] += diff * 0.14
-
-        self.current_rgb = [
-            self.current_tri[0][0],
-            self.current_tri[0][1],
-            self.current_tri[0][2],
-        ]
-
-        self._breath_phase += 0.022
-        if self._breath_phase > math.pi * 2:
-            self._breath_phase -= math.pi * 2
-        breathe = 0.5 + 0.5 * math.sin(self._breath_phase)
-
-        if self.status != self._prev_status:
-            if self.status == "completed":
-                self._completion_wave = 0.0
-            elif self._prev_status == "completed":
-                self._completion_wave = -1.0
-            self._prev_status = self.status
-
-        if 0.0 <= self._completion_wave < 1.0:
-            self._completion_wave += 0.028
-            if self._completion_wave >= 1.0:
-                self._completion_wave = -1.0
-
-        if self.status == "typing" and not self.clean_copy_text.strip():
-            self.text_browser.viewport().update()
-
         dismiss_progress = 0.0
         if (
             self.status == "completed"
@@ -2352,7 +2218,58 @@ class TypingPopup(QWidget):
         else:
             self.idle_counter = 0
 
+        if self.status != self._prev_status:
+            if self.status == "completed":
+                self._completion_wave = 0.0
+            elif self._prev_status == "completed":
+                self._completion_wave = -1.0
+            self._prev_status = self.status
+
+        self._visual_tick = (self._visual_tick + 1) % 2
+        if self._visual_tick != 0 and not height_animating:
+            return
+
+        active_motion = visual_mode in ("typing", "speaking")
+        target_energy = 1.0 if active_motion else 0.25
+        self.border_energy += (target_energy - self.border_energy) * 0.14
+
+        self.glow_phase += 0.020 + (0.044 * self.border_energy)
+        if self.glow_phase > math.pi * 2:
+            self.glow_phase -= math.pi * 2
+
+        for idx in range(3):
+            for c_i in range(3):
+                diff = self.target_tri[idx][c_i] - self.current_tri[idx][c_i]
+                if abs(diff) < 0.5:
+                    self.current_tri[idx][c_i] = float(self.target_tri[idx][c_i])
+                else:
+                    self.current_tri[idx][c_i] += diff * 0.22
+
+        self.current_rgb = [
+            self.current_tri[0][0],
+            self.current_tri[0][1],
+            self.current_tri[0][2],
+        ]
+
+        self._breath_phase += 0.042
+        if self._breath_phase > math.pi * 2:
+            self._breath_phase -= math.pi * 2
+        breathe = 0.5 + 0.5 * math.sin(self._breath_phase)
+
+        if 0.0 <= self._completion_wave < 1.0:
+            self._completion_wave += 0.052
+            if self._completion_wave >= 1.0:
+                self._completion_wave = -1.0
+
+        if self.status == "typing" and not self.clean_copy_text.strip():
+            self.text_browser.viewport().update()
+
         tri_snapshot = tuple(tuple(col) for col in self.current_tri)
+        dot_pulse = breathe if active_motion else 0.35
+        self.status_live_dot.set_visual(tri_snapshot[0], dot_pulse)
+        if self.footer_voice_dot.isVisible():
+            self.footer_voice_dot.set_visual(tri_snapshot[0], breathe)
+
         self.status_orb.set_state(tri_snapshot, visual_mode)
         self.speak_btn.set_accent(tri_snapshot, self.glow_phase)
         self.copy_btn.set_tri_colors(tri_snapshot)
@@ -2410,32 +2327,25 @@ class TypingPopup(QWidget):
         self.out_anim_group = QParallelAnimationGroup(self)
 
         fade_out = QPropertyAnimation(self, b"windowOpacity")
-        fade_out.setDuration(240)
+        fade_out.setDuration(210)
         fade_out.setStartValue(self.windowOpacity())
         fade_out.setEndValue(0.0)
         fade_out.setEasingCurve(QEasingCurve.InOutQuad)
 
         slide_up = QPropertyAnimation(self, b"pos")
-        slide_up.setDuration(260)
+        slide_up.setDuration(230)
         slide_up.setStartValue(self.pos())
-        slide_up.setEndValue(QPoint(self.x(), self.y() - 22))
+        slide_up.setEndValue(QPoint(self.x(), self.y() - 16))
         slide_up.setEasingCurve(QEasingCurve.InCubic)
 
-        scale_container = QPropertyAnimation(self.container, b"entryScale")
-        scale_container.setDuration(260)
-        scale_container.setStartValue(self.container.entryScale)
-        scale_container.setEndValue(0.76)
-        scale_container.setEasingCurve(QEasingCurve.InQuad)
-
         scale_orb = QPropertyAnimation(self.status_orb, b"orbScale")
-        scale_orb.setDuration(220)
+        scale_orb.setDuration(190)
         scale_orb.setStartValue(self.status_orb.orbScale)
         scale_orb.setEndValue(0.0)
         scale_orb.setEasingCurve(QEasingCurve.InBack)
 
         self.out_anim_group.addAnimation(fade_out)
         self.out_anim_group.addAnimation(slide_up)
-        self.out_anim_group.addAnimation(scale_container)
         self.out_anim_group.addAnimation(scale_orb)
         self.out_anim_group.finished.connect(self._on_fade_out_finished)
         self.out_anim_group.start()
