@@ -20,7 +20,7 @@ const fs = require('fs');
 const pino = require('pino');
 const path = require('path');
 const os = require('os');
-const sqlite3 = require('sqlite3').verbose();
+const { DatabaseSync } = require('node:sqlite');
 const { exec } = require('child_process');
 
 const sendMessageController = require('./Controllers/sendMessage');
@@ -63,47 +63,49 @@ try {
 }
 
 const dbPath = path.join(sessionDir, 'chats.db');
-const db = new sqlite3.Database(dbPath, (err) => {
-    if (err) console.error("🚨 [DB INIT ERROR] Failed to connect to SQLite:", err.message);
-});
+let db = null;
 
-db.serialize(() => {
-    db.run(`CREATE TABLE IF NOT EXISTS Messages (
+try {
+    db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec(`CREATE TABLE IF NOT EXISTS Messages (
         id TEXT PRIMARY KEY,
         phone_number TEXT,
         text TEXT,
         timestamp INTEGER,
         from_me INTEGER
-    )`, (err) => {
-        if (err) console.error("🚨 [DB TABLE ERROR] Failed to create table:", err.message);
-        else console.log("✅ SQLite Messages table is ready.");
-    });
-
-    db.run("CREATE INDEX IF NOT EXISTS idx_phone_timestamp ON Messages(phone_number, timestamp)", (err) => {
-        if (err) console.error("⚠️ Index creation warning:", err.message);
-    });
-});
+    )`);
+    console.log("✅ SQLite Messages table is ready.");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_phone_timestamp ON Messages(phone_number, timestamp)");
+} catch (err) {
+    console.error("🚨 [DB INIT ERROR] Failed to initialize SQLite:", err.message);
+}
 
 function dbRunAsync(sql, params) {
-    return new Promise((resolve) => {
-        db.run(sql, params, function (err) {
-            if (err) {
-                console.error("⚠️ [DB INSERT ERROR]:", err.message);
-            }
-            resolve();
-        });
-    });
+    if (!db) return Promise.resolve();
+    try {
+        const safeParams = (params || []).map((v) => (v === undefined ? null : v));
+        const stmt = db.prepare(sql);
+        stmt.run(...safeParams);
+    } catch (err) {
+        console.error("⚠️ [DB INSERT ERROR]:", err.message);
+    }
+    return Promise.resolve();
 }
 
 function cleanupOldMessages() {
-    const cutoff = Math.floor(Date.now() / 1000) - THIRTY_DAYS_SECONDS;
-    db.run("DELETE FROM Messages WHERE timestamp < ?", [cutoff], function (err) {
-        if (err) {
-            console.error("❌ [DB CLEANUP ERROR]:", err.message);
-        } else if (this.changes > 0) {
-            console.log(`🧹 Cleaned up ${this.changes} messages older than 30 days.`);
+    if (!db) return;
+    try {
+        const cutoff = Math.floor(Date.now() / 1000) - THIRTY_DAYS_SECONDS;
+        const stmt = db.prepare("DELETE FROM Messages WHERE timestamp < ?");
+        const result = stmt.run(cutoff);
+        if (result && Number(result.changes) > 0) {
+            console.log(`🧹 Cleaned up ${result.changes} messages older than 30 days.`);
         }
-    });
+    } catch (err) {
+        console.error("❌ [DB CLEANUP ERROR]:", err.message);
+    }
 }
 
 cleanupOldMessages();

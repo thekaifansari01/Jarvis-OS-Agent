@@ -28,26 +28,38 @@ module.exports = async (req, res, db) => {
             LIMIT 250
         `;
 
-        db.all(query, [targetJidExact, suffixJidPattern, start_timestamp, end_timestamp], (err, rows) => {
-            if (err) {
-                console.error("❌ [DB FETCH ERROR]:", err.message);
-                return res.status(500).json({ error: "Database error" });
-            }
+        if (!db) {
+            return res.status(500).json({ error: "Database error" });
+        }
 
-            if (rows && rows.length > 0) {
-                console.log(`📥 Found ${rows.length} messages for ${cleanNumber}.`);
-                const chronologicalRows = rows.reverse();
-                const formattedChats = chronologicalRows.map(row => ({
-                    fromMe: row.from_me === 1,
-                    text: row.text,
-                    timestamp: row.timestamp
-                }));
-                return res.json({ success: true, messages: formattedChats });
-            }
+        const startTs = Number(start_timestamp);
+        const endTs = Number(end_timestamp);
+        if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) {
+            return res.status(400).json({ error: "Invalid timestamp parameters" });
+        }
 
-            console.log(`ℹ️ No messages found for ${cleanNumber} in the given timeframe.`);
-            return res.json({ success: true, messages: [] });
-        });
+        let rows;
+        try {
+            const stmt = db.prepare(query);
+            rows = stmt.all(targetJidExact, suffixJidPattern, startTs, endTs);
+        } catch (err) {
+            console.error("❌ [DB FETCH ERROR]:", err.message);
+            return res.status(500).json({ error: "Database error" });
+        }
+
+        if (rows && rows.length > 0) {
+            console.log(`📥 Found ${rows.length} messages for ${cleanNumber}.`);
+            const chronologicalRows = rows.reverse();
+            const formattedChats = chronologicalRows.map(row => ({
+                fromMe: Number(row.from_me) === 1,
+                text: row.text,
+                timestamp: row.timestamp
+            }));
+            return res.json({ success: true, messages: formattedChats });
+        }
+
+        console.log(`ℹ️ No messages found for ${cleanNumber} in the given timeframe.`);
+        return res.json({ success: true, messages: [] });
 
     } catch (error) {
         console.error("❌ [API FETCH ERROR]:", error.message);
