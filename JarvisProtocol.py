@@ -24,6 +24,14 @@ def handle_protocol(url):
             logger.error("The 'session_id' parameter is missing from the provided URL.")
             return
 
+        service_key = str(service).strip().lower()
+        if service_key in ("gmail", "mail"):
+            logger.warning("Gmail OAuth is deprecated. Please use 'jarvis login --mail' with a Google App Password.")
+            return
+        if service_key != "calendar":
+            logger.error(f"Unsupported OAuth service '{service}'.")
+            return
+
         api_base = os.getenv('API_BASE_URL', '').rstrip('/')
         if not api_base:
             logger.error("'API_BASE_URL' is not configured in the environment variables.")
@@ -47,11 +55,7 @@ def handle_protocol(url):
         cookies_dir = os.path.join(base_dir, "Data", "SessionCookies")
         os.makedirs(cookies_dir, exist_ok=True)
 
-        if service == "calendar":
-            token_file = "calendar_token.enc"
-        else:
-            token_file = "token.enc"
-
+        token_file = "calendar_token.enc"
         save_path = os.path.join(cookies_dir, token_file)
 
         save_encrypted_token(tokens, save_path)

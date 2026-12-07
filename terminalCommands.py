@@ -259,6 +259,7 @@ def deleteSessionCookies(*targets: str) -> None:
         ],
         "mail": [
             os.path.join(SESSION_DIR, "token.enc"),
+            os.path.join(SESSION_DIR, "gmail_history.json"),
         ],
         "telegram": [
             os.path.join(SESSION_DIR, "jarvis_telegram_session.session"),
@@ -286,7 +287,7 @@ def deleteSessionCookies(*targets: str) -> None:
             already_logged_out.append(service_name)
             continue
 
-        if key in ("mail", "calendar"):
+        if key == "calendar":
             _revoke_google_token(path_list[0])
         elif key == "telegram":
             try:
@@ -448,13 +449,13 @@ def login_service(service: str) -> None:
     elif service == "mail":
         try:
             from tools.Messanger.email_manager import authenticate_gmail
-            logger.info("Starting Gmail login. The browser will open for authentication.")
+            logger.info("Initializing Gmail Interactive Setup (IMAP/SMTP App Password)...")
             result = authenticate_gmail(interactive=True)
             service_obj = result[0] if isinstance(result, tuple) else result
             if service_obj:
                 logger.info("Gmail login successful.")
             else:
-                logger.error("Gmail login failed or timed out.")
+                logger.error("Gmail login could not be completed.")
         except ImportError as e:
             logger.error(f"Required module missing for Gmail login: {e}")
         except KeyboardInterrupt:
