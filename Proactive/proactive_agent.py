@@ -5,9 +5,8 @@ import re
 import hashlib
 import threading
 import queue
-from typing import Dict, Any
+from typing import Dict, Any, List
 import openai
-from Proactive.SemanticSpam import check_semantic_spam
 from core.logger.logger import logger
 from core.brain.config import (
     PROACTIVE_API_KEY,
@@ -15,14 +14,12 @@ from core.brain.config import (
     PROACTIVE_ENDPOINT,
 )
 from core.voice.tts import speak
-from core.brain.Processor.AgenticBrain import run_agentic_loop
-from Proactive.event_queue import get_batched_events, _agent_task_queue
+from Proactive.event_queue import get_batched_events
 from Proactive.prompts import PROACTIVE_SCOUT_PROMPT
 from Proactive.Email.EmailProactive import listen_for_emails, stop_email_listener
 from Proactive.Whatsapp.WhatsappProactive import listen_for_whatsapp, stop_whatsapp_listener
 from Proactive.Reminder.ReminderProactive import listen_for_reminders, stop_reminder_listener
 from Proactive.Telegram.TelegramProactive import listen_for_telegram, stop_telegram_listener
-from core.ui.agent_status import update_agent_status, reset_agent_status
 
 PROACTIVE_AGENT = PROACTIVE_MODEL
 proactive_client = openai.OpenAI(
@@ -41,21 +38,35 @@ _speech_queue = queue.Queue()
 _speech_worker_started = False
 _speech_worker_lock = threading.Lock()
 _memory_lock = threading.Lock()
+_busy_callback = None
 
-SPAM_KEYWORDS = [
-    "newsletter", "unsubscribe", "promotions",
-    "50% off", "sale starts", "cashback", "advertisement"
+EMAIL_PROMO_KEYWORDS = [
+    "50% off",
+    "70% off",
+    "80% off",
+    "sale starts",
+    "mega sale",
+    "flash sale",
+    "limited time offer",
+    "flat discount",
+    "win a free",
+    "lottery winner",
+    "click here to claim",
+    "advertisement",
 ]
 
 
-def _get_event_hash(source: str, text: str) -> str:
-    clean_text = re.sub(r'\s+', ' ', text.strip().lower())
-    return hashlib.md5(f"{source}_{clean_text}".encode('utf-8')).hexdigest()
+def _get_event_hash(ev) -> str:
+    raw_id = getattr(ev, "raw_id", "") or ""
+    if raw_id:
+        return hashlib.md5(f"{ev.source}::id::{raw_id}".encode("utf-8")).hexdigest()
+    clean_text = re.sub(r"\s+", " ", str(ev.data or "").strip().lower())
+    return hashlib.md5(f"{ev.source}_{clean_text}".encode("utf-8")).hexdigest()
 
 
-def is_event_already_processed(source: str, text: str) -> bool:
+def is_event_already_processed(ev) -> bool:
     current_time = time.time()
-    event_hash = _get_event_hash(source, text)
+    event_hash = _get_event_hash(ev)
     with _processed_cache_lock:
         if event_hash in _processed_events_cache:
             if current_time - _processed_events_cache[event_hash] < CACHE_TTL:
@@ -64,8 +75,8 @@ def is_event_already_processed(source: str, text: str) -> bool:
     return False
 
 
-def mark_event_as_processed(source: str, text: str):
-    event_hash = _get_event_hash(source, text)
+def mark_event_as_processed(ev):
+    event_hash = _get_event_hash(ev)
     with _processed_cache_lock:
         _processed_events_cache[event_hash] = time.time()
         if len(_processed_events_cache) > CACHE_MAX_SIZE:
@@ -76,32 +87,123 @@ def mark_event_as_processed(source: str, text: str):
 
 
 def stop_proactive_agent():
+    global _speech_worker_started
     _stop_proactive.set()
+    with _speech_worker_lock:
+        _speech_worker_started = False
     stop_email_listener()
     stop_telegram_listener()
     stop_whatsapp_listener()
     stop_reminder_listener()
 
 
-def is_instant_spam(text: str) -> bool:
-    text_lower = text.lower()
-    for kw in SPAM_KEYWORDS:
-        if re.search(rf'\b{re.escape(kw)}\b', text_lower):
+def is_instant_spam(text: str, source: str = "Gmail", subject: str = "") -> bool:
+    if str(source or "").strip().lower() != "gmail":
+        return False
+    check_blob = f"{subject or ''} {str(text or '')[:300]}".lower()
+    for kw in EMAIL_PROMO_KEYWORDS:
+        if re.search(rf"\b{re.escape(kw)}\b", check_blob):
             return True
     return False
 
 
 def clean_json_string(raw_text: str) -> str:
-    json_match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
+    json_match = re.search(r"(\{.*\})", raw_text, re.DOTALL)
     if json_match:
         return json_match.group(1).strip()
-    return re.sub(r'^```json\n|```$', '', raw_text, flags=re.MULTILINE).strip()
+    return re.sub(r"^```json\n|```$", "", raw_text, flags=re.MULTILINE).strip()
+
+
+def _normalize_spoken_text(text: str, default_tag: str = "[calm]") -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith("["):
+        cleaned = f"{default_tag} {cleaned}"
+    return cleaned
+
+
+def _format_event_for_scout(ev) -> str:
+    event_id = getattr(ev, "event_id", "") or "evt"
+    event_type = getattr(ev, "event_type", "message") or "message"
+    sender = getattr(ev, "sender", "") or ""
+    sender_contact = getattr(ev, "sender_contact", "") or ""
+    subject = getattr(ev, "subject", "") or ""
+    attachments = getattr(ev, "attachments", None) or []
+    time_str = ev.timestamp.strftime("%I:%M %p") if getattr(ev, "timestamp", None) else ""
+
+    lines = [
+        f"[EVENT_ID: {event_id}] | Source: {ev.source} | Type: {event_type} | Priority: {ev.priority} | Time: {time_str}"
+    ]
+    if sender or sender_contact:
+        contact_part = f" | Contact: {sender_contact}" if sender_contact else ""
+        lines.append(f"Sender: {sender or 'Unknown'}{contact_part}")
+    if subject:
+        lines.append(f"Subject: {subject}")
+
+    body_text = getattr(ev, "body", "") or ev.data or ""
+    if len(body_text) > 1800:
+        body_text = body_text[:1800] + "...[truncated]"
+    lines.append(f"Content: {body_text}")
+
+    if attachments:
+        lines.append(f"Attachments: {len(attachments)} file(s) saved")
+    return "\n".join(lines)
+
+
+def _serialize_event_for_inbox(ev) -> Dict[str, Any]:
+    return {
+        "id": getattr(ev, "event_id", "") or _get_event_hash(ev)[:8],
+        "source": ev.source,
+        "sender": getattr(ev, "sender", "") or "Unknown",
+        "sender_contact": getattr(ev, "sender_contact", "") or "",
+        "subject": getattr(ev, "subject", "") or "",
+        "body": getattr(ev, "body", "") or ev.data or "",
+        "attachments": list(getattr(ev, "attachments", None) or []),
+        "raw_data": ev.data or "",
+        "received_at": ev.timestamp.strftime("%I:%M %p") if getattr(ev, "timestamp", None) else "",
+        "timestamp_epoch": time.time(),
+        "revealed": False,
+    }
+
+
+def _build_reminder_fallback_text(reminder_events: List[Any]) -> str:
+    parts = []
+    for ev in reminder_events:
+        title = getattr(ev, "subject", "") or "Upcoming Reminder"
+        details = getattr(ev, "body", "") or ""
+        time_match = re.search(r"Start Time:\s*(.+)", str(ev.data or ""))
+        time_label = time_match.group(1).strip() if time_match else ""
+        piece = f"{title}"
+        if time_label:
+            piece += f" ({time_label})"
+        if details and details.lower() != "no additional details.":
+            piece += f" - {details[:140]}"
+        parts.append(piece)
+    joined = "; ".join(parts)
+    return f"[focused] Bhai, reminder hai — {joined}."
+
+
+def _build_teaser_fallback_text(message_events: List[Any]) -> str:
+    labels = []
+    seen = set()
+    for ev in message_events:
+        sender = getattr(ev, "sender", "") or "kisi"
+        src = ev.source or "message"
+        key = f"{sender.lower()}|{src.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        labels.append(f"{sender} ({src})")
+    if len(labels) == 1:
+        return f"[calm] Bhai, {labels[0]} ki taraf se message aaya hai. Aap bolo to bataun kya hai?"
+    return f"[calm] Bhai, {', '.join(labels[:3])} ki taraf se messages aaye hain. Aap bolo to bataun kya hai?"
 
 
 def evaluate_events_batch(batched_data: str, recent_history: str) -> Dict[str, Any]:
-    default_ignore = {"decision": "IGNORE", "requires_confirmation": False, "emotion_tag": "[calm]", "agent_command": ""}
+    default_ignore = {"decision": "IGNORE", "spoken_text": "", "keep_event_ids": [], "_api_failed": False}
     if not proactive_client:
-        return default_ignore
+        return {**default_ignore, "_api_failed": True}
 
     backoff = 2
     use_json_mode = True
@@ -110,25 +212,28 @@ def evaluate_events_batch(batched_data: str, recent_history: str) -> Dict[str, A
         try:
             prompt = PROACTIVE_SCOUT_PROMPT.format(
                 history=recent_history,
-                batched_data=batched_data
+                batched_data=batched_data,
             )
 
             kwargs = {
                 "model": PROACTIVE_AGENT,
                 "messages": [
                     {"role": "system", "content": "You are Jarvis's proactive intelligence. Return strict JSON only."},
-                    {"role": "user", "content": prompt}
+                    {"role": "user", "content": prompt},
                 ],
                 "temperature": 0.2,
-                "max_tokens": 1500,
+                "max_tokens": 600,
             }
             if use_json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
 
             completion = proactive_client.chat.completions.create(**kwargs)
-            raw_response = completion.choices[0].message.content.strip()
+            raw_response = (completion.choices[0].message.content or "").strip()
             cleaned_json = clean_json_string(raw_response)
-            return json.loads(cleaned_json)
+            parsed = json.loads(cleaned_json)
+            if isinstance(parsed, dict):
+                parsed["_api_failed"] = False
+                return parsed
         except Exception as e:
             logger.warning(f"Proactive API error (Attempt {attempt + 1}): {e}")
             err_str = str(e).lower()
@@ -137,33 +242,56 @@ def evaluate_events_batch(batched_data: str, recent_history: str) -> Dict[str, A
             time.sleep(backoff)
             backoff *= 2
 
-    return default_ignore
+    return {**default_ignore, "_api_failed": True}
+
+
+def _wait_until_jarvis_idle():
+    if _busy_callback is None:
+        return
+    while not _stop_proactive.is_set():
+        try:
+            if not _busy_callback():
+                return
+        except Exception:
+            return
+        time.sleep(0.5)
 
 
 def _speech_worker():
     while not _stop_proactive.is_set():
         try:
-            task = _speech_queue.get(timeout=2)
+            task = _speech_queue.get(timeout=1.5)
         except queue.Empty:
             continue
 
-        text = task.get("text", "")
-        memory_instance = task.get("memory_instance")
+        text = str(task.get("text", "") or "").strip()
+        on_before_speak = task.get("on_before_speak")
+        on_after_speak = task.get("on_after_speak")
+
+        if not text:
+            continue
+
+        _wait_until_jarvis_idle()
+        if _stop_proactive.is_set():
+            break
+
+        if callable(on_before_speak):
+            try:
+                on_before_speak()
+            except Exception as cb_err:
+                logger.warning(f"Proactive on_before_speak error: {cb_err}")
 
         try:
-            update_agent_status(
-                step=1, total_steps=1, thought="Announcing...",
-                action="SPEAKING", action_detail="", tokens=0
-            )
             speak(text)
-            time.sleep(1.0)
+            time.sleep(0.4)
         except Exception as e:
-            logger.error(f"Speech error: {e}")
-        finally:
+            logger.error(f"Proactive speech error: {e}")
+
+        if callable(on_after_speak):
             try:
-                reset_agent_status()
-            except Exception:
-                pass
+                on_after_speak()
+            except Exception as cb_err:
+                logger.warning(f"Proactive on_after_speak error: {cb_err}")
 
 
 def _ensure_speech_worker():
@@ -175,9 +303,14 @@ def _ensure_speech_worker():
             _speech_worker_started = True
 
 
-def safe_proactive_speak(text: str, memory_instance):
+def safe_proactive_speak(text: str, memory_instance=None, on_before_speak=None, on_after_speak=None):
     _ensure_speech_worker()
-    _speech_queue.put({"text": text, "memory_instance": memory_instance})
+    _speech_queue.put({
+        "text": text,
+        "memory_instance": memory_instance,
+        "on_before_speak": on_before_speak,
+        "on_after_speak": on_after_speak,
+    })
 
 
 def _memory_add_message(memory_instance, role, text, metadata):
@@ -201,89 +334,113 @@ def _memory_get_history(memory_instance):
         return "No recent history."
 
 
-def agentic_worker(is_jarvis_busy_callback=None):
-    while not _stop_proactive.is_set():
-        try:
-            task = _agent_task_queue.get(timeout=2)
-        except queue.Empty:
-            continue
+def _handle_reminder_events(reminder_events: List[Any], recent_history: str, memory_instance):
+    batched_data = "\n---\n".join([_format_event_for_scout(ev) for ev in reminder_events])
+    decision_data = evaluate_events_batch(batched_data, recent_history)
+    decision = str(decision_data.get("decision", "")).strip().upper()
+    spoken_text = _normalize_spoken_text(decision_data.get("spoken_text", ""), default_tag="[focused]")
 
-        try:
-            agent_command = task.get("agent_command")
-            agent_context = task.get("agent_context")
-            memory_instance = task.get("memory_instance")
-            decision = task.get("decision")
-            requires_confirmation = bool(task.get("requires_confirmation", False))
+    if decision != "ANNOUNCE_FULL" or not spoken_text:
+        spoken_text = _build_reminder_fallback_text(reminder_events)
 
-            if is_jarvis_busy_callback:
-                while is_jarvis_busy_callback() and not _stop_proactive.is_set():
-                    time.sleep(1)
+    logger.info(f"Proactive Reminder Announcement queued: {spoken_text}")
 
-            if _stop_proactive.is_set():
-                break
+    def _after_reminder_spoken():
+        _memory_add_message(
+            memory_instance,
+            "PROACTIVE_BACKGROUND",
+            spoken_text,
+            metadata={
+                "is_background_event": False,
+                "decision": "ANNOUNCE_FULL",
+                "waiting_for_confirmation": False,
+            },
+        )
 
-            result = run_agentic_loop(agent_command, agent_context, memory_instance, silent=True)
-
-            if result and result.get("response"):
-                reply_text = result["response"]
-                logger.info(f"Agentic Brain Background Execution: {reply_text}")
-
-                if is_jarvis_busy_callback:
-                    while is_jarvis_busy_callback() and not _stop_proactive.is_set():
-                        time.sleep(1)
-
-                should_wait = requires_confirmation or ("?" in reply_text)
-                if should_wait and memory_instance and hasattr(memory_instance, "set_pending_confirmation"):
-                    memory_instance.set_pending_confirmation(
-                        task_data={
-                            "agent_command": agent_command,
-                            "batched_data": agent_context,
-                            "proactive_question": reply_text
-                        },
-                        ttl_seconds=90
-                    )
-
-                safe_proactive_speak(reply_text, memory_instance)
-
-                _memory_add_message(
-                    memory_instance,
-                    "PROACTIVE_BACKGROUND",
-                    reply_text,
-                    metadata={
-                        "is_background_event": False,
-                        "decision": decision,
-                        "waiting_for_confirmation": should_wait
-                    }
-                )
-        except Exception as e:
-            logger.error(f"Failed to execute background Agentic Brain: {e}")
+    safe_proactive_speak(spoken_text, memory_instance, on_after_speak=_after_reminder_spoken)
+    for ev in reminder_events:
+        mark_event_as_processed(ev)
 
 
-def handle_proactive_decision(decision_data, batched_data, memory_instance, is_jarvis_busy_callback):
-    decision = decision_data.get("decision", "IGNORE").upper()
-    agent_command = decision_data.get("agent_command", "").strip()
-    requires_confirmation = bool(decision_data.get("requires_confirmation", False))
+def _handle_message_events(message_events: List[Any], recent_history: str, memory_instance):
+    batched_data = "\n---\n".join([_format_event_for_scout(ev) for ev in message_events])
+    decision_data = evaluate_events_batch(batched_data, recent_history)
+    api_failed = bool(decision_data.get("_api_failed", False))
+    decision = str(decision_data.get("decision", "IGNORE")).strip().upper()
+    spoken_text = _normalize_spoken_text(decision_data.get("spoken_text", ""), default_tag="[calm]")
 
-    if "IGNORE" in decision:
+    if api_failed:
+        direct_msgs = [ev for ev in message_events if ev.source in ("WhatsApp", "Telegram")]
+        if not direct_msgs:
+            return
+        decision = "TEASE_AND_ASK"
+        spoken_text = _build_teaser_fallback_text(direct_msgs)
+        kept_events = direct_msgs
+    elif decision == "IGNORE":
+        for ev in message_events:
+            mark_event_as_processed(ev)
         return
+    else:
+        raw_keep_ids = decision_data.get("keep_event_ids") or []
+        if isinstance(raw_keep_ids, list) and raw_keep_ids:
+            keep_set = {str(x).strip() for x in raw_keep_ids if x}
+            kept_events = [ev for ev in message_events if getattr(ev, "event_id", "") in keep_set]
+            if not kept_events:
+                kept_events = list(message_events)
+        else:
+            kept_events = list(message_events)
 
-    if is_jarvis_busy_callback:
-        while is_jarvis_busy_callback() and not _stop_proactive.is_set():
-            time.sleep(1)
+        if not spoken_text:
+            spoken_text = _build_teaser_fallback_text(kept_events)
 
-    if decision == "SUGGEST_ACTION" and agent_command:
-        logger.info(f"Proactive Scout Triggering Agentic Brain: {agent_command}")
-        _agent_task_queue.put({
-            "agent_command": agent_command,
-            "agent_context": f"[PROACTIVE EVENT TRIGGER]\n{batched_data}",
-            "memory_instance": memory_instance,
-            "decision": decision,
-            "requires_confirmation": requires_confirmation
-        })
+    serialized_items = [_serialize_event_for_inbox(ev) for ev in kept_events]
+    logger.info(f"Proactive Teaser queued ({len(serialized_items)} item(s)): {spoken_text}")
+
+    def _before_teaser_spoken():
+        if memory_instance and hasattr(memory_instance, "add_pending_proactive_items"):
+            memory_instance.add_pending_proactive_items(
+                serialized_items,
+                teaser_text=spoken_text,
+                confirmation_ttl=180,
+                activate_confirmation=True,
+            )
+
+    def _after_teaser_spoken():
+        if memory_instance and hasattr(memory_instance, "add_pending_proactive_items"):
+            memory_instance.add_pending_proactive_items(
+                serialized_items,
+                teaser_text=spoken_text,
+                confirmation_ttl=180,
+                activate_confirmation=True,
+            )
+        _memory_add_message(
+            memory_instance,
+            "PROACTIVE_BACKGROUND",
+            spoken_text,
+            metadata={
+                "is_background_event": False,
+                "decision": "TEASE_AND_ASK",
+                "waiting_for_confirmation": True,
+                "proactive_item_ids": [item["id"] for item in serialized_items],
+            },
+        )
+
+    safe_proactive_speak(
+        spoken_text,
+        memory_instance,
+        on_before_speak=_before_teaser_spoken,
+        on_after_speak=_after_teaser_spoken,
+    )
+
+    for ev in message_events:
+        mark_event_as_processed(ev)
 
 
 def proactive_loop(memory_instance, is_jarvis_busy_callback):
+    global _busy_callback
+    _busy_callback = is_jarvis_busy_callback
     logger.info("Proactive Scout Agent initialized and listening...")
+
     while not _stop_proactive.is_set():
         try:
             events = get_batched_events(window_seconds=4)
@@ -291,11 +448,15 @@ def proactive_loop(memory_instance, is_jarvis_busy_callback):
                 valid_events = []
                 for ev in events:
                     try:
-                        if is_instant_spam(ev.data):
-                            continue
-                        if check_semantic_spam(ev.data):
-                            continue
-                        if is_event_already_processed(ev.source, ev.data):
+                        is_reminder = (
+                            getattr(ev, "event_type", "message") == "reminder"
+                            or "reminder" in str(ev.source or "").lower()
+                        )
+                        if not is_reminder:
+                            if is_instant_spam(ev.data, source=ev.source, subject=getattr(ev, "subject", "")):
+                                mark_event_as_processed(ev)
+                                continue
+                        if is_event_already_processed(ev):
                             continue
                         valid_events.append(ev)
                     except Exception as ev_err:
@@ -303,27 +464,26 @@ def proactive_loop(memory_instance, is_jarvis_busy_callback):
                         continue
 
                 if valid_events:
-                    batched_data = "\n---\n".join([
-                        f"Source: {ev.source} | Priority: {ev.priority} | Time: {ev.timestamp.strftime('%I:%M %p')}\nData: {ev.data}"
-                        for ev in valid_events
-                    ])
-
                     recent_history = _memory_get_history(memory_instance)
-                    decision_data = evaluate_events_batch(batched_data, recent_history)
-                    handle_proactive_decision(
-                        decision_data, batched_data, memory_instance, is_jarvis_busy_callback
-                    )
+                    reminder_events = [
+                        ev for ev in valid_events
+                        if getattr(ev, "event_type", "message") == "reminder"
+                        or "reminder" in str(ev.source or "").lower()
+                    ]
+                    message_events = [ev for ev in valid_events if ev not in reminder_events]
 
-                    if decision_data.get("decision", "IGNORE").upper() != "IGNORE":
-                        for ev in valid_events:
-                            mark_event_as_processed(ev.source, ev.data)
+                    if reminder_events:
+                        _handle_reminder_events(reminder_events, recent_history, memory_instance)
+
+                    if message_events:
+                        _handle_message_events(message_events, recent_history, memory_instance)
         except Exception as e:
             logger.error(f"Error in Proactive Loop: {e}")
 
-        for _ in range(2):
+        for _ in range(1):
             if _stop_proactive.is_set():
                 break
-            time.sleep(1)
+            time.sleep(0.5)
 
 
 def _resolve_session_dir():
@@ -339,22 +499,17 @@ def _first_existing(*paths):
 
 
 def start_proactive_agent(memory_instance, is_jarvis_busy_callback=None):
+    global _busy_callback
     _stop_proactive.clear()
+    _busy_callback = is_jarvis_busy_callback
     _ensure_speech_worker()
 
     brain_thread = threading.Thread(
         target=proactive_loop,
         args=(memory_instance, is_jarvis_busy_callback),
-        daemon=True
+        daemon=True,
     )
     brain_thread.start()
-
-    worker_thread = threading.Thread(
-        target=agentic_worker,
-        args=(is_jarvis_busy_callback,),
-        daemon=True
-    )
-    worker_thread.start()
 
     session_dir = _resolve_session_dir()
 

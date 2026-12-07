@@ -106,6 +106,9 @@ class ContextMemory:
         self.current_mode = "General Assistant"
         self.mode_timer = datetime.now()
         self._confirmation_timer = None
+        self._pending_proactive_items = []
+        self._proactive_inbox_ttl = 1200
+        self._proactive_inbox_max = 10
         self._summary_generation_lock = threading.Lock()
 
         try:
@@ -369,6 +372,103 @@ class ContextMemory:
             self.ephemeral.pop("proactive_confirmed", None)
             return self.ephemeral.pop("pending_task_data", None)
 
+    def _prune_pending_proactive_items_locked(self):
+        cutoff = time.time() - self._proactive_inbox_ttl
+        self._pending_proactive_items = [
+            item for item in self._pending_proactive_items
+            if float(item.get("timestamp_epoch", 0)) >= cutoff
+        ]
+
+    def add_pending_proactive_items(self, items, teaser_text="", confirmation_ttl=180, activate_confirmation=True):
+        if not items or not isinstance(items, list):
+            return
+        with self._lock:
+            self._prune_pending_proactive_items_locked()
+            existing_ids = {item.get("id") for item in self._pending_proactive_items if item.get("id")}
+            now_ts = time.time()
+            for raw_item in items:
+                if not isinstance(raw_item, dict):
+                    continue
+                item_id = str(raw_item.get("id") or "").strip()
+                if item_id and item_id in existing_ids:
+                    continue
+                entry = dict(raw_item)
+                entry.setdefault("timestamp_epoch", now_ts)
+                entry.setdefault("revealed", False)
+                self._pending_proactive_items.append(entry)
+                if item_id:
+                    existing_ids.add(item_id)
+
+            if len(self._pending_proactive_items) > self._proactive_inbox_max:
+                self._pending_proactive_items = self._pending_proactive_items[-self._proactive_inbox_max:]
+
+            if activate_confirmation:
+                if self._confirmation_timer:
+                    try:
+                        self._confirmation_timer.cancel()
+                    except Exception as e:
+                        logger.error(f"Error cancelling confirmation timer: {e}")
+                    self._confirmation_timer = None
+
+                self.ephemeral["waiting_for_confirmation"] = True
+                self.ephemeral["confirmation_mode"] = "proactive_inbox"
+                if teaser_text:
+                    self.ephemeral["last_proactive_teaser"] = teaser_text
+                self.ephemeral.pop("proactive_confirmed", None)
+
+                def _auto_expire_prompt():
+                    with self._lock:
+                        if self.ephemeral.get("confirmation_mode") == "proactive_inbox":
+                            self.ephemeral["waiting_for_confirmation"] = False
+                            self.ephemeral.pop("confirmation_mode", None)
+                            self.ephemeral.pop("proactive_confirmed", None)
+                        self._confirmation_timer = None
+
+                self._confirmation_timer = threading.Timer(confirmation_ttl, _auto_expire_prompt)
+                self._confirmation_timer.daemon = True
+                self._confirmation_timer.start()
+
+    def get_pending_proactive_items(self, include_revealed=False):
+        with self._lock:
+            self._prune_pending_proactive_items_locked()
+            return [
+                dict(item) for item in self._pending_proactive_items
+                if include_revealed or not item.get("revealed", False)
+            ]
+
+    def mark_proactive_items_revealed(self, item_ids=None):
+        with self._lock:
+            self._prune_pending_proactive_items_locked()
+            target_ids = {str(x) for x in item_ids} if item_ids is not None else None
+            for item in self._pending_proactive_items:
+                if target_ids is None or str(item.get("id", "")) in target_ids:
+                    item["revealed"] = True
+
+            if self._confirmation_timer and self.ephemeral.get("confirmation_mode") == "proactive_inbox":
+                try:
+                    self._confirmation_timer.cancel()
+                except Exception as e:
+                    logger.error(f"Error cancelling confirmation timer: {e}")
+                self._confirmation_timer = None
+
+            if self.ephemeral.get("confirmation_mode") == "proactive_inbox":
+                self.ephemeral["waiting_for_confirmation"] = False
+                self.ephemeral.pop("confirmation_mode", None)
+                self.ephemeral.pop("proactive_confirmed", None)
+
+    def dismiss_proactive_confirmation(self):
+        with self._lock:
+            if self._confirmation_timer and self.ephemeral.get("confirmation_mode") == "proactive_inbox":
+                try:
+                    self._confirmation_timer.cancel()
+                except Exception as e:
+                    logger.error(f"Error cancelling confirmation timer: {e}")
+                self._confirmation_timer = None
+            if self.ephemeral.get("confirmation_mode") == "proactive_inbox":
+                self.ephemeral["waiting_for_confirmation"] = False
+                self.ephemeral.pop("confirmation_mode", None)
+                self.ephemeral.pop("proactive_confirmed", None)
+
     def consume_silent_flag(self) -> bool:
         with self._lock:
             return bool(self.ephemeral.pop("force_silent_agentic", False))
@@ -584,12 +684,19 @@ class ContextMemory:
         with self._lock:
             self._prune_expired_ephemeral()
             self.sync_connected_devices()
+            self._prune_pending_proactive_items_locked()
 
             devices = self.ephemeral.get("connected_devices") or []
             english_query = self.ephemeral.get("current_english_query", "")
             domain = self.ephemeral.get("current_domain", "")
             waiting_confirm = bool(self.ephemeral.get("waiting_for_confirmation"))
+            confirm_mode = self.ephemeral.get("confirmation_mode", "")
+            last_teaser = self.ephemeral.get("last_proactive_teaser", "")
             pending_data = self.ephemeral.get("pending_task_data") or {}
+            unrevealed_items = [
+                dict(item) for item in self._pending_proactive_items
+                if not item.get("revealed", False)
+            ]
             current_mode = self.current_mode
 
         sys_info = self._gather_system_info()
@@ -620,10 +727,11 @@ class ContextMemory:
         phones_str = ", ".join(str(d) for d in devices) if devices else "None"
 
         if waiting_confirm:
-            pending_summary = None
-            if isinstance(pending_data, dict):
-                pending_summary = pending_data.get("proactive_question")
-            confirm_str = pending_summary or "Active — awaiting user reply"
+            if confirm_mode == "proactive_inbox":
+                confirm_str = last_teaser or "Pending incoming message alert awaiting user confirmation"
+            else:
+                pending_summary = pending_data.get("proactive_question") if isinstance(pending_data, dict) else None
+                confirm_str = pending_summary or "Active — awaiting user reply"
         else:
             confirm_str = "None"
 
@@ -635,6 +743,14 @@ class ContextMemory:
             blocks.append(f"[SYSTEM_ENVIRONMENT] OS: {os_line}")
             blocks.append(f"[NETWORK] WiFi: {wifi_ssid} | Phones: {phones_str}")
             blocks.append(f"[RUNTIME] Time: {time_str} | Mode: {current_mode}")
+            if unrevealed_items:
+                inbox_summary = ", ".join(
+                    f"{it.get('sender', 'Unknown')} ({it.get('source', 'Message')})"
+                    for it in unrevealed_items[-5:]
+                )
+                blocks.append(
+                    f"[PENDING_PROACTIVE_INBOX] {len(unrevealed_items)} unread alert(s): {inbox_summary}"
+                )
             if beh_block:
                 blocks.append(f"[BEHAVIORAL_PATTERNS]\n{beh_block}")
             if ltm_block:

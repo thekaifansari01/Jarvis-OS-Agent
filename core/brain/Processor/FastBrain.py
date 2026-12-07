@@ -350,8 +350,65 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
         return make_result(err_msg, priority="high")
 
 
+def _build_proactive_reveal_block(reveal_items: list) -> str:
+    sections = []
+    for idx, item in enumerate(reveal_items, 1):
+        source = item.get("source", "Message")
+        sender = item.get("sender", "Unknown")
+        contact = item.get("sender_contact", "")
+        subject = item.get("subject", "")
+        received_at = item.get("received_at", "")
+        body = str(item.get("body") or item.get("raw_data") or "").strip()
+        if len(body) > 4000:
+            body = body[:4000] + "\n...[truncated]"
+        attachments = item.get("attachments") or []
+
+        lines = [
+            f"### Message {idx}",
+            f"- Source: {source}",
+            f"- Received At: {received_at}",
+            f"- Sender: {sender}",
+        ]
+        if contact:
+            lines.append(f"- Sender Contact: {contact}")
+        if subject:
+            lines.append(f"- Subject: {subject}")
+        lines.append(f"- Content:\n{body}")
+        if attachments:
+            lines.append(f"- Saved Attachments: {', '.join(attachments)}")
+        sections.append("\n".join(lines))
+
+    return (
+        "[[PROACTIVE_REVEAL_MODE - HIGHEST PRIORITY]]\n"
+        "The user just asked to hear/read their pending incoming message(s) below.\n"
+        "RULES:\n"
+        "1. Answer ONLY using [PROACTIVE_REVEAL_PAYLOAD] below. Do NOT fabricate any detail.\n"
+        "2. Present the message cleanly, concisely, and naturally in Hinglish/English (Roman script, NO Devanagari), starting with ONE emotion tag (e.g. [calm]).\n"
+        "3. Clearly mention who sent it, via which platform, and the core message/OTP/alert details.\n"
+        "4. If attachments were saved, mention that the file/media is saved.\n"
+        "5. If multiple messages are listed and the user asked about a specific sender/channel, focus on that one.\n"
+        "6. Keep it crisp and direct — no unnecessary filler.\n\n"
+        "[PROACTIVE_REVEAL_PAYLOAD]\n"
+        + "\n\n".join(sections)
+    )
+
+
 def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, any]]:
     start_ts = time.perf_counter()
+
+    if isinstance(ephemeral, dict) and ephemeral.pop("proactive_declined", False):
+        decline_msg = "[calm] Theek hai bhai, jab sunna ho bata dena."
+        launch_popup()
+        update_typing_status("completed", decline_msg)
+        terminal_ui.show_response(
+            decline_msg,
+            brain="FAST",
+            elapsed_s=time.perf_counter() - start_ts,
+        )
+        send_telegram_update(final_response=decline_msg)
+        clear_telegram_context()
+        return make_result(decline_msg, priority="high")
+
     if not fast_client:
         logger.error("❌ Fast Brain client not initialized. Check FAST_BRAIN_API_KEY.")
         err_msg = "Bhai, FAST_BRAIN_API_KEY missing hai .env mein. ACTION_REQUIRED: Add FAST_BRAIN_API_KEY to .env file and restart Jarvis. Get a key from your provider dashboard."
@@ -366,9 +423,19 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
     result = make_result("")
 
     try:
+        reveal_items = (
+            ephemeral.pop("proactive_reveal_items", None)
+            if isinstance(ephemeral, dict)
+            else None
+        )
+        is_proactive_reveal = isinstance(reveal_items, list) and len(reveal_items) > 0
+
         system_context = build_fast_brain_context(
             memory_instance, ephemeral, current_command=raw_command
         )
+        if is_proactive_reveal:
+            system_context = f"{system_context}\n\n{_build_proactive_reveal_block(reveal_items)}"
+
         tools = _build_fast_brain_tools()
 
         launch_popup()
@@ -394,17 +461,25 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             {"role": "user", "content": raw_command}
         ]
 
-        logger.info(f"📤 Sending to Fast Brain | model={FAST_MODEL}")
+        logger.info(f"📤 Sending to Fast Brain | model={FAST_MODEL} | proactive_reveal={is_proactive_reveal}")
 
-        completion = fast_client.chat.completions.create(
-            model=FAST_MODEL,
-            messages=messages,
-            temperature=0.2,
-            tools=tools,
-            tool_choice="auto",
-            parallel_tool_calls=True,
-            stream=True
-        )
+        if is_proactive_reveal:
+            completion = fast_client.chat.completions.create(
+                model=FAST_MODEL,
+                messages=messages,
+                temperature=0.2,
+                stream=True,
+            )
+        else:
+            completion = fast_client.chat.completions.create(
+                model=FAST_MODEL,
+                messages=messages,
+                temperature=0.2,
+                tools=tools,
+                tool_choice="auto",
+                parallel_tool_calls=True,
+                stream=True,
+            )
 
         final_text, tool_calls_map = _stream_completion(completion)
 
@@ -474,6 +549,44 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             result["response"] = final_text_stripped or "Processing your request."
         else:
             result["response"] = final_text_stripped
+
+        if is_proactive_reveal and memory_instance:
+            try:
+                if hasattr(memory_instance, "mark_proactive_items_revealed"):
+                    revealed_ids = [
+                        it.get("id") for it in reveal_items
+                        if isinstance(it, dict) and it.get("id")
+                    ]
+                    memory_instance.mark_proactive_items_revealed(revealed_ids)
+
+                meta_files = []
+                meta_events = []
+                context_lines = []
+                for it in reveal_items:
+                    if not isinstance(it, dict):
+                        continue
+                    src = it.get("source", "Message")
+                    sender = it.get("sender", "Unknown")
+                    contact = it.get("sender_contact", "")
+                    subj = it.get("subject", "")
+                    atts = it.get("attachments") or []
+                    meta_files.extend(atts)
+                    contact_part = f" ({contact})" if contact else ""
+                    subj_part = f" | Subject: {subj}" if subj else ""
+                    meta_events.append(f"Revealed {src} from {sender}{contact_part}")
+                    context_lines.append(f"{src} | Sender: {sender}{contact_part}{subj_part}")
+
+                if context_lines and hasattr(memory_instance, "add_message"):
+                    memory_instance.add_message(
+                        "PROACTIVE_REVEALED",
+                        "\n".join(context_lines),
+                        metadata={
+                            "files_touched": meta_files,
+                            "system_events": meta_events,
+                        },
+                    )
+            except Exception as rev_err:
+                logger.warning(f"Failed to finalize proactive reveal metadata: {rev_err}")
 
         terminal_ui.show_response(
             result["response"] or "[silent execution]",

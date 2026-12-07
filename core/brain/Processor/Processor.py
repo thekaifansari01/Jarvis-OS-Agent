@@ -348,26 +348,177 @@ def get_local_fallback_route(command: str) -> str:
     return "FAST"
 
 
+_PROACTIVE_DECLINE_RE = re.compile(
+    r"(?:^\s*na\s*[.!?]*$|"
+    r"\b(?:nahi|nah|no|nope|rehne\s*de|rehne\s*do|rhne\s*de|chhod|chhodo|chod|chodo|"
+    r"mat\s*batao|mat\s*bata|mat\s*sunao|mat\s*padho|baad\s*mein|baad\s*me|bad\s*me|"
+    r"later|ignore|skip|cancel|not\s*now)\b)",
+    re.IGNORECASE,
+)
+
+_PROACTIVE_REVEAL_RE = re.compile(
+    r"\b(?:haa|ha|han|haan|yes|yup|yeah|sure|ok|okay|bilkul|zaroor|"
+    r"theek\s*hai|thik\s*hai|batao|bata|bata\s*de|bata\s*do|btado|btao|"
+    r"sunao|suna\s*do|suna\s*de|padho|padh\s*ke\s*sunao|padh\s*do|padh\s*de|"
+    r"kya\s*hai|kya\s*aaya|kya\s*likha|dikhao|read|tell\s*me|show\s*me)\b",
+    re.IGNORECASE,
+)
+
+_PROACTIVE_ACTION_OVERRIDE_RE = re.compile(
+    r"\b(?:reply|bhej|bhejo|send|forward|delete|hata|calendar|schedule|remind|"
+    r"khol|kholo|open|download|save|call)\b",
+    re.IGNORECASE,
+)
+
+_DELAYED_REVEAL_REF_RE = re.compile(
+    r"\b(?:message|msg|mail|email|gmail|whatsapp|telegram|alert|notification|"
+    r"wo\s+wala|woh\s+wala|abhi\s+wala|jo\s+aaya|jo\s+abhi)\b",
+    re.IGNORECASE,
+)
+
+_DELAYED_REVEAL_EXCLUDE_RE = re.compile(
+    r"\b(?:kal|parso|yesterday|last\s*week|is\s*hafte|saari|saare|"
+    r"all\s*emails|all\s*messages|history|purana|purane|fetch|search|202\d)\b",
+    re.IGNORECASE,
+)
+
+
+def _select_proactive_items(items: List[Dict[str, Any]], cmd_lower: str) -> List[Dict[str, Any]]:
+    if not items or len(items) == 1:
+        return list(items)
+
+    matched = []
+    for item in items:
+        sender = str(item.get("sender") or "").lower().strip()
+        source = str(item.get("source") or "").lower().strip()
+
+        source_aliases = [source] if source else []
+        if source == "gmail":
+            source_aliases.extend(["email", "mail"])
+        elif source == "whatsapp":
+            source_aliases.append("wa")
+        elif source == "telegram":
+            source_aliases.append("tg")
+
+        sender_tokens = [tok for tok in re.findall(r"[a-z0-9]+", sender) if len(tok) >= 3]
+        hit = any(re.search(rf"\b{re.escape(tok)}\b", cmd_lower) for tok in sender_tokens)
+        if not hit:
+            hit = any(re.search(rf"\b{re.escape(alias)}\b", cmd_lower) for alias in source_aliases if alias)
+        if hit:
+            matched.append(item)
+
+    if matched and len(matched) < len(items):
+        return matched
+    return list(items)
+
+
+def _match_delayed_proactive_reveal(items: List[Dict[str, Any]], cmd_lower: str) -> Optional[List[Dict[str, Any]]]:
+    if not items:
+        return None
+    if _PROACTIVE_DECLINE_RE.search(cmd_lower) or _PROACTIVE_ACTION_OVERRIDE_RE.search(cmd_lower):
+        return None
+    if _DELAYED_REVEAL_EXCLUDE_RE.search(cmd_lower):
+        return None
+    if not _PROACTIVE_REVEAL_RE.search(cmd_lower):
+        return None
+
+    has_ref = bool(_DELAYED_REVEAL_REF_RE.search(cmd_lower))
+    if not has_ref:
+        for item in items:
+            sender = str(item.get("sender") or "").lower().strip()
+            for tok in re.findall(r"[a-z0-9]+", sender):
+                if len(tok) >= 3 and re.search(rf"\b{re.escape(tok)}\b", cmd_lower):
+                    has_ref = True
+                    break
+            if has_ref:
+                break
+
+    if not has_ref:
+        return None
+    return _select_proactive_items(items, cmd_lower)
+
+
 def get_route_decision(command: str, memory_instance=None) -> str:
+    cmd_lower = command.lower().strip()
+
     if memory_instance and hasattr(memory_instance, "ephemeral"):
         if memory_instance.ephemeral.get("waiting_for_confirmation"):
-            cmd_lower = command.lower().strip()
-            confirm_pattern = r'\b(haa|ha|han|yes|yup|yeah|sure|ok|okay|bilkul|zaroor|theek hai|thik hai|do it|kar do|kardo|krdo|kar de|krde|bhej do|update kar do)\b'
-            if re.search(confirm_pattern, cmd_lower):
-                memory_instance.ephemeral["waiting_for_confirmation"] = False
-                memory_instance.ephemeral["proactive_confirmed"] = True
-                memory_instance.ephemeral["current_english_query"] = command
-                memory_instance.ephemeral["current_domain"] = "general_none"
-                memory_instance.ephemeral["active_domains"] = normalize_domains(None, command)
-                logger.info("Proactive Confirmation detected -> Routing directly to AGENTIC")
-                terminal_ui.show_route("AGENTIC", domains=["proactive"], source="confirm")
-                return "AGENTIC"
-            else:
-                if hasattr(memory_instance, "clear_pending_confirmation"):
-                    memory_instance.clear_pending_confirmation()
+            confirm_mode = memory_instance.ephemeral.get("confirmation_mode", "")
+
+            if confirm_mode == "proactive_inbox":
+                pending_items = (
+                    memory_instance.get_pending_proactive_items(include_revealed=False)
+                    if hasattr(memory_instance, "get_pending_proactive_items")
+                    else []
+                )
+
+                if _PROACTIVE_DECLINE_RE.search(cmd_lower):
+                    if hasattr(memory_instance, "dismiss_proactive_confirmation"):
+                        memory_instance.dismiss_proactive_confirmation()
+                    else:
+                        memory_instance.ephemeral["waiting_for_confirmation"] = False
+                    memory_instance.ephemeral["proactive_declined"] = True
+                    logger.info("Proactive Teaser declined by user -> Instant FAST acknowledgment")
+                    terminal_ui.show_route("FAST", domains=["proactive_decline"], source="confirm")
+                    return "FAST"
+
+                if pending_items and _PROACTIVE_ACTION_OVERRIDE_RE.search(cmd_lower):
+                    selected = _select_proactive_items(pending_items, cmd_lower)
+                    if hasattr(memory_instance, "mark_proactive_items_revealed"):
+                        memory_instance.mark_proactive_items_revealed([it.get("id") for it in selected if it.get("id")])
+                    elif hasattr(memory_instance, "dismiss_proactive_confirmation"):
+                        memory_instance.dismiss_proactive_confirmation()
+                    memory_instance.ephemeral["proactive_action_items"] = selected
+                    memory_instance.ephemeral["current_english_query"] = command
+                    memory_instance.ephemeral["current_domain"] = "communication"
+                    memory_instance.ephemeral["active_domains"] = ["communication"]
+                    logger.info("Proactive Action Override detected -> Routing directly to AGENTIC")
+                    terminal_ui.show_route("AGENTIC", domains=["communication"], source="proactive_action")
+                    return "AGENTIC"
+
+                if pending_items and _PROACTIVE_REVEAL_RE.search(cmd_lower):
+                    selected = _select_proactive_items(pending_items, cmd_lower)
+                    memory_instance.ephemeral["proactive_reveal_items"] = selected
+                    memory_instance.ephemeral["current_english_query"] = command
+                    memory_instance.ephemeral["current_domain"] = "general_none"
+                    memory_instance.ephemeral["active_domains"] = ["general_none"]
+                    logger.info(f"Proactive Reveal confirmed ({len(selected)} item(s)) -> Routing directly to FAST")
+                    terminal_ui.show_route("FAST", domains=["proactive_reveal"], source="confirm")
+                    return "FAST"
+
+                if hasattr(memory_instance, "dismiss_proactive_confirmation"):
+                    memory_instance.dismiss_proactive_confirmation()
                 else:
                     memory_instance.ephemeral["waiting_for_confirmation"] = False
-                    memory_instance.ephemeral.pop("pending_task_data", None)
+            else:
+                confirm_pattern = r'\b(haa|ha|han|yes|yup|yeah|sure|ok|okay|bilkul|zaroor|theek hai|thik hai|do it|kar do|kardo|krdo|kar de|krde|bhej do|update kar do)\b'
+                if re.search(confirm_pattern, cmd_lower):
+                    memory_instance.ephemeral["waiting_for_confirmation"] = False
+                    memory_instance.ephemeral["proactive_confirmed"] = True
+                    memory_instance.ephemeral["current_english_query"] = command
+                    memory_instance.ephemeral["current_domain"] = "general_none"
+                    memory_instance.ephemeral["active_domains"] = normalize_domains(None, command)
+                    logger.info("Proactive Confirmation detected -> Routing directly to AGENTIC")
+                    terminal_ui.show_route("AGENTIC", domains=["proactive"], source="confirm")
+                    return "AGENTIC"
+                else:
+                    if hasattr(memory_instance, "clear_pending_confirmation"):
+                        memory_instance.clear_pending_confirmation()
+                    else:
+                        memory_instance.ephemeral["waiting_for_confirmation"] = False
+                        memory_instance.ephemeral.pop("pending_task_data", None)
+
+        elif hasattr(memory_instance, "get_pending_proactive_items"):
+            unrevealed = memory_instance.get_pending_proactive_items(include_revealed=False)
+            delayed_selected = _match_delayed_proactive_reveal(unrevealed, cmd_lower)
+            if delayed_selected:
+                memory_instance.ephemeral["proactive_reveal_items"] = delayed_selected
+                memory_instance.ephemeral["current_english_query"] = command
+                memory_instance.ephemeral["current_domain"] = "general_none"
+                memory_instance.ephemeral["active_domains"] = ["general_none"]
+                logger.info(f"Delayed Proactive Reveal matched ({len(delayed_selected)} item(s)) -> Routing directly to FAST")
+                terminal_ui.show_route("FAST", domains=["proactive_reveal"], source="proactive_inbox")
+                return "FAST"
 
     history_context = ""
     if memory_instance and hasattr(memory_instance, "get_fast_history_context"):
@@ -440,6 +591,24 @@ def fetch_hybrid_response(raw_command: str, memory_instance=None) -> Optional[Di
                             "User has just confirmed this action. Execute the required tool now."
                         )
                         context_blocks.append(proactive_block)
+
+                if hasattr(memory_instance, "ephemeral") and memory_instance.ephemeral.get("proactive_action_items"):
+                    action_items = memory_instance.ephemeral.pop("proactive_action_items", None)
+                    if isinstance(action_items, list) and action_items:
+                        formatted_items = []
+                        for idx, it in enumerate(action_items, 1):
+                            att_line = f"\nAttachments: {', '.join(it.get('attachments', []))}" if it.get("attachments") else ""
+                            subj_line = f"\nSubject: {it.get('subject')}" if it.get("subject") else ""
+                            formatted_items.append(
+                                f"Item {idx} | Source: {it.get('source', 'Message')} | Time: {it.get('received_at', '')}\n"
+                                f"Sender: {it.get('sender', 'Unknown')} | Contact: {it.get('sender_contact', '')}"
+                                f"{subj_line}\n"
+                                f"Body: {str(it.get('body', ''))[:3000]}{att_line}"
+                            )
+                        context_blocks.append(
+                            "[RECENT PROACTIVE MESSAGE CONTEXT]\n"
+                            + "\n---\n".join(formatted_items)
+                        )
 
             final_context = "\n".join(context_blocks)
 

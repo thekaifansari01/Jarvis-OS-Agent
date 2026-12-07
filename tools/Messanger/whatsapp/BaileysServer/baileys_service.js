@@ -142,7 +142,7 @@ function normalizeJid(msgKey) {
 }
 
 function extractMessageText(messageObj) {
-    if (!messageObj) return "[Media Message]";
+    if (!messageObj) return "";
     const inner = messageObj.ephemeralMessage?.message ||
                   messageObj.viewOnceMessage?.message ||
                   messageObj.viewOnceMessageV2?.message ||
@@ -154,7 +154,7 @@ function extractMessageText(messageObj) {
            inner.imageMessage?.caption ||
            inner.videoMessage?.caption ||
            inner.documentMessage?.caption ||
-           "[Media Message]";
+           "";
 }
 
 function extractMediaContainer(messageObj) {
@@ -205,9 +205,12 @@ const store = {
                         const timestamp = rawTs || Math.floor(Date.now() / 1000);
                         const fromMe = msg.key.fromMe ? 1 : 0;
 
-                        const text = extractMessageText(msg.message);
+                        const rawText = extractMessageText(msg.message);
                         const mediaContainer = extractMediaContainer(msg.message);
+                        if (!rawText && !mediaContainer) continue;
+                        const text = rawText || "[Media Message]";
                         let mediaTag = "";
+                        let savedMediaPath = "";
 
                         if (mediaContainer && !fromMe && !isBulkSync && timestamp >= SCRIPT_START_TIME) {
                             try {
@@ -230,6 +233,7 @@ const store = {
                                 const filename = `${Date.now()}_${safeId}_wa.${ext}`;
                                 const savePath = path.join(mediaVaultDir, filename).replace(/\\/g, '/');
                                 await fs.promises.writeFile(savePath, buffer);
+                                savedMediaPath = savePath;
                                 mediaTag = `\n[Media Attachment Saved]: ${savePath}`;
                                 console.log(`📎 [WA MEDIA SAVED]: ${savePath}`);
                             } catch (dlErr) {
@@ -240,8 +244,19 @@ const store = {
                         const fullTextForDb = mediaTag ? `${text}${mediaTag}` : text;
 
                         if (!fromMe && !isBulkSync && timestamp >= SCRIPT_START_TIME) {
-                            const senderName = msg.pushName || `Unknown ${jid.split('@')[0]}`;
-                            unreadAlerts.push(`${senderName}: ${fullTextForDb}`);
+                            const phone = jid.split('@')[0];
+                            const senderName = (msg.pushName || '').trim() || `Unknown ${phone}`;
+                            if (unreadAlerts.length >= 200) {
+                                unreadAlerts.shift();
+                            }
+                            unreadAlerts.push({
+                                id: String(id),
+                                sender_name: senderName,
+                                phone: phone,
+                                text: text,
+                                media_path: savedMediaPath,
+                                timestamp: timestamp
+                            });
                         }
 
                         validMessageCount++;

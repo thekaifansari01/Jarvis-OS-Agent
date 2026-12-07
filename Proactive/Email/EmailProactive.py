@@ -203,7 +203,13 @@ def extract_email_content(service, msg_id, msg):
             except Exception:
                 file_data = None
             if file_data:
-                save_attachment_bytes(file_data, filename or "attachment.bin")
+                content_id = str(part.get("Content-ID") or "").strip()
+                is_inline_image = (
+                    content_type.startswith("image/")
+                    and (disposition == "inline" or (bool(content_id) and disposition != "attachment"))
+                )
+                if not (is_inline_image and len(file_data) < 25600):
+                    save_attachment_bytes(file_data, filename or "attachment.bin")
         elif content_type == "text/plain":
             chunk = _decode_part_text(part)
             if chunk:
@@ -348,8 +354,18 @@ def _process_message(imap, uid_str, uidvalidity, start_time_ms):
         att_str = ", ".join(saved_attachments)
         event_data += f"\n[Attachments Saved]: {att_str}"
 
-    push_proactive_event("Gmail", event_data)
-    mark_as_read(imap, uid_str)
+    push_proactive_event(
+        "Gmail",
+        event_data,
+        priority="normal",
+        event_type="message",
+        sender=name,
+        sender_contact=email_addr,
+        subject=sub,
+        body=body,
+        attachments=saved_attachments,
+        raw_id=f"{uidvalidity}:{uid_str}",
+    )
 
 
 def _poll_imap(imap, state):
