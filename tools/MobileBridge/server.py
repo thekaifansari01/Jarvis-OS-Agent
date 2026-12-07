@@ -6,12 +6,14 @@ import asyncio
 import uuid
 import json
 import socket
+import ipaddress
+import threading
 import subprocess
 import urllib.parse
 import uvicorn
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, UploadFile, File
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, UploadFile, File, Query
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -37,6 +39,7 @@ if PROJECT_ROOT not in sys.path:
 
 from core.logger.logger import logger
 
+BIND_HOST = "0.0.0.0"
 PORT = 8090
 devices = {}
 device_meta = {}
@@ -45,6 +48,10 @@ pending_requests = {}
 pending_device_map = {}
 registered_files = {}
 FILE_REGISTRY_TTL = 3600
+_ip_cache_lock = threading.Lock()
+_cached_ips = ["127.0.0.1"]
+_cached_ips_ts = 0.0
+IP_CACHE_TTL = 30.0
 
 STATE_FILE = os.path.join(PROJECT_ROOT, "Data", "SessionCookies", "connected_devices.json")
 USER_HOME = os.path.expanduser("~")
@@ -55,7 +62,50 @@ STAGING_DIR = os.path.join(PROJECT_ROOT, "Data", "Staging")
 os.makedirs(STAGING_DIR, exist_ok=True)
 
 
-def get_local_ip():
+def _is_valid_ipv4(value: str) -> bool:
+    try:
+        ipaddress.IPv4Address(value)
+        return True
+    except Exception:
+        return False
+
+
+def _is_usable_network_ip(ip: str) -> bool:
+    if not ip or not _is_valid_ipv4(ip):
+        return False
+    addr = ipaddress.IPv4Address(ip)
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+        return False
+    return True
+
+
+def _ip_priority(ip: str) -> int:
+    if ip.startswith("192.168.56."):
+        return 4
+    if ip.startswith("192.168."):
+        return 0
+    if ip.startswith("10."):
+        return 1
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+            return 2
+        if addr in ipaddress.IPv4Network("172.16.0.0/12"):
+            return 3
+    except Exception:
+        pass
+    return 5
+
+
+def _discover_candidate_ips() -> List[str]:
+    discovered = []
+    seen = set()
+
+    def _add(ip: str):
+        if _is_usable_network_ip(ip) and ip not in seen:
+            seen.add(ip)
+            discovered.append(ip)
+
     probe_targets = [
         ("8.8.8.8", 80),
         ("1.1.1.1", 80),
@@ -64,40 +114,99 @@ def get_local_ip():
         ("192.168.1.1", 80),
         ("192.168.0.1", 80),
     ]
+    probe_primary = None
     for host, port in probe_targets:
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(0.8)
+            s.settimeout(0.6)
             s.connect((host, port))
             ip = s.getsockname()[0]
-            s.close()
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
-                return ip
+            if _is_usable_network_ip(ip):
+                if probe_primary is None:
+                    probe_primary = ip
+                _add(ip)
         except Exception:
             pass
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     try:
         hostname = socket.gethostname()
         _, _, ips = socket.gethostbyname_ex(hostname)
-        preferred = []
-        fallback = []
         for ip in ips:
-            if not ip or ip.startswith("127.") or ip.startswith("169.254."):
-                continue
-            if ip.startswith("192.168.56.") or ip.startswith("172."):
-                fallback.append(ip)
-            elif ip.startswith("192.168.") or ip.startswith("10."):
-                preferred.append(ip)
-            else:
-                fallback.append(ip)
-        if preferred:
-            return preferred[0]
-        if fallback:
-            return fallback[0]
+            _add(ip)
     except Exception:
         pass
 
-    return "127.0.0.1"
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(info[4][0])
+    except Exception:
+        pass
+
+    if not discovered:
+        return ["127.0.0.1"]
+
+    discovered.sort(key=lambda ip: (_ip_priority(ip), 0 if ip == probe_primary else 1, ip))
+    return discovered
+
+
+def get_candidate_ips(force_refresh: bool = False) -> List[str]:
+    global _cached_ips, _cached_ips_ts
+    now = time.time()
+    with _ip_cache_lock:
+        if (
+            not force_refresh
+            and _cached_ips_ts > 0
+            and (now - _cached_ips_ts) < IP_CACHE_TTL
+            and _cached_ips
+            and not _cached_ips[0].startswith("127.")
+        ):
+            return list(_cached_ips)
+    fresh = _discover_candidate_ips()
+    with _ip_cache_lock:
+        _cached_ips = list(fresh)
+        _cached_ips_ts = time.time()
+        return list(_cached_ips)
+
+
+def get_cached_ips_fast() -> List[str]:
+    with _ip_cache_lock:
+        return list(_cached_ips) if _cached_ips else ["127.0.0.1"]
+
+
+def get_local_ip() -> str:
+    return get_candidate_ips()[0]
+
+
+def _resolve_target_ip(requested_ip: Optional[str] = None) -> str:
+    if requested_ip:
+        cleaned = requested_ip.strip()
+        if _is_valid_ipv4(cleaned):
+            return cleaned
+    return get_local_ip()
+
+
+def _extract_request_host_ip(request: Request) -> str:
+    host_header = (request.headers.get("host") or "").strip()
+    if host_header:
+        host_only = host_header.split(":")[0].strip("[]")
+        if _is_usable_network_ip(host_only):
+            return host_only
+    return get_local_ip()
+
+
+def build_pairing_command(ip: str, port: int = PORT) -> str:
+    return (
+        f"curl -fsSL --connect-timeout 8 --max-time 25 "
+        f"http://{ip}:{port}/api/setup -o ~/.jarvis_bridge.py && "
+        f"python ~/.jarvis_bridge.py"
+    )
 
 
 def update_state_file():
@@ -118,7 +227,11 @@ def fail_pending_requests_for_device(device_id: str, reason: str = "Device disco
         pending_device_map.pop(req_id, None)
         fut = pending_requests.pop(req_id, None)
         if fut is not None and not fut.done():
-            fut.set_result({"error": f"{reason} ({device_id})", "returncode": -1})
+            fut.set_result({
+                "error": f"{reason} ({device_id})",
+                "error_code": "device_disconnected",
+                "returncode": -1,
+            })
 
 
 def get_pc_clipboard_text() -> str:
@@ -178,8 +291,27 @@ def set_pc_clipboard_text(text: str) -> bool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if sys.platform == "win32":
+        loop = asyncio.get_running_loop()
+        default_handler = loop.get_exception_handler()
+
+        def _quiet_win_reset(loop_obj, context):
+            exc = context.get("exception")
+            if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+                return
+            if default_handler is not None:
+                default_handler(loop_obj, context)
+            else:
+                loop_obj.default_exception_handler(context)
+
+        loop.set_exception_handler(_quiet_win_reset)
+
+    candidates = await run_in_threadpool(get_candidate_ips, True)
     update_state_file()
-    logger.info(f"Mobile Bridge Service Started on port {PORT}. Connected devices: {list(devices.keys())}")
+    logger.info(
+        f"Mobile Bridge Service Started on {BIND_HOST}:{PORT} "
+        f"(LAN IP: {candidates[0]}). Connected devices: {list(devices.keys())}"
+    )
     try:
         yield
     finally:
@@ -277,9 +409,17 @@ def resolve_unique_save_path(directory: str, filename: str) -> str:
         counter += 1
 
 
+def _format_mobile_error_detail(resp: dict, fallback: str) -> str:
+    raw = str(resp.get("error") or resp.get("result") or fallback).strip()
+    lower = raw.lower()
+    if resp.get("returncode") == 127 or "not found" in lower and "termux-" in lower:
+        return f"Termux:API missing on phone ({raw}). Install 'pkg install termux-api' and the Termux:API Android app."
+    return raw or fallback
+
+
 async def send_device_request(device_id: str, payload: dict, timeout: float = 90.0):
     if device_id not in devices:
-        raise HTTPException(status_code=404, detail=f"Device '{device_id}' offline.")
+        raise HTTPException(status_code=404, detail=f"Device '{device_id}' is offline.")
     ws = devices[device_id]
     req_id = str(uuid.uuid4())
     loop = asyncio.get_running_loop()
@@ -295,14 +435,18 @@ async def send_device_request(device_id: str, payload: dict, timeout: float = 90
         pending_device_map.pop(req_id, None)
         if not future.done():
             future.cancel()
-        raise HTTPException(status_code=500, detail=f"Failed to send payload to device: {e}")
+        raise HTTPException(status_code=502, detail=f"Failed to send request to device '{device_id}': {e}")
 
     try:
         return await asyncio.wait_for(future, timeout=timeout)
     except asyncio.TimeoutError:
         if not future.done():
             future.cancel()
-        return {"error": f"Timeout: Device did not respond in {int(timeout)} seconds.", "returncode": -1}
+        return {
+            "error": f"Timeout: Device '{device_id}' did not respond within {int(timeout)} seconds.",
+            "error_code": "timeout",
+            "returncode": -1,
+        }
     finally:
         pending_requests.pop(req_id, None)
         pending_device_map.pop(req_id, None)
@@ -310,16 +454,32 @@ async def send_device_request(device_id: str, payload: dict, timeout: float = 90
 
 @app.get("/api/health")
 async def health_check():
+    candidates = get_cached_ips_fast()
     return {
         "status": "online",
+        "host": BIND_HOST,
         "port": PORT,
+        "local_ip": candidates[0],
+        "candidate_ips": candidates,
         "connected_devices": list(devices.keys()),
+        "device_count": len(devices),
     }
 
 
 @app.get("/api/local_ip")
-async def local_ip_endpoint():
-    return {"ip": get_local_ip()}
+async def local_ip_endpoint(
+    ip: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+):
+    candidates = await run_in_threadpool(get_candidate_ips, refresh)
+    selected = _resolve_target_ip(ip)
+    return {
+        "ip": selected,
+        "port": PORT,
+        "candidates": candidates,
+        "command": build_pairing_command(selected, PORT),
+        "is_loopback": selected.startswith("127."),
+    }
 
 
 @app.post("/api/register_files")
@@ -525,12 +685,22 @@ async def upload_batch(files: List[UploadFile] = File(...)):
     }
 
 
+def _device_server_ip(device_id: str) -> str:
+    meta = device_meta.get(device_id, {})
+    srv_ip = meta.get("server_ip")
+    if srv_ip and _is_usable_network_ip(srv_ip):
+        return srv_ip
+    return get_local_ip()
+
+
 @app.post("/api/send_to_device/{device_id}")
 async def send_files_from_ui_to_device(device_id: str, files: List[UploadFile] = File(...)):
     if device_id not in devices:
-        raise HTTPException(status_code=404, detail=f"Device '{device_id}' offline.")
+        raise HTTPException(status_code=404, detail=f"Device '{device_id}' is offline.")
+    if not files:
+        raise HTTPException(status_code=400, detail="No files selected for transfer.")
     cleanup_registered_files()
-    pc_ip = get_local_ip()
+    pc_ip = _device_server_ip(device_id)
     download_items = []
     temp_paths = []
     tokens = []
@@ -567,7 +737,10 @@ async def send_files_from_ui_to_device(device_id: str, files: List[UploadFile] =
             timeout=timeout,
         )
         if resp.get("returncode", 0) != 0 or resp.get("error"):
-            raise HTTPException(status_code=500, detail=resp.get("error") or resp.get("result") or "Transfer failed")
+            raise HTTPException(
+                status_code=500,
+                detail=_format_mobile_error_detail(resp, "Transfer failed on mobile device"),
+            )
         return {"status": "success", "result": resp.get("result"), "files": [i["filename"] for i in download_items]}
     finally:
         for t in tokens:
@@ -585,9 +758,11 @@ async def handle_structured_transfer(req: TransferRequest):
     if not devices:
         raise HTTPException(status_code=404, detail="No mobile device connected.")
     if req.device_id and req.device_id not in devices:
-        raise HTTPException(status_code=404, detail=f"Device '{req.device_id}' offline.")
+        raise HTTPException(status_code=404, detail=f"Device '{req.device_id}' is offline.")
+    if not req.file_paths:
+        raise HTTPException(status_code=400, detail="No file paths provided.")
     target_device = req.device_id if req.device_id else next(iter(devices.keys()))
-    pc_ip = get_local_ip()
+    pc_ip = _device_server_ip(target_device)
     cleanup_registered_files()
 
     if req.direction == "pc_to_mobile":
@@ -627,7 +802,8 @@ async def handle_structured_transfer(req: TransferRequest):
         if resp.get("returncode", 0) != 0 or resp.get("error"):
             return {
                 "status": "error",
-                "error": resp.get("error") or resp.get("result") or "Failed to transfer files to phone",
+                "error_code": resp.get("error_code", "transfer_failed"),
+                "error": _format_mobile_error_detail(resp, "Failed to transfer files to phone"),
             }
         return {
             "status": "success",
@@ -651,7 +827,8 @@ async def handle_structured_transfer(req: TransferRequest):
         if resp.get("returncode", 0) != 0 or resp.get("error"):
             return {
                 "status": "error",
-                "error": resp.get("error") or resp.get("result") or "Failed to fetch files from phone",
+                "error_code": resp.get("error_code", "transfer_failed"),
+                "error": _format_mobile_error_detail(resp, "Failed to fetch files from phone"),
             }
         return {
             "status": "success",
@@ -667,8 +844,8 @@ async def handle_structured_transfer(req: TransferRequest):
 @app.post("/api/action/{device_id}")
 async def trigger_quick_action(device_id: str, req: QuickActionRequest):
     if device_id not in devices:
-        raise HTTPException(status_code=404, detail=f"Device '{device_id}' offline.")
-    pc_ip = get_local_ip()
+        raise HTTPException(status_code=404, detail=f"Device '{device_id}' is offline.")
+    pc_ip = _device_server_ip(device_id)
     action = req.action.lower().strip()
 
     if action == "ring":
@@ -679,7 +856,7 @@ async def trigger_quick_action(device_id: str, req: QuickActionRequest):
         )
         resp = await send_device_request(device_id, {"type": "command", "command": cmd}, timeout=20.0)
         if resp.get("returncode", 0) != 0 or resp.get("error"):
-            raise HTTPException(status_code=500, detail=resp.get("error") or resp.get("result") or "Failed to ring phone")
+            raise HTTPException(status_code=500, detail=_format_mobile_error_detail(resp, "Failed to ring phone"))
         return {"status": "success", "result": resp.get("result") or "Phone alerted."}
 
     elif action == "clipboard_get":
@@ -689,7 +866,7 @@ async def trigger_quick_action(device_id: str, req: QuickActionRequest):
             timeout=15.0,
         )
         if resp.get("returncode", 0) != 0 or resp.get("error"):
-            raise HTTPException(status_code=500, detail=resp.get("error") or resp.get("result") or "Failed to read phone clipboard")
+            raise HTTPException(status_code=500, detail=_format_mobile_error_detail(resp, "Failed to read phone clipboard"))
         clip_text = resp.get("result", "")
         if clip_text:
             await run_in_threadpool(set_pc_clipboard_text, clip_text)
@@ -711,7 +888,7 @@ async def trigger_quick_action(device_id: str, req: QuickActionRequest):
             timeout=15.0,
         )
         if resp.get("returncode", 0) != 0 or resp.get("error"):
-            raise HTTPException(status_code=500, detail=resp.get("error") or resp.get("result") or "Failed to set phone clipboard")
+            raise HTTPException(status_code=500, detail=_format_mobile_error_detail(resp, "Failed to set phone clipboard"))
         return {"status": "success", "result": resp.get("result") or "Clipboard updated on phone."}
 
     elif action == "screenshot":
@@ -721,7 +898,7 @@ async def trigger_quick_action(device_id: str, req: QuickActionRequest):
             timeout=40.0,
         )
         if resp.get("returncode", 0) != 0 or resp.get("error"):
-            raise HTTPException(status_code=500, detail=resp.get("error") or resp.get("result") or "Could not fetch screenshot")
+            raise HTTPException(status_code=500, detail=_format_mobile_error_detail(resp, "Could not fetch screenshot"))
         return {"status": "success", "result": resp.get("result")}
 
     elif action == "latest_photo":
@@ -731,16 +908,16 @@ async def trigger_quick_action(device_id: str, req: QuickActionRequest):
             timeout=45.0,
         )
         if resp.get("returncode", 0) != 0 or resp.get("error"):
-            raise HTTPException(status_code=500, detail=resp.get("error") or resp.get("result") or "Could not fetch latest photo")
+            raise HTTPException(status_code=500, detail=_format_mobile_error_detail(resp, "Could not fetch latest photo"))
         return {"status": "success", "result": resp.get("result")}
 
     raise HTTPException(status_code=400, detail=f"Unknown quick action: {action}")
 
 
 @app.get("/api/qr")
-async def get_qr():
-    ip = get_local_ip()
-    data = f"curl -s http://{ip}:{PORT}/api/setup | python"
+async def get_qr(ip: Optional[str] = Query(default=None)):
+    selected_ip = _resolve_target_ip(ip)
+    data = build_pairing_command(selected_ip, PORT)
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_M,
@@ -777,11 +954,28 @@ SERVER_IP = "__SERVER_IP__"
 SERVER_PORT = __SERVER_PORT__
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".bmp", ".gif"}
 
+
+def _log(msg: str):
+    print(f"[Jarvis Bridge] {msg}", flush=True)
+
+
+_log(f"Starting client for http://{SERVER_IP}:{SERVER_PORT}...")
+
 try:
     import websockets
 except ImportError:
-    subprocess.run([sys.executable, "-m", "pip", "install", "websockets", "--quiet"])
-    import websockets
+    _log("Package 'websockets' not found. Installing via pip...")
+    install_res = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "websockets", "--quiet"]
+    )
+    if install_res.returncode != 0:
+        _log("Failed to install 'websockets'. Run 'pip install websockets' manually and retry.")
+        sys.exit(1)
+    try:
+        import websockets
+    except ImportError as exc:
+        _log(f"Could not import 'websockets' after install: {exc}")
+        sys.exit(1)
 
 
 def _run_sync(cmd, timeout=4):
@@ -794,6 +988,8 @@ def _run_sync(cmd, timeout=4):
 
 
 def _toast_sync(message: str):
+    if not shutil.which("termux-toast"):
+        return
     try:
         subprocess.Popen(
             ["termux-toast", str(message)],
@@ -805,13 +1001,16 @@ def _toast_sync(message: str):
 
 
 def setup_environment():
-    try:
-        subprocess.Popen(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+    if shutil.which("termux-wake-lock"):
+        try:
+            subprocess.Popen(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
 
     try:
         os.makedirs("/sdcard/JarvisShare", exist_ok=True)
+    except PermissionError:
+        _log("Warning: Cannot access /sdcard/JarvisShare. Run 'termux-setup-storage' for file transfers.")
     except Exception:
         pass
 
@@ -826,20 +1025,11 @@ def setup_environment():
     except Exception:
         pass
 
-    bridge_script_path = os.path.join(home, ".jarvis_bridge.py")
-    try:
-        with urllib.request.urlopen(f"http://{SERVER_IP}:{SERVER_PORT}/api/setup", timeout=10) as resp:
-            script_bytes = resp.read()
-            if script_bytes and b"connect_jarvis" in script_bytes:
-                with open(bridge_script_path, "wb") as bf:
-                    bf.write(script_bytes)
-    except Exception:
-        pass
-
     share_uploader = os.path.join(home, ".jarvis_share_upload.py")
     uploader_code = r"""import http.client
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.parse
@@ -861,6 +1051,8 @@ def get_server_url():
     return DEFAULT_SERVER
 
 def toast(msg):
+    if not shutil.which("termux-toast"):
+        return
     try:
         subprocess.Popen(["termux-toast", str(msg)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
@@ -958,8 +1150,10 @@ def get_device_name():
 
 
 def get_battery():
+    if not shutil.which("termux-battery-status"):
+        return None
     try:
-        out = subprocess.check_output(["termux-battery-status"], timeout=4, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["termux-battery-status"], timeout=3, stderr=subprocess.DEVNULL)
         data = json.loads(out.decode("utf-8", errors="replace"))
         level = int(data.get("percentage", -1))
         if level < 0:
@@ -985,14 +1179,20 @@ def get_storage():
 
 
 def get_network_info():
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect((SERVER_IP, SERVER_PORT))
         ip = s.getsockname()[0]
-        s.close()
         return {"ip": ip}
     except Exception:
         return None
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 async def run_shell_command(cmd: str, timeout: float = 85.0):
@@ -1047,7 +1247,10 @@ def _resolve_unique_mobile_path(directory: str, filename: str) -> str:
 
 
 def _download_single_file(url: str, dest_dir: str, filename: str) -> str:
-    dest_path = _resolve_unique_mobile_path(dest_dir, filename)
+    try:
+        dest_path = _resolve_unique_mobile_path(dest_dir, filename)
+    except PermissionError as exc:
+        raise PermissionError(f"Storage permission denied for {dest_dir}. Run 'termux-setup-storage' in Termux.") from exc
     req = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=180) as resp, open(dest_path, "wb") as out:
@@ -1089,7 +1292,7 @@ def _resolve_special_mobile_path(token_or_path: str) -> str:
     if candidates:
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][1]
-    raise FileNotFoundError(f"No recent {label} found on phone.")
+    raise FileNotFoundError(f"No recent {label} found on phone (check Termux storage permission via 'termux-setup-storage').")
 
 
 def _upload_single_file(filepath: str, upload_url: str):
@@ -1134,8 +1337,10 @@ def _upload_single_file(filepath: str, upload_url: str):
 
 
 async def telemetry_loop(ws):
+    delay = 1.5
     while True:
-        await asyncio.sleep(25)
+        await asyncio.sleep(delay)
+        delay = 25
         b = await asyncio.to_thread(get_battery)
         s = await asyncio.to_thread(get_storage)
         try:
@@ -1208,6 +1413,14 @@ async def handle_ws_message(ws, data: dict):
 
         elif msg_type == "clipboard_set":
             text = data.get("text", "")
+            if not shutil.which("termux-clipboard-set"):
+                await ws.send(json.dumps({
+                    "type": "response",
+                    "req_id": req_id,
+                    "result": "termux-clipboard-set not found. Install 'pkg install termux-api' and the Termux:API app.",
+                    "returncode": 127,
+                }))
+                return
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "termux-clipboard-set",
@@ -1257,13 +1470,20 @@ async def handle_ws_message(ws, data: dict):
 async def connect_jarvis():
     uri = f"ws://{SERVER_IP}:{SERVER_PORT}/ws"
     device_id = await asyncio.to_thread(get_device_name)
-    print(f"Connecting to Jarvis at {uri}...")
-    async with websockets.connect(uri, ping_interval=20, ping_timeout=20, max_size=None) as websocket:
-        print(f"Connected as: {device_id} (Android Share -> Termux enabled)")
+    _log(f"Connecting to {uri} as {device_id}...")
+    async with websockets.connect(
+        uri,
+        ping_interval=20,
+        ping_timeout=20,
+        open_timeout=10,
+        max_size=None,
+    ) as websocket:
+        _log(f"Connected as: {device_id} (Android Share -> Termux ready)")
         await websocket.send(json.dumps({
             "type": "handshake",
             "device_id": device_id,
-            "battery": await asyncio.to_thread(get_battery),
+            "server_ip": SERVER_IP,
+            "battery": None,
             "storage": await asyncio.to_thread(get_storage),
             "network": await asyncio.to_thread(get_network_info),
         }))
@@ -1286,10 +1506,19 @@ async def main_loop():
         try:
             should_reconnect = await connect_jarvis()
             if should_reconnect is False:
-                print("Bridge explicitly shut down by Jarvis PC.")
+                _log("Bridge explicitly shut down by Jarvis PC.")
                 break
-        except Exception:
-            print("Disconnected or Jarvis offline. Retrying in 3 seconds...")
+        except (TimeoutError, asyncio.TimeoutError):
+            _log(
+                f"Connection timed out to {SERVER_IP}:{SERVER_PORT}. "
+                f"Check same Wi-Fi and Windows Firewall port {SERVER_PORT}. Retrying in 3s..."
+            )
+        except ConnectionRefusedError:
+            _log(f"Connection refused by {SERVER_IP}:{SERVER_PORT}. Is Jarvis running? Retrying in 3s...")
+        except OSError as exc:
+            _log(f"Network error ({exc}). Check Wi-Fi/LAN reachability to {SERVER_IP}. Retrying in 3s...")
+        except Exception as exc:
+            _log(f"Disconnected ({type(exc).__name__}: {exc}). Retrying in 3s...")
         await asyncio.sleep(3)
 
 
@@ -1297,13 +1526,13 @@ if __name__ == "__main__":
     try:
         asyncio.run(main_loop())
     except KeyboardInterrupt:
-        print("\nMobile Bridge stopped by user.")
+        _log("Mobile Bridge stopped by user.")
 '''
 
 
 @app.get("/api/setup", response_class=PlainTextResponse)
 async def get_setup_script(request: Request):
-    ip_address = get_local_ip()
+    ip_address = _extract_request_host_ip(request)
     script = SETUP_SCRIPT_TEMPLATE.replace("__SERVER_IP__", ip_address).replace("__SERVER_PORT__", str(PORT))
     return script
 
@@ -1347,6 +1576,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 "battery": handshake.get("battery"),
                 "storage": handshake.get("storage"),
                 "network": handshake.get("network"),
+                "server_ip": handshake.get("server_ip"),
             }
             update_state_file()
             logger.info(f"Mobile Bridge: Device Connected -> {device_id}")
@@ -1442,7 +1672,7 @@ async def disconnect_device(device_id: str):
 async def execute_command(req: CommandRequest):
     if req.target_device not in devices:
         logger.warning(f"Mobile Bridge: Execution failed, '{req.target_device}' is offline.")
-        raise HTTPException(status_code=404, detail=f"Device '{req.target_device}' offline.")
+        raise HTTPException(status_code=404, detail=f"Device '{req.target_device}' is offline.")
 
     logger.info(f"Mobile Bridge: Sending command to {req.target_device}: {req.command}")
     await broadcast_ui({
@@ -1465,7 +1695,12 @@ async def execute_command(req: CommandRequest):
             "command": req.command,
             "returncode": resp.get("returncode", -1),
         })
-        return {"error": resp["error"], "returncode": resp.get("returncode", -1), "status": "error"}
+        return {
+            "error": resp["error"],
+            "error_code": resp.get("error_code", "command_error"),
+            "returncode": resp.get("returncode", -1),
+            "status": "error",
+        }
 
     result_text = resp.get("result", "")
     returncode = resp.get("returncode", 0)
@@ -1486,4 +1721,4 @@ async def execute_command(req: CommandRequest):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="info")
+    uvicorn.run(app, host=BIND_HOST, port=PORT, log_level="info")

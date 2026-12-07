@@ -1217,6 +1217,65 @@ textarea {
   color: var(--accent);
   flex-shrink: 0;
 }
+.qr-fallback {
+  display: none;
+  width: 180px;
+  height: 180px;
+  border-radius: 16px;
+  background: var(--bg-elev);
+  color: var(--text-muted);
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 11.5px;
+  text-align: center;
+  padding: 16px;
+}
+.qr-fallback.show { display: flex; }
+.qr-fallback .material-symbols-outlined { font-size: 32px; color: var(--danger); }
+.pair-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.ip-select {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  outline: none;
+}
+.ip-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0,212,255,0.14);
+}
+.pair-warn {
+  display: none;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(245,158,11,0.1);
+  border: 1px solid rgba(245,158,11,0.32);
+  color: #fcd34d;
+  font-size: 11.5px;
+  line-height: 1.45;
+  gap: 8px;
+  align-items: flex-start;
+}
+.pair-warn.show { display: flex; }
+.pair-warn.err {
+  background: rgba(239,68,68,0.1);
+  border-color: rgba(239,68,68,0.32);
+  color: #fca5a5;
+}
+.pair-warn .material-symbols-outlined { font-size: 16px; flex-shrink: 0; margin-top: 1px; }
 
 /* DEVICE LIST */
 .device-list-wrap {
@@ -1880,15 +1939,29 @@ textarea {
           <div class="qr-wrap">
             <div class="qr-frame">
               <img id="qr-img" src="about:blank" alt="Pairing QR">
+              <div class="qr-fallback" id="qr-fallback">
+                <span class="material-symbols-outlined">wifi_off</span>
+                <span>Bridge offline</span>
+              </div>
+            </div>
+            <div class="pair-toolbar">
+              <select class="ip-select" id="ip-select" aria-label="Network IP"></select>
+              <button class="btn sm" type="button" onclick="loadMobilePairingInfo(selectedPairingIp)" title="Refresh IP and QR">
+                <span class="material-symbols-outlined">refresh</span>
+              </button>
             </div>
             <button class="cmd-chip" id="cmd-box" onclick="copyCmd(this)" type="button">
               <span class="material-symbols-outlined">content_copy</span>
               <span id="cmd-text">Loading command…</span>
             </button>
+            <div class="pair-warn" id="pair-warn">
+              <span class="material-symbols-outlined">warning</span>
+              <span id="pair-warn-text"></span>
+            </div>
             <div class="steps">
-              <div class="step"><span class="step-num">1</span>Open Termux on your phone</div>
-              <div class="step"><span class="step-num">2</span>Paste the command above</div>
-              <div class="step"><span class="step-num">3</span>Device connects automatically</div>
+              <div class="step"><span class="step-num">1</span>Connect PC and phone to the same Wi-Fi</div>
+              <div class="step"><span class="step-num">2</span>Scan QR or paste the command in Termux</div>
+              <div class="step"><span class="step-num">3</span>Device pairs automatically over LAN</div>
             </div>
           </div>
         </div>
@@ -1943,6 +2016,9 @@ let transferBannerTimer = null;
 let socket = null;
 let reconnectTimer = null;
 let activeView = "home";
+let selectedPairingIp = null;
+let currentPairingCmd = "";
+let lastMobileOnline = null;
 
 function showToast(msg, isErr) {
   const t = document.getElementById("toast");
@@ -2157,7 +2233,17 @@ async function mobApi(path, method, body) {
     opts.body = body;
   }
   const r = await fetch(`${MOBILE_BASE}${path}`, opts);
-  return r.json();
+  let data = null;
+  const text = await r.text();
+  if (text) {
+    try { data = JSON.parse(text); }
+    catch (e) { data = { detail: text }; }
+  }
+  if (!r.ok) {
+    const msg = (data && (data.detail || data.error)) || `HTTP ${r.status}`;
+    return { status: "error", detail: msg, httpStatus: r.status };
+  }
+  return data || { status: "success" };
 }
 
 function hashColor(str) {
@@ -2347,12 +2433,17 @@ async function revoke(id, btn) {
 }
 
 function copyCmd(el) {
-  const text = el.querySelector("#cmd-text").textContent.trim();
+  if (!currentPairingCmd) {
+    showToast("Pairing command is not ready yet", true);
+    return;
+  }
+  const text = currentPairingCmd;
   const done = () => {
     el.classList.add("copied");
     const icon = el.querySelector(".material-symbols-outlined");
     const original = icon.textContent;
     icon.textContent = "check";
+    showToast("Pairing command copied");
     setTimeout(() => {
       el.classList.remove("copied");
       icon.textContent = original;
@@ -2401,12 +2492,47 @@ function setBridgeStatus(online) {
   document.getElementById("mob-status").textContent = online ? "Online" : "Offline";
 }
 
+function setPairWarning(message, isError) {
+  const box = document.getElementById("pair-warn");
+  const txt = document.getElementById("pair-warn-text");
+  if (!message) {
+    box.className = "pair-warn";
+    txt.textContent = "";
+    return;
+  }
+  txt.textContent = message;
+  box.className = "pair-warn show" + (isError ? " err" : "");
+}
+
+function setQrAvailable(available) {
+  const img = document.getElementById("qr-img");
+  const fb = document.getElementById("qr-fallback");
+  img.style.display = available ? "block" : "none";
+  fb.classList.toggle("show", !available);
+}
+
+document.getElementById("qr-img").addEventListener("load", () => {
+  if (currentPairingCmd) setQrAvailable(true);
+});
+
+document.getElementById("qr-img").addEventListener("error", () => {
+  setQrAvailable(false);
+});
+
+document.getElementById("ip-select").addEventListener("change", (e) => {
+  selectedPairingIp = e.target.value || null;
+  loadMobilePairingInfo(selectedPairingIp);
+});
+
 function connectWS() {
   clearTimeout(reconnectTimer);
   try { socket = new WebSocket(WS_URL); }
   catch (e) { setBridgeStatus(false); reconnectTimer = setTimeout(connectWS, 2500); return; }
 
-  socket.onopen = () => setBridgeStatus(true);
+  socket.onopen = () => {
+    setBridgeStatus(true);
+    if (!currentPairingCmd) loadMobilePairingInfo(selectedPairingIp);
+  };
 
   socket.onmessage = (ev) => {
     let data;
@@ -2452,14 +2578,37 @@ function connectWS() {
   socket.onerror = () => { try { socket.close(); } catch (e) {} };
 }
 
-async function loadMobilePairingInfo() {
+async function loadMobilePairingInfo(preferredIp) {
+  const cmdEl = document.getElementById("cmd-text");
+  const selectEl = document.getElementById("ip-select");
   try {
-    document.getElementById("qr-img").src = `${MOBILE_BASE}/api/qr?t=${Date.now()}`;
-    const ipRes = await fetch(`${MOBILE_BASE}/api/local_ip`).then(r => r.json());
-    const ip = ipRes.ip || HOST;
-    document.getElementById("cmd-text").textContent = `curl -s http://${ip}:${MOBILE_PORT}/api/setup | python`;
+    const query = preferredIp ? `?ip=${encodeURIComponent(preferredIp)}` : "";
+    const resp = await fetch(`${MOBILE_BASE}/api/local_ip${query}`, { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const ipRes = await resp.json();
+    const candidates = Array.isArray(ipRes.candidates) && ipRes.candidates.length ? ipRes.candidates : [ipRes.ip || HOST];
+    const activeIp = ipRes.ip || candidates[0];
+    selectedPairingIp = activeIp;
+
+    selectEl.innerHTML = candidates
+      .map(ip => `<option value="${escapeHtml(ip)}"${ip === activeIp ? " selected" : ""}>${escapeHtml(ip)}:${MOBILE_PORT}</option>`)
+      .join("");
+    selectEl.disabled = candidates.length <= 1;
+
+    currentPairingCmd = ipRes.command || `curl -fsSL --connect-timeout 8 --max-time 25 http://${activeIp}:${MOBILE_PORT}/api/setup -o ~/.jarvis_bridge.py && python ~/.jarvis_bridge.py`;
+    cmdEl.textContent = currentPairingCmd;
+    document.getElementById("qr-img").src = `${MOBILE_BASE}/api/qr?ip=${encodeURIComponent(activeIp)}&t=${Date.now()}`;
+
+    if (ipRes.is_loopback) {
+      setPairWarning("No Wi-Fi/LAN IP detected (127.0.0.1). Connect PC and phone to the same network, then click refresh.", false);
+    } else {
+      setPairWarning("", false);
+    }
   } catch (e) {
-    document.getElementById("cmd-text").textContent = "Mobile bridge not reachable";
+    currentPairingCmd = "";
+    cmdEl.textContent = "Mobile bridge not reachable";
+    setQrAvailable(false);
+    setPairWarning(`Mobile Bridge server is offline on port ${MOBILE_PORT}. Check Data/logs/mobile_bridge.log.`, true);
   }
 }
 
@@ -2471,15 +2620,25 @@ async function checkHealth() {
     ragPill.classList.remove("online", "offline", "checking");
     ragPill.classList.add(d.rag.status === "online" ? "online" : "offline");
     document.getElementById("pill-rag-text").textContent = d.rag.status === "online" ? "Live" : "Down";
-    const mobPill = document.getElementById("pill-mobile");
-    mobPill.classList.remove("online", "offline", "checking");
-    mobPill.classList.add(d.mobile.status === "online" ? "online" : "offline");
-    document.getElementById("pill-mobile-text").textContent = d.mobile.status === "online" ? "Live" : "Down";
+
+    const mobileOnline = d.mobile && d.mobile.status === "online";
+    setBridgeStatus(mobileOnline);
+
+    if (mobileOnline && !socket && typeof d.mobile.device_count === "number") {
+      document.getElementById("mobile-nav-badge").textContent = d.mobile.device_count;
+      document.getElementById("mob-devices").textContent = d.mobile.device_count;
+      document.getElementById("dev-count").textContent = d.mobile.device_count;
+    }
+
+    if (mobileOnline && (lastMobileOnline === false || !currentPairingCmd)) {
+      loadMobilePairingInfo(selectedPairingIp);
+    }
+    lastMobileOnline = mobileOnline;
   } catch (e) {
     document.getElementById("pill-rag").className = "status-pill offline";
     document.getElementById("pill-rag-text").textContent = "Down";
-    document.getElementById("pill-mobile").className = "status-pill offline";
-    document.getElementById("pill-mobile-text").textContent = "Down";
+    setBridgeStatus(false);
+    lastMobileOnline = false;
   }
 }
 

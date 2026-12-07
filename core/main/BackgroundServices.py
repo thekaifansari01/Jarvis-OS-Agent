@@ -21,6 +21,8 @@ _stt_popup_process = None
 _baileys_process = None
 _mobile_bridge_process = None
 _mobile_bridge_start_time = 0.0
+_mobile_bridge_log_file = None
+_mobile_bridge_unhealthy_since = 0.0
 _rag_engine_initialized = False
 _rag_dashboard_active = False
 _rag_engine_init_started = False
@@ -176,7 +178,7 @@ def is_baileys_running() -> bool:
     return _baileys_process.poll() is None
 
 def start_mobile_bridge():
-    global _mobile_bridge_process, _mobile_bridge_start_time
+    global _mobile_bridge_process, _mobile_bridge_start_time, _mobile_bridge_log_file, _mobile_bridge_unhealthy_since
     import time
     stop_mobile_bridge()
     terminal_ui.set_service_status("mobile_bridge", "starting", "launching")
@@ -185,13 +187,27 @@ def start_mobile_bridge():
         bridge_script = os.path.join(base_dir, "tools", "MobileBridge", "server.py")
         if os.path.exists(bridge_script):
             creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == 'Windows' else 0
+            out_stream = subprocess.DEVNULL
+            try:
+                log_dir = os.path.join(base_dir, "Data", "logs")
+                os.makedirs(log_dir, exist_ok=True)
+                _mobile_bridge_log_file = open(
+                    os.path.join(log_dir, "mobile_bridge.log"),
+                    "a",
+                    encoding="utf-8",
+                )
+                out_stream = _mobile_bridge_log_file
+            except Exception:
+                _mobile_bridge_log_file = None
+                out_stream = subprocess.DEVNULL
             _mobile_bridge_process = proc_manager.spawn(
                 [sys.executable, bridge_script],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=out_stream,
+                stderr=out_stream,
                 creationflags=creation_flags
             )
             _mobile_bridge_start_time = time.time()
+            _mobile_bridge_unhealthy_since = 0.0
             logging.info("Mobile Bridge server started successfully.")
             terminal_ui.set_service_status("mobile_bridge", "ready", ":8090")
         else:
@@ -202,7 +218,7 @@ def start_mobile_bridge():
         terminal_ui.set_service_status("mobile_bridge", "failed", "start error")
 
 def stop_mobile_bridge():
-    global _mobile_bridge_process, _mobile_bridge_start_time
+    global _mobile_bridge_process, _mobile_bridge_start_time, _mobile_bridge_log_file, _mobile_bridge_unhealthy_since
     if _mobile_bridge_process:
         try:
             proc_manager.kill_process_tree(_mobile_bridge_process.pid)
@@ -212,6 +228,13 @@ def stop_mobile_bridge():
             logging.error(f"Error stopping Mobile Bridge server: {e}")
         _mobile_bridge_process = None
         _mobile_bridge_start_time = 0.0
+        _mobile_bridge_unhealthy_since = 0.0
+    if _mobile_bridge_log_file is not None:
+        try:
+            _mobile_bridge_log_file.close()
+        except Exception:
+            pass
+        _mobile_bridge_log_file = None
     try:
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         state_file = os.path.join(base_dir, "Data", "SessionCookies", "connected_devices.json")
@@ -222,18 +245,27 @@ def stop_mobile_bridge():
         pass
 
 def is_mobile_bridge_running() -> bool:
-    global _mobile_bridge_process, _mobile_bridge_start_time
+    global _mobile_bridge_process, _mobile_bridge_start_time, _mobile_bridge_unhealthy_since
     import time
+    import urllib.request
     if _mobile_bridge_process is None or _mobile_bridge_process.poll() is not None:
+        _mobile_bridge_unhealthy_since = 0.0
         return False
+    now = time.time()
+    if now - _mobile_bridge_start_time < 35.0:
+        return True
     try:
-        import socket
-        with socket.create_connection(("127.0.0.1", 8090), timeout=1.5):
-            return True
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:8090/api/health", timeout=3.5) as resp:
+            if 200 <= resp.status < 400:
+                _mobile_bridge_unhealthy_since = 0.0
+                return True
     except Exception:
-        if time.time() - _mobile_bridge_start_time < 15.0:
-            return _mobile_bridge_process.poll() is None
-        return False
+        pass
+    if _mobile_bridge_unhealthy_since == 0.0:
+        _mobile_bridge_unhealthy_since = now
+        return True
+    return (now - _mobile_bridge_unhealthy_since) < 18.0
 
 def start_unified_portal():
     global _portal_process

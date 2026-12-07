@@ -32,6 +32,16 @@ def _check_backend(url: str) -> bool:
         return False
 
 
+def _fetch_backend_json(url: str):
+    try:
+        r = requests.get(url, timeout=3.0)
+        if 200 <= r.status_code < 400:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(
@@ -65,13 +75,20 @@ async def health(request: Request):
     rag_port = request.app.state.rag_port
     mobile_port = request.app.state.mobile_port
     rag_ok = await run_in_threadpool(_check_backend, f"http://127.0.0.1:{rag_port}/api/status")
-    mobile_ok = await run_in_threadpool(_check_backend, f"http://127.0.0.1:{mobile_port}/api/health")
+    mobile_data = await run_in_threadpool(_fetch_backend_json, f"http://127.0.0.1:{mobile_port}/api/health")
+    mobile_ok = mobile_data is not None
     overall = "online" if (rag_ok and mobile_ok) else "degraded"
     return {
         "status": overall,
         "portal": "online",
         "rag": {"status": "online" if rag_ok else "offline", "port": rag_port},
-        "mobile": {"status": "online" if mobile_ok else "offline", "port": mobile_port},
+        "mobile": {
+            "status": "online" if mobile_ok else "offline",
+            "port": mobile_port,
+            "local_ip": mobile_data.get("local_ip") if mobile_data else None,
+            "connected_devices": mobile_data.get("connected_devices", []) if mobile_data else [],
+            "device_count": mobile_data.get("device_count", 0) if mobile_data else 0,
+        },
     }
 
 
