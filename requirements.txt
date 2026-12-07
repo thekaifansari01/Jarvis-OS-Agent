@@ -52,6 +52,7 @@ pywhatkit==5.4
 PyQt5==5.15.11
 pyqt5-sip==12.18.0
 pillow==12.0.0
+pystray; sys_platform == 'win32'
 pygame==2.6.1
 Pygments==2.20.0
 markdown2==2.5.5

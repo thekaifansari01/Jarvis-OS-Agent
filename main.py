@@ -64,13 +64,22 @@ _shutdown_lock = threading.Lock()
 _shutdown_started = False
 _console_hwnd = None
 _tray_icon = None
+_tray_ready = False
+_hidden_to_tray = False
 _executor = None
 _console_ctrl_handler_ref = None
 _restore_grace_until = 0.0
+_close_hook_handle = None
+_close_hook_proc_ref = None
+_close_hook_thread = None
+_close_hook_thread_id = 0
+_close_hook_lock = threading.Lock()
+_swallow_lbuttonup_until = 0.0
 
 SW_HIDE = 0
 SW_SHOW = 5
 SW_RESTORE = 9
+GA_ROOT = 2
 GA_ROOTOWNER = 3
 HWND_TOPMOST = wintypes.HWND(-1)
 HWND_NOTOPMOST = wintypes.HWND(-2)
@@ -78,14 +87,59 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_SHOWWINDOW = 0x0040
 
+WH_MOUSE_LL = 14
+WM_QUIT = 0x0012
+WM_NCHITTEST = 0x0084
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+HTCLOSE = 20
+SMTO_ABORTIFHUNG = 0x0002
+DWMWA_CAPTION_BUTTON_BOUNDS = 5
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
+
+LRESULT = ctypes.c_ssize_t
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
 _user32 = None
 _kernel32 = None
+_dwmapi = None
+_set_thread_dpi_ctx = None
+_get_dpi_for_window = None
 
 if platform.system() == "Windows":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        _dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        _dwmapi = None
 
     _kernel32.GetConsoleWindow.restype = wintypes.HWND
+    _kernel32.GetCurrentThreadId.argtypes = []
+    _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    _kernel32.SetConsoleTitleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.SetConsoleTitleW.restype = wintypes.BOOL
+
     _user32.IsWindow.argtypes = [wintypes.HWND]
     _user32.IsWindow.restype = wintypes.BOOL
     _user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -94,6 +148,8 @@ if platform.system() == "Windows":
     _user32.IsIconic.restype = wintypes.BOOL
     _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindowAsync.restype = wintypes.BOOL
     _user32.BringWindowToTop.argtypes = [wintypes.HWND]
     _user32.BringWindowToTop.restype = wintypes.BOOL
     _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -107,6 +163,40 @@ if platform.system() == "Windows":
     _user32.GetWindowTextLengthW.restype = ctypes.c_int
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    _user32.AttachThreadInput.restype = wintypes.BOOL
+    _user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _user32.SendMessageTimeoutW.restype = LRESULT
+    _user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+    _user32.SetWindowsHookExW.restype = wintypes.HANDLE
+    _user32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+    _user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    _user32.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.CallNextHookEx.restype = LRESULT
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    _user32.GetMessageW.restype = wintypes.BOOL
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.TranslateMessage.restype = wintypes.BOOL
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.DispatchMessageW.restype = LRESULT
+    _user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.PostThreadMessageW.restype = wintypes.BOOL
     _user32.SetWindowPos.argtypes = [
         wintypes.HWND,
         wintypes.HWND,
@@ -117,6 +207,20 @@ if platform.system() == "Windows":
         wintypes.UINT,
     ]
     _user32.SetWindowPos.restype = wintypes.BOOL
+
+    try:
+        _set_thread_dpi_ctx = _user32.SetThreadDpiAwarenessContext
+        _set_thread_dpi_ctx.argtypes = [ctypes.c_void_p]
+        _set_thread_dpi_ctx.restype = ctypes.c_void_p
+    except AttributeError:
+        _set_thread_dpi_ctx = None
+
+    try:
+        _get_dpi_for_window = _user32.GetDpiForWindow
+        _get_dpi_for_window.argtypes = [wintypes.HWND]
+        _get_dpi_for_window.restype = wintypes.UINT
+    except AttributeError:
+        _get_dpi_for_window = None
 
 
 def _get_window_class(hwnd):
@@ -144,31 +248,119 @@ def _get_window_text(hwnd):
         return ""
 
 
-def _find_windows_terminal_hwnd(title_hint="Jarvis"):
+def _get_window_pid(hwnd):
+    if not _user32 or not hwnd:
+        return 0
+    try:
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _is_window_cloaked(hwnd):
+    if not _dwmapi or not hwnd:
+        return False
+    try:
+        cloaked = ctypes.c_int(0)
+        hr = _dwmapi.DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _is_real_visible_window(hwnd):
+    if not _user32 or not hwnd:
+        return False
+    try:
+        if not _user32.IsWindow(hwnd):
+            return False
+        if not _user32.IsWindowVisible(hwnd):
+            return False
+        if _is_window_cloaked(hwnd):
+            return False
+        if not _user32.IsIconic(hwnd):
+            rect = wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return False
+            if (rect.right - rect.left) <= 40 or (rect.bottom - rect.top) <= 40:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _get_ancestor_wt_pids():
+    pids = set()
+    try:
+        import psutil
+        proc = psutil.Process(os.getpid())
+        for parent in proc.parents():
+            try:
+                name = (parent.name() or "").lower()
+                if "windowsterminal" in name:
+                    pids.add(parent.pid)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return pids
+
+
+def _find_windows_terminal_hwnd(title_hint="Jarvis", wt_pids=None, exact_only=False):
     if not _user32:
         return None
     try:
-        matched = []
+        pid_title_matched = []
+        title_matched = []
+        pid_matched = []
         fallback = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        target_pids = wt_pids or set()
+        hint_lower = (title_hint or "").lower()
 
         def _enum_cb(hwnd, lparam):
-            if not _user32.IsWindow(hwnd):
+            if not _is_real_visible_window(hwnd):
                 return True
-            if _get_window_class(hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS":
-                text = _get_window_text(hwnd)
-                if title_hint and title_hint.lower() in text.lower():
-                    matched.append(hwnd)
-                elif _user32.IsWindowVisible(hwnd):
+            if _get_window_class(hwnd) != "CASCADIA_HOSTING_WINDOW_CLASS":
+                return True
+            text_lower = _get_window_text(hwnd).lower()
+            w_pid = _get_window_pid(hwnd)
+            has_title = bool(hint_lower) and (hint_lower in text_lower)
+            has_pid = w_pid in target_pids
+            if has_pid and has_title:
+                pid_title_matched.append(hwnd)
+            elif has_title:
+                title_matched.append(hwnd)
+            elif not exact_only:
+                if has_pid:
+                    pid_matched.append(hwnd)
+                else:
                     fallback.append(hwnd)
             return True
 
         cb = WNDENUMPROC(_enum_cb)
         _user32.EnumWindows(cb, 0)
-        if matched:
-            return matched[0]
+
+        if pid_title_matched:
+            return pid_title_matched[0]
+        if title_matched:
+            return title_matched[0]
+        if exact_only:
+            return None
+
         fg_hwnd = _user32.GetForegroundWindow()
-        if fg_hwnd and _get_window_class(fg_hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS":
+        if fg_hwnd and _is_real_visible_window(fg_hwnd) and _get_window_class(fg_hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS":
+            if not target_pids or _get_window_pid(fg_hwnd) in target_pids:
+                return fg_hwnd
+        if pid_matched:
+            return pid_matched[0]
+        if fg_hwnd and _is_real_visible_window(fg_hwnd) and _get_window_class(fg_hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS":
             return fg_hwnd
         if fallback:
             return fallback[0]
@@ -177,35 +369,88 @@ def _find_windows_terminal_hwnd(title_hint="Jarvis"):
     return None
 
 
-def get_console_hwnd():
-    global _console_hwnd
+def _write_osc_title(title):
+    try:
+        if sys.stdout and hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+            sys.stdout.write(f"\033]0;{title}\007")
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def set_terminal_title(title="Jarvis"):
+    try:
+        if platform.system() == "Windows":
+            if _kernel32:
+                _kernel32.SetConsoleTitleW(title)
+            _write_osc_title(title)
+        else:
+            sys.stdout.write(f"\033]0;{title}\007")
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def _resolve_console_hwnd(allow_probe=False):
     if platform.system() != "Windows" or not _user32 or not _kernel32:
         return None
-    if _console_hwnd and _user32.IsWindow(_console_hwnd):
-        return _console_hwnd
     if os.environ.get("TERM_PROGRAM", "").lower() == "vscode":
         return None
     try:
-        if os.environ.get("WT_SESSION"):
-            wt_hwnd = _find_windows_terminal_hwnd("Jarvis")
-            if wt_hwnd:
-                _console_hwnd = wt_hwnd
-                return wt_hwnd
-        hwnd = _kernel32.GetConsoleWindow()
-        if hwnd and _user32.IsWindow(hwnd):
-            root = _user32.GetAncestor(hwnd, GA_ROOTOWNER)
-            target = root if root and _user32.IsWindow(root) else hwnd
-            cls = _get_window_class(target)
-            if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS") or _user32.IsWindowVisible(target):
-                _console_hwnd = target
-                return target
-        wt_hwnd = _find_windows_terminal_hwnd("Jarvis")
+        raw_hwnd = _kernel32.GetConsoleWindow()
+        if raw_hwnd and _user32.IsWindow(raw_hwnd):
+            root = _user32.GetAncestor(raw_hwnd, GA_ROOTOWNER)
+            candidate = root if (root and _user32.IsWindow(root)) else raw_hwnd
+            if _is_real_visible_window(candidate):
+                cls = _get_window_class(candidate)
+                if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                    return candidate
+
+        wt_pids = _get_ancestor_wt_pids()
+
+        if allow_probe:
+            probe_title = f"Jarvis [{os.getpid()}]"
+            try:
+                set_terminal_title(probe_title)
+                for _ in range(6):
+                    time.sleep(0.04)
+                    probed = _find_windows_terminal_hwnd(
+                        title_hint=probe_title,
+                        wt_pids=wt_pids,
+                        exact_only=True,
+                    )
+                    if probed:
+                        return probed
+            finally:
+                set_terminal_title("Jarvis")
+
+        wt_hwnd = _find_windows_terminal_hwnd(
+            title_hint="Jarvis",
+            wt_pids=wt_pids,
+            exact_only=False,
+        )
         if wt_hwnd:
-            _console_hwnd = wt_hwnd
             return wt_hwnd
     except Exception:
         return None
     return None
+
+
+def get_console_hwnd(allow_probe=False):
+    global _console_hwnd
+    if platform.system() != "Windows" or not _user32 or not _kernel32:
+        return None
+    if os.environ.get("TERM_PROGRAM", "").lower() == "vscode":
+        return None
+    if _console_hwnd and _user32.IsWindow(_console_hwnd):
+        if _hidden_to_tray or _is_real_visible_window(_console_hwnd):
+            return _console_hwnd
+        _console_hwnd = None
+
+    resolved = _resolve_console_hwnd(allow_probe=allow_probe)
+    if resolved:
+        _console_hwnd = resolved
+    return _console_hwnd
 
 
 def disable_quickedit():
@@ -228,36 +473,237 @@ def lock_console_window(cols=96, rows=28, width_px=860, height_px=540, buffer_ro
     disable_quickedit()
 
 
+def hide_console_to_tray(hwnd=None):
+    global _hidden_to_tray
+    if platform.system() != "Windows" or not _user32 or not _tray_ready:
+        return False
+    try:
+        target = hwnd or get_console_hwnd(allow_probe=False)
+        if target and _user32.IsWindow(target):
+            _hidden_to_tray = True
+            _user32.ShowWindowAsync(target, SW_HIDE)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def restore_console():
-    global _restore_grace_until
-    if platform.system() == "Windows" and _user32:
+    global _restore_grace_until, _hidden_to_tray
+    if platform.system() == "Windows" and _user32 and _kernel32:
         try:
-            hwnd = get_console_hwnd()
+            hwnd = _console_hwnd if (_console_hwnd and _user32.IsWindow(_console_hwnd)) else get_console_hwnd(allow_probe=False)
             if hwnd:
                 _restore_grace_until = time.time() + 1.2
+                _hidden_to_tray = False
                 _user32.ShowWindow(hwnd, SW_SHOW)
-                _user32.ShowWindow(hwnd, SW_RESTORE)
+                if _user32.IsIconic(hwnd):
+                    _user32.ShowWindow(hwnd, SW_RESTORE)
                 flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-                _user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
-                _user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-                _user32.BringWindowToTop(hwnd)
-                _user32.SetForegroundWindow(hwnd)
+                fg_hwnd = _user32.GetForegroundWindow()
+                fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                cur_tid = _kernel32.GetCurrentThreadId()
+                target_tid = _user32.GetWindowThreadProcessId(hwnd, None)
+                attached_fg = False
+                attached_target = False
+                if fg_tid and fg_tid != cur_tid:
+                    attached_fg = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
+                if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                    attached_target = bool(_user32.AttachThreadInput(cur_tid, target_tid, True))
+                try:
+                    _user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+                    _user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+                    _user32.BringWindowToTop(hwnd)
+                    _user32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached_target:
+                        _user32.AttachThreadInput(cur_tid, target_tid, False)
+                    if attached_fg:
+                        _user32.AttachThreadInput(cur_tid, fg_tid, False)
         except Exception:
             pass
 
 
-def set_terminal_title(title="Jarvis"):
+def _set_thread_dpi_aware():
+    if not _set_thread_dpi_ctx:
+        return
+    for ctx_val in (-4, -3):
+        try:
+            if _set_thread_dpi_ctx(ctypes.c_void_p(ctx_val)):
+                return
+        except Exception:
+            continue
+
+
+def _get_window_dpi(hwnd):
+    if _get_dpi_for_window and hwnd:
+        try:
+            dpi = int(_get_dpi_for_window(hwnd))
+            if dpi > 0:
+                return dpi
+        except Exception:
+            pass
+    return 96
+
+
+def _is_point_on_close_button(hwnd, pt):
+    if not _user32 or not hwnd:
+        return False
     try:
-        if platform.system() == "Windows":
-            ctypes.windll.kernel32.SetConsoleTitleW(title)
-            if os.environ.get("WT_SESSION"):
-                sys.stdout.write(f"\033]0;{title}\007")
-                sys.stdout.flush()
-        else:
-            sys.stdout.write(f"\033]0;{title}\007")
-            sys.stdout.flush()
+        win_rect = wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
+            return False
+        if pt.x < win_rect.left or pt.x > win_rect.right or pt.y < win_rect.top or pt.y > win_rect.bottom:
+            return False
+
+        pt_hwnd = _user32.WindowFromPoint(pt)
+        if pt_hwnd:
+            root_hwnd = _user32.GetAncestor(pt_hwnd, GA_ROOT)
+            if root_hwnd and root_hwnd != hwnd:
+                return False
+
+        lparam_val = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+        hit_result = ctypes.c_size_t(0)
+        ok = _user32.SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            0,
+            lparam_val,
+            SMTO_ABORTIFHUNG,
+            35,
+            ctypes.byref(hit_result),
+        )
+        if ok and hit_result.value == HTCLOSE:
+            return True
+
+        if _dwmapi:
+            cb_rect = wintypes.RECT()
+            hr = _dwmapi.DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_BUTTON_BOUNDS,
+                ctypes.byref(cb_rect),
+                ctypes.sizeof(cb_rect),
+            )
+            if hr == 0 and (cb_rect.right - cb_rect.left) >= 60 and (cb_rect.bottom - cb_rect.top) >= 16:
+                cb_left = win_rect.left + cb_rect.left
+                cb_top = win_rect.top + cb_rect.top
+                cb_right = win_rect.left + cb_rect.right
+                cb_bottom = win_rect.top + cb_rect.bottom
+                close_left = cb_left + ((cb_right - cb_left) * 2) // 3
+                if close_left <= pt.x <= cb_right and cb_top <= pt.y <= cb_bottom:
+                    return True
+
+        if _get_window_class(hwnd) == "CASCADIA_HOSTING_WINDOW_CLASS":
+            frame_rect = wintypes.RECT()
+            has_frame = False
+            if _dwmapi:
+                hr_f = _dwmapi.DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    ctypes.byref(frame_rect),
+                    ctypes.sizeof(frame_rect),
+                )
+                has_frame = (hr_f == 0) and (frame_rect.right > frame_rect.left)
+            if not has_frame:
+                frame_rect = win_rect
+
+            scale = _get_window_dpi(hwnd) / 96.0
+            close_w = max(40, int(round(46 * scale)))
+            close_h = max(28, int(round(38 * scale)))
+            if (frame_rect.right - frame_rect.left) >= (close_w * 4):
+                if (frame_rect.right - close_w) <= pt.x <= frame_rect.right and frame_rect.top <= pt.y <= (frame_rect.top + close_h):
+                    return True
     except Exception:
         pass
+    return False
+
+
+def _low_level_mouse_proc(nCode, wParam, lParam):
+    global _swallow_lbuttonup_until
+    try:
+        if nCode == 0 and _is_running and _tray_ready:
+            if wParam == WM_LBUTTONUP:
+                if _swallow_lbuttonup_until > 0.0:
+                    now = time.monotonic()
+                    if now <= _swallow_lbuttonup_until:
+                        _swallow_lbuttonup_until = 0.0
+                        return 1
+                    _swallow_lbuttonup_until = 0.0
+            elif wParam == WM_LBUTTONDOWN and not _hidden_to_tray:
+                target_hwnd = _console_hwnd
+                if target_hwnd and _user32.IsWindow(target_hwnd) and _user32.IsWindowVisible(target_hwnd) and not _user32.IsIconic(target_hwnd):
+                    ms = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    if _is_point_on_close_button(target_hwnd, ms.pt):
+                        _swallow_lbuttonup_until = time.monotonic() + 0.6
+                        hide_console_to_tray(target_hwnd)
+                        return 1
+    except Exception:
+        pass
+    return _user32.CallNextHookEx(_close_hook_handle, nCode, wParam, lParam)
+
+
+def _close_hook_worker():
+    global _close_hook_handle, _close_hook_proc_ref, _close_hook_thread_id
+    if not _user32 or not _kernel32:
+        return
+    _set_thread_dpi_aware()
+    tid = _kernel32.GetCurrentThreadId()
+    proc_ref = HOOKPROC(_low_level_mouse_proc)
+    handle = _user32.SetWindowsHookExW(WH_MOUSE_LL, proc_ref, None, 0)
+    if not handle:
+        logger.warning("Could not install close-button tray hook.")
+        return
+
+    with _close_hook_lock:
+        _close_hook_thread_id = tid
+        _close_hook_proc_ref = proc_ref
+        _close_hook_handle = handle
+
+    msg = wintypes.MSG()
+    try:
+        while _is_running and _tray_ready:
+            ret = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+    except Exception:
+        pass
+    finally:
+        with _close_hook_lock:
+            if _close_hook_handle:
+                try:
+                    _user32.UnhookWindowsHookEx(_close_hook_handle)
+                except Exception:
+                    pass
+                _close_hook_handle = None
+            _close_hook_proc_ref = None
+            _close_hook_thread_id = 0
+
+
+def _start_close_button_hook():
+    global _close_hook_thread
+    if platform.system() != "Windows" or not _user32:
+        return
+    with _close_hook_lock:
+        if _close_hook_thread and _close_hook_thread.is_alive():
+            return
+        _close_hook_thread = threading.Thread(target=_close_hook_worker, daemon=True)
+        _close_hook_thread.start()
+
+
+def _stop_close_button_hook():
+    global _close_hook_thread
+    if platform.system() != "Windows" or not _user32:
+        return
+    with _close_hook_lock:
+        tid = _close_hook_thread_id
+    if tid:
+        try:
+            _user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+    _close_hook_thread = None
 
 
 def render_banner(state="ONLINE", clear=True):
@@ -265,13 +711,15 @@ def render_banner(state="ONLINE", clear=True):
 
 
 def shutdown_jarvis(reason="Shutdown signal received", exit_code=0):
-    global _is_running, _shutdown_started, _tray_icon, _executor
+    global _is_running, _shutdown_started, _tray_icon, _tray_ready, _executor
     with _shutdown_lock:
         if _shutdown_started:
             return
         _shutdown_started = True
         _is_running = False
+        _tray_ready = False
 
+    _stop_close_button_hook()
     restore_console()
     terminal_ui.show_shutdown(reason)
     logger.info(f"{reason}. Initiating graceful shutdown...")
@@ -405,7 +853,7 @@ def register_shutdown_handlers():
 
 
 def start_tray_icon():
-    global _tray_icon
+    global _tray_icon, _tray_ready, _hidden_to_tray
     try:
         import pystray
         from PIL import Image
@@ -542,22 +990,38 @@ def start_tray_icon():
 
         return _build_fallback_tray_image()
 
-    image = _load_tray_icon_image()
-    _tray_icon = pystray.Icon("Jarvis", image, "Jarvis", menu)
-
     def monitor():
-        while _is_running:
+        global _hidden_to_tray
+        while _is_running and _tray_ready:
             try:
                 if _user32 and time.time() >= _restore_grace_until:
-                    target_hwnd = get_console_hwnd()
-                    if target_hwnd and _user32.IsWindowVisible(target_hwnd) and _user32.IsIconic(target_hwnd):
-                        _user32.ShowWindow(target_hwnd, SW_HIDE)
+                    if _hidden_to_tray:
+                        if _console_hwnd and _user32.IsWindow(_console_hwnd) and _user32.IsWindowVisible(_console_hwnd) and not _user32.IsIconic(_console_hwnd):
+                            _hidden_to_tray = False
+                    else:
+                        target_hwnd = get_console_hwnd(allow_probe=False)
+                        if target_hwnd and _user32.IsWindowVisible(target_hwnd) and _user32.IsIconic(target_hwnd):
+                            hide_console_to_tray(target_hwnd)
             except Exception:
                 pass
             time.sleep(0.15)
 
-    threading.Thread(target=monitor, daemon=True).start()
-    _tray_icon.run()
+    def _on_tray_setup(icon):
+        global _tray_ready
+        icon.visible = True
+        _tray_ready = True
+        threading.Thread(target=monitor, daemon=True).start()
+        _start_close_button_hook()
+
+    try:
+        image = _load_tray_icon_image()
+        _tray_icon = pystray.Icon("Jarvis", image, "Jarvis", menu)
+        _tray_icon.run(setup=_on_tray_setup)
+    except Exception as exc:
+        logger.error(f"System tray failed: {exc}")
+    finally:
+        _tray_ready = False
+        _stop_close_button_hook()
 
 
 def run_jarvis():
@@ -754,11 +1218,6 @@ def run_jarvis():
 
 
 def main() -> None:
-    set_terminal_title("Jarvis")
-    if platform.system() == "Windows" and os.environ.get("WT_SESSION"):
-        time.sleep(0.08)
-    get_console_hwnd()
-
     try:
         if handle_cli_commands():
             sys.exit(0)
@@ -774,13 +1233,16 @@ def main() -> None:
     lock_console_window()
     create_lock_file()
 
+    set_terminal_title("Jarvis")
     if platform.system() == "Windows":
+        get_console_hwnd(allow_probe=True)
         try:
             import pystray
             from PIL import Image
             threading.Thread(target=start_tray_icon, daemon=True).start()
         except ImportError:
-            pass
+            logger.warning("System tray disabled: 'pystray' or 'Pillow' is not installed. Run 'pip install pystray pillow'.")
+            terminal_ui.show_notice("System Tray", "pystray/Pillow missing — run pip install pystray pillow", level="warning")
 
     run_jarvis()
 
