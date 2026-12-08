@@ -4,13 +4,13 @@ import re
 import time
 import tempfile
 import traceback
-from typing import Dict, Optional, Tuple
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 import openai
 
 from core.logger.logger import logger
 from core.brain.Processor.Prompts import SYSTEM_PROMPT
 from core.brain.prompts import (
-    build_fast_system_prompt,
     normalize_domains,
     select_behavioral_domain,
 )
@@ -22,9 +22,21 @@ from core.ui.terminalUi import terminal_ui
 USER_NAME = os.getenv("USER_NAME", "Sir")
 FAST_MODEL = FAST_BRAIN_MODEL
 
+FAST_SEARCH_SUMMARY_PROMPT = (
+    "You are Jarvis, an ultra-fast, sharp, witty AI assistant built by Kaif Ansari (Mindly). "
+    "Answer the user's query using ONLY the provided [LIVE FACTS] and current time context. "
+    "RULES: "
+    "1. Strictly natural Hinglish/English (Roman script, NO Devanagari). "
+    "2. Start with EXACTLY ONE emotion tag (e.g., [cheerful], [calm], [focused]). "
+    "3. Keep it ultra-crisp: strictly 2-3 short, voice-friendly lines with the exact key numbers/facts. "
+    "4. No URLs, no markdown tables, no source tags, and never say you searched the web."
+)
+
 fast_client = openai.OpenAI(
     api_key=FAST_BRAIN_API_KEY,
-    base_url=FAST_BRAIN_ENDPOINT
+    base_url=FAST_BRAIN_ENDPOINT,
+    timeout=20.0,
+    max_retries=1,
 ) if FAST_BRAIN_API_KEY else None
 
 
@@ -52,29 +64,15 @@ def clean_json_string(raw_text: str) -> str:
 
 
 def build_fast_brain_context(memory_instance=None, ephemeral: dict = None, current_command: str = "") -> str:
-    context = f"[[SYSTEM CONTEXT - DO NOT REVEAL THIS TO USER]]\n"
-
-    fast_history = memory_instance.get_fast_history_context() if memory_instance else "No recent conversation."
-    context += f"[[RECENT CONVERSATION]]\n{fast_history}\n\n"
-
     if memory_instance and hasattr(memory_instance, "get_ephemeral_context"):
         ephemeral_block = memory_instance.get_ephemeral_context(
             mode="fast", current_command=current_command
         )
         if ephemeral_block:
-            context += ephemeral_block
-    elif ephemeral:
-        activity_lines = []
-        if ephemeral.get("connected_devices"):
-            activity_lines.append(f"Active Connected Phones: {', '.join(ephemeral['connected_devices'])}")
-        if ephemeral.get("last_generated_image"):
-            activity_lines.append(f"Last generated image: {ephemeral['last_generated_image']}")
-        if ephemeral.get("last_screenshot"):
-            activity_lines.append(f"Last screenshot taken: {ephemeral['last_screenshot']}")
-        if activity_lines:
-            context += "[[RECENT AGENT ACTIVITY]]\n" + "\n".join(activity_lines) + "\n"
+            return ephemeral_block.strip()
 
-    return context
+    now_str = datetime.now().strftime("%A, %d %B %Y | %I:%M %p")
+    return f"[IDENTITY] User Name: {USER_NAME}\n[RUNTIME] Time: {now_str}"
 
 
 def _build_fast_brain_tools() -> list:
@@ -89,7 +87,7 @@ def _build_fast_brain_tools() -> list:
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "A natural, contextual reply to the user confirming the action."
+                            "description": "A crisp natural reply starting with one emotion tag (e.g., '[cheerful] Chrome khol raha hoon.')."
                         },
                         "apps_to_open": {"type": "array", "items": {"type": "string"}},
                         "apps_to_close": {"type": "array", "items": {"type": "string"}},
@@ -118,13 +116,13 @@ def _build_fast_brain_tools() -> list:
             "type": "function",
             "function": {
                 "name": "quick_web_search",
-                "description": "Use this ONLY for simple, real-time facts like current weather, sports scores, stock prices, or breaking news headlines.",
+                "description": "Use this ONLY for simple, real-time facts like current weather, live sports scores, stock/crypto prices, or breaking news headlines.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "A quick acknowledgment (e.g., 'Checking the weather now...', 'One moment, checking live score...')."
+                            "description": "A short acknowledgment (e.g., '[focused] Ek second, Mumbai ka weather check kar raha hoon...')."
                         },
                         "query": {
                             "type": "string",
@@ -145,7 +143,7 @@ def _build_fast_brain_tools() -> list:
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "A brief one-line acknowledgment shown to the user before handoff (e.g., 'Bhai, ye task thoda deep hai, main apne Agentic Brain ko de raha hoon...')."
+                            "description": "A brief one-line acknowledgment starting with one emotion tag (e.g., '[focused] Bhai, ye task deep hai, Agentic Brain ko handoff kar raha hoon...')."
                         },
                         "reason": {
                             "type": "string",
@@ -159,7 +157,7 @@ def _build_fast_brain_tools() -> list:
     ]
 
 
-def _stream_completion(completion) -> Tuple[str, Dict[int, Dict[str, str]]]:
+def _stream_completion(completion, is_remote_silent: bool = False) -> Tuple[str, Dict[int, Dict[str, str]]]:
     buffer = ""
     tool_calls_map: Dict[int, Dict[str, str]] = {}
     last_ui_update = time.time()
@@ -172,10 +170,11 @@ def _stream_completion(completion) -> Tuple[str, Dict[int, Dict[str, str]]]:
 
         if delta.content:
             buffer += delta.content
-            now = time.time()
-            if (now - last_ui_update) >= 0.08 or len(buffer) < 15:
-                update_typing_status("typing", buffer)
-                last_ui_update = now
+            if not is_remote_silent:
+                now = time.time()
+                if (now - last_ui_update) >= 0.08 or len(buffer) < 15:
+                    update_typing_status("typing", buffer)
+                    last_ui_update = now
 
         if delta.tool_calls:
             for tc in delta.tool_calls:
@@ -191,20 +190,47 @@ def _stream_completion(completion) -> Tuple[str, Dict[int, Dict[str, str]]]:
     return buffer, tool_calls_map
 
 
-def _handle_system_controller(tool_args_str: str, result: dict) -> Optional[str]:
+def _merge_unique_list(target: list, additions: list) -> None:
+    existing = set(target)
+    for item in additions:
+        val = str(item or "").strip()
+        if val and val not in existing:
+            target.append(val)
+            existing.add(val)
+
+
+def _handle_system_controller(tool_args_str: str, result: dict) -> Tuple[Optional[str], bool]:
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
         logger.error(f"❌ Failed to parse system_controller arguments: {e}\n{traceback.format_exc()}")
-        return None
+        return None, False
 
-    result["apps_to_open"] = args.get("apps_to_open", []) or []
-    result["apps_to_close"] = args.get("apps_to_close", []) or []
-    result["urls_to_open"] = args.get("urls_to_open", []) or []
-    result["youtube_play"] = args.get("youtube_play", "") or ""
-    result["volume"] = args.get("volume", {}) or {}
-    result["brightness"] = args.get("brightness", {}) or {}
-    result["system_action"] = args.get("system_action", "") or ""
+    if not isinstance(args, dict):
+        return None, False
+
+    open_apps = args.get("apps_to_open") or []
+    close_apps = args.get("apps_to_close") or []
+    urls = args.get("urls_to_open") or []
+    yt_play = str(args.get("youtube_play") or "").strip()
+    vol = args.get("volume") or {}
+    bright = args.get("brightness") or {}
+    sys_act = str(args.get("system_action") or "").strip()
+
+    if isinstance(open_apps, list) and open_apps:
+        _merge_unique_list(result["apps_to_open"], open_apps)
+    if isinstance(close_apps, list) and close_apps:
+        _merge_unique_list(result["apps_to_close"], close_apps)
+    if isinstance(urls, list) and urls:
+        _merge_unique_list(result["urls_to_open"], urls)
+    if yt_play:
+        result["youtube_play"] = yt_play
+    if isinstance(vol, dict) and vol:
+        result["volume"] = vol
+    if isinstance(bright, dict) and bright:
+        result["brightness"] = bright
+    if sys_act:
+        result["system_action"] = sys_act
 
     logger.info(
         f"✅ system_controller parsed | "
@@ -214,73 +240,107 @@ def _handle_system_controller(tool_args_str: str, result: dict) -> Optional[str]
     )
 
     sys_parts = []
-    if result["apps_to_open"]:
-        sys_parts.append(f"open {', '.join(result['apps_to_open'])}")
-    if result["apps_to_close"]:
-        sys_parts.append(f"close {', '.join(result['apps_to_close'])}")
-    if result["urls_to_open"]:
-        sys_parts.append(f"urls {', '.join(result['urls_to_open'])}")
-    if result["youtube_play"]:
-        sys_parts.append(f"youtube: {result['youtube_play']}")
-    if result["volume"]:
-        sys_parts.append(f"volume {result['volume'].get('action', '')} {result['volume'].get('value', '')}".strip())
-    if result["brightness"]:
-        sys_parts.append(f"brightness {result['brightness'].get('action', '')} {result['brightness'].get('value', '')}".strip())
-    if result["system_action"]:
-        sys_parts.append(result["system_action"])
+    if open_apps:
+        sys_parts.append(f"open {', '.join(str(x) for x in open_apps)}")
+    if close_apps:
+        sys_parts.append(f"close {', '.join(str(x) for x in close_apps)}")
+    if urls:
+        sys_parts.append(f"urls {', '.join(str(x) for x in urls)}")
+    if yt_play:
+        sys_parts.append(f"youtube: {yt_play}")
+    if isinstance(vol, dict) and vol:
+        sys_parts.append(f"volume {vol.get('action', '')} {vol.get('value', '')}".strip())
+    if isinstance(bright, dict) and bright:
+        sys_parts.append(f"brightness {bright.get('action', '')} {bright.get('value', '')}".strip())
+    if sys_act:
+        sys_parts.append(sys_act)
     terminal_ui.show_tool_event("system_controller", " · ".join(sys_parts) or "executed", status="ok")
 
-    agent_reply = (args.get("agent_reply") or "").strip()
-    return agent_reply if agent_reply else None
+    agent_reply = str(args.get("agent_reply") or "").strip()
+    return (agent_reply if agent_reply else None), (sys_act == "screenshot")
 
 
-def _handle_quick_web_search(tool_args_str: str, raw_command: str) -> str:
+def _handle_quick_web_search(
+    tool_args_str: str,
+    raw_command: str,
+    runtime_context: str = "",
+    recent_messages: Optional[List[Dict[str, str]]] = None,
+    reply_prefix: str = "",
+    is_remote_silent: bool = False,
+) -> str:
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
         logger.error(f"❌ Failed to parse quick_web_search arguments: {e}\n{traceback.format_exc()}")
-        return "[sad] Sorry sir, search request parse nahi ho payi."
+        return "[sad] Sorry bhai, search request parse nahi ho payi."
 
-    query = (args.get("query") or "").strip()
-    agent_reply = (args.get("agent_reply") or "One second, checking...").strip()
+    query = str(args.get("query") or "").strip()
+    agent_reply = str(args.get("agent_reply") or "[focused] Ek second, check kar raha hoon...").strip()
 
     if not query:
         logger.warning("⚠️ quick_web_search invoked with empty query")
-        return "[sad] Sorry sir, search query empty tha."
+        return "[sad] Sorry bhai, search query empty tha."
 
     logger.info(f"🔍 Quick web search initiated | query='{query}'")
     terminal_ui.show_tool_event("quick_web_search", query, status="running")
-    update_typing_status("typing", agent_reply)
+
+    if not is_remote_silent:
+        ack_display = f"{reply_prefix}\n\n{agent_reply}" if reply_prefix else agent_reply
+        update_typing_status("typing", ack_display)
 
     try:
         from tools.SearchTools.WebSearch import quick_snippet_search
         search_data = quick_snippet_search(query, max_results=2)
-        logger.info(f"✅ Snippets fetched | chars={len(str(search_data))}")
-        terminal_ui.show_tool_event("quick_web_search", query, status="ok")
     except Exception as e:
         logger.error(f"❌ Quick web search failed: {e}\n{traceback.format_exc()}")
         terminal_ui.show_tool_event("quick_web_search", query, status="error")
-        return "[sad] Sorry sir, abhi real-time data check karne me dikkat aa rahi hai."
+        return "[sad] Sorry bhai, abhi live data fetch karne mein dikkat aa rahi hai."
+
+    search_text = str(search_data or "").strip()
+    if (
+        not search_text
+        or search_text.startswith("Observation: Error")
+        or "ACTION_REQUIRED:" in search_text
+    ):
+        logger.warning(f"⚠️ Quick web search returned error payload: {search_text[:160]}")
+        terminal_ui.show_tool_event("quick_web_search", query, status="error")
+        if "TAVILY_API_KEY" in search_text:
+            return "[sad] Bhai, TAVILY_API_KEY missing hai .env mein. https://tavily.com se free key add karke Jarvis restart karo."
+        return "[sad] Sorry bhai, abhi live search response nahi aaya. Thodi der baad try karo."
+
+    if search_text.startswith("Observation: Info"):
+        terminal_ui.show_tool_event("quick_web_search", query, status="ok")
+        return "[calm] Bhai, is query ke liye koi fresh live result nahi mila. Thoda specific pooch lo."
+
+    logger.info(f"✅ Snippets fetched | chars={len(search_text)}")
+    terminal_ui.show_tool_event("quick_web_search", query, status="ok")
+
+    summary_messages = [{"role": "system", "content": FAST_SEARCH_SUMMARY_PROMPT}]
+    if recent_messages:
+        mini_history = list(recent_messages[-4:])
+        while mini_history and mini_history[0].get("role") != "user":
+            mini_history.pop(0)
+        while mini_history and mini_history[-1].get("role") != "assistant":
+            mini_history.pop()
+        summary_messages.extend(mini_history)
+
+    context_part = f"{runtime_context}\n\n" if runtime_context else ""
+    summary_messages.append({
+        "role": "user",
+        "content": f"{context_part}[USER QUERY]\n{raw_command}\n\n[LIVE FACTS]\n{search_text}"
+    })
 
     try:
         final_completion = fast_client.chat.completions.create(
             model=FAST_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are Jarvis. Provide a clear, natural Hinglish/English response using Markdown based ONLY on the user's query and the provided search snippets. DO NOT leak any metadata, tags, or mention that you searched."
-                },
-                {
-                    "role": "user",
-                    "content": f"User Query: {raw_command}\n\nSearch Snippets to use:\n{search_data}"
-                }
-            ],
-            temperature=0.2,
-            stream=True
+            messages=summary_messages,
+            temperature=0.25,
+            max_tokens=220,
+            stream=True,
         )
     except Exception as e:
         logger.error(f"❌ Quick search final completion failed: {e}\n{traceback.format_exc()}")
-        return "[sad] Sorry sir, search result summarize nahi ho paya."
+        return "[sad] Sorry bhai, search result summarize nahi ho paya."
 
     final_answer = ""
     last_ui_update = time.time()
@@ -290,10 +350,12 @@ def _handle_quick_web_search(tool_args_str: str, raw_command: str) -> str:
         delta = chunk.choices[0].delta
         if delta.content:
             final_answer += delta.content
-            now = time.time()
-            if (now - last_ui_update) >= 0.08 or len(final_answer) < 15:
-                update_typing_status("typing", final_answer)
-                last_ui_update = now
+            if not is_remote_silent:
+                now = time.time()
+                if (now - last_ui_update) >= 0.08 or len(final_answer) < 15:
+                    display_text = f"{reply_prefix}\n\n{final_answer}" if reply_prefix else final_answer
+                    update_typing_status("typing", display_text)
+                    last_ui_update = now
 
     logger.info(f"✅ Quick web search completed | query='{query}' | answer_chars={len(final_answer)}")
     return final_answer.strip()
@@ -306,17 +368,24 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
         logger.error(f"❌ Failed to parse escalate_to_agentic arguments: {e}\n{traceback.format_exc()}")
         args = {}
 
-    agent_reply = (args.get("agent_reply") or "").strip()
-    reason = (args.get("reason") or "").strip()
+    agent_reply = str(args.get("agent_reply") or "").strip()
+    reason = str(args.get("reason") or "").strip()
 
     if not agent_reply:
-        agent_reply = "Bhai, ye task thoda complex hai, main apne Agentic Brain ko handoff kar raha hoon..."
+        agent_reply = "[focused] Bhai, ye task thoda deep hai, Agentic Brain ko handoff kar raha hoon..."
 
-    logger.info(f"🔀 Escalation triggered | reason: {reason or 'unspecified'} | command: '{raw_command[:80]}'")
+    is_silent = False
+    if memory_instance:
+        if hasattr(memory_instance, "consume_silent_flag"):
+            is_silent = memory_instance.consume_silent_flag()
+        elif hasattr(memory_instance, "ephemeral") and isinstance(memory_instance.ephemeral, dict):
+            is_silent = bool(memory_instance.ephemeral.pop("force_silent_agentic", False))
+
+    logger.info(f"🔀 Escalation triggered | silent={is_silent} | reason: {reason or 'unspecified'} | command: '{raw_command[:80]}'")
     terminal_ui.show_tool_event("escalate_to_agentic", reason or "handing off to Agentic Brain", status="escalate")
 
-    update_typing_status("typing", agent_reply)
-    time.sleep(0.4)
+    if not is_silent:
+        update_typing_status("typing", agent_reply)
 
     try:
         if memory_instance and hasattr(memory_instance, "ephemeral"):
@@ -330,21 +399,23 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
             raw_command=raw_command,
             context="",
             memory_instance=memory_instance,
-            silent=False,
+            silent=is_silent,
         )
         if isinstance(agentic_result, dict):
             logger.info(f"✅ Escalation complete | agentic_response_chars={len(str(agentic_result.get('response', '')))}")
             return agentic_result
         logger.warning("⚠️ Agentic returned non-dict result during escalation. Falling back to error message.")
-        err_msg = "Bhai, Agentic Brain se response nahi mila. Command dubara bol ya thodi der baad try karo."
-        update_typing_status("completed", err_msg)
+        err_msg = "[sad] Bhai, Agentic Brain se response nahi mila. Command dubara try karo."
+        if not is_silent:
+            update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high")
     except Exception as e:
         logger.error(f"❌ Escalation to Agentic failed: {e}\n{traceback.format_exc()}")
-        err_msg = "Bhai, Agentic Brain se connect nahi ho paya. Internet check karo ya thodi der baad try karo."
-        update_typing_status("completed", err_msg)
+        err_msg = "[sad] Bhai, Agentic Brain se connect nahi ho paya. Internet check karo ya thodi der baad try karo."
+        if not is_silent:
+            update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high")
@@ -395,11 +466,13 @@ def _build_proactive_reveal_block(reveal_items: list) -> str:
 
 def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, any]]:
     start_ts = time.perf_counter()
+    is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
 
     if isinstance(ephemeral, dict) and ephemeral.pop("proactive_declined", False):
         decline_msg = "[calm] Theek hai bhai, jab sunna ho bata dena."
-        launch_popup()
-        update_typing_status("completed", decline_msg)
+        if not is_remote_silent:
+            launch_popup()
+            update_typing_status("completed", decline_msg)
         terminal_ui.show_response(
             decline_msg,
             brain="FAST",
@@ -411,9 +484,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
     if not fast_client:
         logger.error("❌ Fast Brain client not initialized. Check FAST_BRAIN_API_KEY.")
-        err_msg = "Bhai, FAST_BRAIN_API_KEY missing hai .env mein. ACTION_REQUIRED: Add FAST_BRAIN_API_KEY to .env file and restart Jarvis. Get a key from your provider dashboard."
+        err_msg = "[sad] Bhai, FAST_BRAIN_API_KEY missing hai .env mein. ACTION_REQUIRED: Add FAST_BRAIN_API_KEY to .env file and restart Jarvis."
         terminal_ui.show_notice("FastBrain", "FAST_BRAIN_API_KEY missing in .env", level="error")
-        update_typing_status("completed", err_msg)
+        if not is_remote_silent:
+            update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high")
@@ -430,38 +504,36 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
         is_proactive_reveal = isinstance(reveal_items, list) and len(reveal_items) > 0
 
-        system_context = build_fast_brain_context(
+        runtime_context = build_fast_brain_context(
             memory_instance, ephemeral, current_command=raw_command
         )
+
+        recent_messages: List[Dict[str, str]] = []
+        if memory_instance and hasattr(memory_instance, "get_fast_messages"):
+            recent_messages = memory_instance.get_fast_messages(
+                max_turns=6, max_chars=350, exclude_command=raw_command
+            )
+
+        user_block_parts = []
+        if runtime_context:
+            user_block_parts.append(runtime_context)
         if is_proactive_reveal:
-            system_context = f"{system_context}\n\n{_build_proactive_reveal_block(reveal_items)}"
+            user_block_parts.append(_build_proactive_reveal_block(reveal_items))
+        user_block_parts.append(f"[USER MESSAGE]\n{raw_command}")
+
+        messages: List[Dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT.strip()}]
+        messages.extend(recent_messages)
+        messages.append({"role": "user", "content": "\n\n".join(user_block_parts)})
 
         tools = _build_fast_brain_tools()
 
-        launch_popup()
-        time.sleep(0.12)
-        update_typing_status("typing", "...")
+        if not is_remote_silent:
+            launch_popup()
+            update_typing_status("typing", "...")
 
-        active_domains = (
-            ephemeral.get("active_domains")
-            if isinstance(ephemeral, dict)
-            else None
+        logger.info(
+            f"📤 Sending to Fast Brain | model={FAST_MODEL} | history_turns={len(recent_messages)} | proactive_reveal={is_proactive_reveal}"
         )
-        if isinstance(active_domains, list):
-            filtered = [d for d in active_domains if d == "creator_identity"]
-            active_domains = filtered if filtered else ["general_none"]
-        dynamic_fast_prompt = build_fast_system_prompt(
-            base_system_prompt=SYSTEM_PROMPT,
-            domains=active_domains,
-            raw_command=raw_command,
-        )
-
-        messages = [
-            {"role": "system", "content": f"{dynamic_fast_prompt}\n\n{system_context}"},
-            {"role": "user", "content": raw_command}
-        ]
-
-        logger.info(f"📤 Sending to Fast Brain | model={FAST_MODEL} | proactive_reveal={is_proactive_reveal}")
 
         if is_proactive_reveal:
             completion = fast_client.chat.completions.create(
@@ -474,55 +546,47 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             completion = fast_client.chat.completions.create(
                 model=FAST_MODEL,
                 messages=messages,
-                temperature=0.2,
+                temperature=0.45,
                 tools=tools,
                 tool_choice="auto",
                 parallel_tool_calls=True,
                 stream=True,
             )
 
-        final_text, tool_calls_map = _stream_completion(completion)
+        final_text, tool_calls_map = _stream_completion(completion, is_remote_silent=is_remote_silent)
 
         has_tool_calls = bool(tool_calls_map)
         logger.info(
             f"📥 Fast Brain stream complete | text_chars={len(final_text)} | tool_calls={len(tool_calls_map)}"
         )
 
-        escalation_call = None
-        for idx in sorted(tool_calls_map.keys()):
-            tc = tool_calls_map[idx]
+        ordered_calls = [tool_calls_map[idx] for idx in sorted(tool_calls_map.keys())]
+
+        for tc in ordered_calls:
             if tc.get("name", "").strip() == "escalate_to_agentic":
-                escalation_call = tc
-                break
+                logger.info("🔀 Escalation tool detected — handing off to Agentic Brain.")
+                escalate_args_str = (tc.get("arguments") or "").strip() or "{}"
+                return _handle_escalate_to_agentic(escalate_args_str, raw_command, memory_instance)
 
-        if escalation_call is not None:
-            logger.info("🔀 Escalation tool detected — bypassing normal Fast Brain flow and handing off to Agentic Brain.")
-            escalate_args_str = (escalation_call.get("arguments") or "").strip()
-            if not escalate_args_str:
-                escalate_args_str = "{}"
-            return _handle_escalate_to_agentic(escalate_args_str, raw_command, memory_instance)
-
-        response_parts = []
+        response_parts: List[str] = []
 
         if has_tool_calls:
-            for idx in sorted(tool_calls_map.keys()):
-                tool_call = tool_calls_map[idx]
+            sys_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "system_controller"]
+            other_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() != "system_controller"]
+
+            for idx, tool_call in enumerate(sys_calls + other_calls, 1):
                 tool_name = tool_call.get("name", "").strip()
-                tool_args_str = (tool_call.get("arguments") or "").strip()
+                tool_args_str = (tool_call.get("arguments") or "").strip() or "{}"
 
                 if not tool_name:
-                    logger.warning(f"⚠️ Empty tool name at index {idx}, skipping")
+                    logger.warning(f"⚠️ Empty tool name at position {idx}, skipping")
                     continue
 
-                if not tool_args_str:
-                    logger.warning(f"⚠️ Tool '{tool_name}' invoked with empty arguments, defaulting to {{}}")
-                    tool_args_str = "{}"
-
-                logger.info(f"🛠️ Executing tool call [{idx + 1}/{len(tool_calls_map)}]: {tool_name}")
+                logger.info(f"🛠️ Executing tool call [{idx}/{len(ordered_calls)}]: {tool_name}")
 
                 if tool_name == "system_controller":
-                    agent_reply = _handle_system_controller(tool_args_str, result)
-                    if result.get("system_action") == "screenshot":
+                    agent_reply, is_screenshot = _handle_system_controller(tool_args_str, result)
+                    if is_screenshot:
                         shot_name = f"jarvis_screenshot_{int(time.time())}.png"
                         shot_full_path = os.path.join(tempfile.gettempdir(), shot_name)
                         result["screenshot_filename"] = shot_name
@@ -534,7 +598,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         response_parts.append(agent_reply)
 
                 elif tool_name == "quick_web_search":
-                    search_response = _handle_quick_web_search(tool_args_str, raw_command)
+                    prefix = "\n\n".join(response_parts)
+                    search_response = _handle_quick_web_search(
+                        tool_args_str=tool_args_str,
+                        raw_command=raw_command,
+                        runtime_context=runtime_context,
+                        recent_messages=recent_messages,
+                        reply_prefix=prefix,
+                        is_remote_silent=is_remote_silent,
+                    )
                     if search_response:
                         response_parts.append(search_response)
 
@@ -546,7 +618,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         if response_parts:
             result["response"] = "\n\n".join(response_parts)
         elif has_tool_calls:
-            result["response"] = final_text_stripped or "Processing your request."
+            result["response"] = final_text_stripped or "[calm] Done bhai."
         else:
             result["response"] = final_text_stripped
 
@@ -600,16 +672,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             f"urls={len(result['urls_to_open'])} sys='{result['system_action']}'"
         )
 
-        update_typing_status("completed", result["response"])
+        if not is_remote_silent:
+            update_typing_status("completed", result["response"])
         send_telegram_update(final_response=result["response"])
         clear_telegram_context()
         return result
 
     except Exception as e:
         logger.error(f"❌ Fast Brain fatal error: {e}\n{traceback.format_exc()}")
-        err_msg = "Bhai, Fast Brain me kuch gadbad ho gayi. Please try again."
+        err_msg = "[sad] Bhai, Fast Brain mein kuch gadbad ho gayi. Please dubara try karo."
         terminal_ui.show_notice("FastBrain", str(e)[:140], level="error")
-        update_typing_status("completed", err_msg)
+        if not is_remote_silent:
+            update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
-        return None
+        return make_result(err_msg, priority="high")

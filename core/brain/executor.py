@@ -220,7 +220,8 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
                     shot_filename = result.get('screenshot_filename') or f"jarvis_screenshot_{int(time.time())}.png"
                     msg = SystemController.capture_screenshot(filename=shot_filename, save_dir=temp_dir)
                     log_action(f"📸 {msg}")
-                    executor.submit(speak, "Screenshot save ho gaya sir.")
+                    if not response_text:
+                        executor.submit(speak, "Screenshot save ho gaya sir.")
                 elif action in ['lock', 'sleep']:
                     time.sleep(0.8)
                     if action == 'lock':

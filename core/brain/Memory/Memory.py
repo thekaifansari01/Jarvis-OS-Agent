@@ -681,6 +681,31 @@ class ContextMemory:
         return ""
 
     def get_ephemeral_context(self, mode: str = "agentic", current_command: str = "") -> str:
+        user_name = os.getenv("USER_NAME", "Sir")
+        now = datetime.now()
+        time_str = now.strftime("%A, %d %B %Y | %I:%M %p")
+
+        if mode == "fast":
+            with self._lock:
+                self._prune_pending_proactive_items_locked()
+                unrevealed_items = [
+                    dict(item) for item in self._pending_proactive_items
+                    if not item.get("revealed", False)
+                ]
+            blocks = [
+                f"[IDENTITY] User Name: {user_name}",
+                f"[RUNTIME] Time: {time_str}",
+            ]
+            if unrevealed_items:
+                inbox_summary = ", ".join(
+                    f"{it.get('sender', 'Unknown')} ({it.get('source', 'Message')})"
+                    for it in unrevealed_items[-5:]
+                )
+                blocks.append(
+                    f"[PENDING_PROACTIVE_INBOX] {len(unrevealed_items)} unread alert(s): {inbox_summary}"
+                )
+            return "\n".join(blocks)
+
         with self._lock:
             self._prune_expired_ephemeral()
             self.sync_connected_devices()
@@ -693,10 +718,6 @@ class ContextMemory:
             confirm_mode = self.ephemeral.get("confirmation_mode", "")
             last_teaser = self.ephemeral.get("last_proactive_teaser", "")
             pending_data = self.ephemeral.get("pending_task_data") or {}
-            unrevealed_items = [
-                dict(item) for item in self._pending_proactive_items
-                if not item.get("revealed", False)
-            ]
             current_mode = self.current_mode
 
         sys_info = self._gather_system_info()
@@ -719,9 +740,6 @@ class ContextMemory:
 
         ltm_block = self._get_ltm_facts_block()
 
-        user_name = os.getenv("USER_NAME", "Sir")
-        now = datetime.now()
-        time_str = now.strftime("%A, %d %B %Y | %I:%M %p")
         tz_str = sys_info.get("timezone", "Unknown")
         os_line = f"{sys_info.get('os_name', 'Unknown')} {sys_info.get('os_release', '')}".strip()
         phones_str = ", ".join(str(d) for d in devices) if devices else "None"
@@ -734,28 +752,6 @@ class ContextMemory:
                 confirm_str = pending_summary or "Active — awaiting user reply"
         else:
             confirm_str = "None"
-
-        if mode == "fast":
-            blocks = []
-            blocks.append(
-                f"[IDENTITY] User Name: {user_name} | Device: {sys_info.get('hostname', 'Unknown')}"
-            )
-            blocks.append(f"[SYSTEM_ENVIRONMENT] OS: {os_line}")
-            blocks.append(f"[NETWORK] WiFi: {wifi_ssid} | Phones: {phones_str}")
-            blocks.append(f"[RUNTIME] Time: {time_str} | Mode: {current_mode}")
-            if unrevealed_items:
-                inbox_summary = ", ".join(
-                    f"{it.get('sender', 'Unknown')} ({it.get('source', 'Message')})"
-                    for it in unrevealed_items[-5:]
-                )
-                blocks.append(
-                    f"[PENDING_PROACTIVE_INBOX] {len(unrevealed_items)} unread alert(s): {inbox_summary}"
-                )
-            if beh_block:
-                blocks.append(f"[BEHAVIORAL_PATTERNS]\n{beh_block}")
-            if ltm_block:
-                blocks.append(ltm_block)
-            return "\n\n".join(blocks) + "\n"
 
         blocks = []
         blocks.append(
@@ -1774,6 +1770,66 @@ Return STRICT JSON:
         except Exception as e:
             logger.error(f"Context retrieval error: {e}")
             return "Error retrieving history."
+
+    def get_fast_messages(self, max_turns: int = 6, max_chars: int = 350, exclude_command: str = ""):
+        with self._lock:
+            if not self.master_history:
+                return []
+            recent_entries = list(self.master_history[-(max_turns * 3):])
+
+        try:
+            exclude_clean = (exclude_command or "").strip()
+            if recent_entries and exclude_clean:
+                last = recent_entries[-1]
+                if (
+                    str(last.get("role", "")).upper() == "USER"
+                    and str(last.get("message", "")).strip() == exclude_clean
+                ):
+                    recent_entries = recent_entries[:-1]
+
+            normalized = []
+            for entry in recent_entries:
+                raw_role = str(entry.get("role", "")).upper()
+                text = str(entry.get("message", "")).strip()
+                if not text:
+                    continue
+
+                if raw_role == "USER":
+                    role = "user"
+                elif raw_role == "JARVIS":
+                    role = "assistant"
+                elif raw_role == "PROACTIVE_REVEALED":
+                    role = "assistant"
+                    text = f"[Revealed Alert] {text}"
+                else:
+                    continue
+
+                if len(text) > max_chars:
+                    text = text[:max_chars].rstrip() + "..."
+
+                if normalized and normalized[-1]["role"] == role:
+                    merged = normalized[-1]["content"] + "\n" + text
+                    if len(merged) > max_chars * 2:
+                        merged = merged[-(max_chars * 2):]
+                    normalized[-1]["content"] = merged
+                else:
+                    normalized.append({"role": role, "content": text})
+
+            while normalized and normalized[0]["role"] != "user":
+                normalized.pop(0)
+
+            while normalized and normalized[-1]["role"] != "assistant":
+                normalized.pop()
+
+            if len(normalized) > max_turns:
+                normalized = normalized[-max_turns:]
+                while normalized and normalized[0]["role"] != "user":
+                    normalized.pop(0)
+
+            return normalized
+        except Exception as e:
+            logger.error(f"Fast messages retrieval error: {e}")
+            return []
 
     def get_agentic_fast_context(self):
         with self._lock:
