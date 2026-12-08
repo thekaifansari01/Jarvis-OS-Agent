@@ -225,6 +225,8 @@ class AgentPanel(QWidget):
         self._raw_attachment_text = ""
         self._current_thought_text = ""
         self._pending_thought_text = None
+        self._last_raw_action = ""
+        self._session_thought_floor = 0
 
         self._last_sync_width = -1
         self._last_sync_text = None
@@ -271,7 +273,7 @@ class AgentPanel(QWidget):
 
         self.target_geometry = None
         self.resize_anim = QPropertyAnimation(self, b"anim_geometry")
-        self.resize_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.resize_anim.setEasingCurve(QEasingCurve.OutQuart)
         self.resize_anim.setDuration(MOTION["resize_anim_ms"])
 
         self.show_anim_group = QParallelAnimationGroup(self)
@@ -818,6 +820,7 @@ class AgentPanel(QWidget):
         in_confirm = self.awaiting_confirmation and self.preview_card.isVisible()
         base_offset = self._CHROME_BASE_H + self._LAYOUT_SPACING
         height_offset = base_offset + (self._LAYOUT_SPACING if has_extra_card else 0)
+        min_viewer_h = max(28, self.MIN_HEIGHT - base_offset)
 
         if not self._current_thought_text.strip():
             if has_extra_card:
@@ -827,7 +830,9 @@ class AgentPanel(QWidget):
             self.thought_viewer.show()
             if self._user_resized and not in_confirm:
                 return max(28, self.user_height - height_offset)
-            return max(28, self.MIN_HEIGHT - base_offset)
+            floor_cap = max(88, self.user_height - base_offset)
+            floor_h = min(self._session_thought_floor, floor_cap) if self.current_step > 0 else 0
+            return max(min_viewer_h, floor_h)
 
         if in_confirm:
             max_h = 88
@@ -851,13 +856,16 @@ class AgentPanel(QWidget):
                 and self._last_sync_width == for_width
                 and (len(self._current_thought_text) >= self._last_sync_text_len - 100
                      or len(self._current_thought_text) >= 1800)):
+            if self.current_step > 0:
+                self._session_thought_floor = max(self._session_thought_floor, max_h)
             return max_h
 
         if (self._last_sync_width == for_width
                 and self._last_sync_text == self._current_thought_text
                 and not in_confirm
                 and self._last_sync_height > 0):
-            return self._last_sync_height
+            floor_h = min(self._session_thought_floor, max_h) if self.current_step > 0 else 0
+            return max(self._last_sync_height, floor_h)
 
         avail_w = max(200, for_width - 96)
         doc = self.thought_viewer.document()
@@ -866,12 +874,17 @@ class AgentPanel(QWidget):
                 doc.setTextWidth(avail_w)
         doc_h = int(math.ceil(doc.size().height())) + 4
 
+        base_min_h = 28 if in_confirm else min_viewer_h
         if doc_h >= max_h:
             self._viewer_at_max_height = True
             clamped_h = max_h
         else:
             self._viewer_at_max_height = False
-            clamped_h = max(28, doc_h)
+            clamped_h = max(base_min_h, doc_h)
+
+        if not in_confirm and self.current_step > 0:
+            self._session_thought_floor = max(self._session_thought_floor, clamped_h)
+            clamped_h = max(clamped_h, min(self._session_thought_floor, max_h))
 
         self._last_sync_width = for_width
         self._last_sync_text = self._current_thought_text
@@ -927,10 +940,6 @@ class AgentPanel(QWidget):
             if "top" in self.resize_edge:
                 y = start.bottom() - h + 1
             self.user_width = w
-            self.user_height = max(
-                self.MIN_HEIGHT,
-                h - preview_h - (sp + thought_h if thought_h > 0 else 0) - self._CHROME_BASE_H,
-            )
         else:
             extra_h = self.get_extra_cards_height(w)
 
@@ -1006,6 +1015,7 @@ class AgentPanel(QWidget):
         self.user_width = self.DEFAULT_WIDTH
         self.user_height = self.DEFAULT_HEIGHT
         self._user_resized = False
+        self._session_thought_floor = 0
         self._invalidate_height_cache()
         new_geom = self.calculate_target_geometry()
         self.target_geometry = new_geom
@@ -1249,6 +1259,8 @@ class AgentPanel(QWidget):
 
     def reset_island_style(self):
         self.current_action_type = "idle"
+        self._last_raw_action = ""
+        self._session_thought_floor = 0
         idle_tri = get_tri_colors("idle")
         self.target_tri = [list(col) for col in idle_tri]
         self.target_rgb = list(idle_tri[0])
@@ -1319,6 +1331,9 @@ class AgentPanel(QWidget):
             return
 
         self.hide_timer.stop()
+        if self.thought_render_timer.isActive():
+            self.thought_render_timer.stop()
+        self._pending_thought_text = None
         self.last_status = None
         self.awaiting_confirmation = True
         self.active_confirm_id = data.get("request_id", "")
@@ -1525,29 +1540,30 @@ class AgentPanel(QWidget):
         new_geometry = self.calculate_target_geometry()
         is_fading_in = self.show_anim_group.state() == QPropertyAnimation.Running
 
-        if is_fading_in and new_geometry != self.target_geometry:
-            self.show_anim_group.stop()
-            is_fading_in = False
+        if is_fading_in:
+            if self.target_geometry != new_geometry:
+                self.target_geometry = new_geometry
+                self._show_geom_anim.setEndValue(new_geometry)
+            return
 
         if (self.isVisible()
-                and not is_fading_in
                 and self.windowOpacity() >= 1.0
                 and new_geometry == self.geometry()):
             return
 
-        if not self.isVisible() or (self.windowOpacity() < 1.0 and not is_fading_in):
+        if not self.isVisible() or self.windowOpacity() < 1.0:
             if self.resize_anim.state() == QPropertyAnimation.Running:
                 self.resize_anim.stop()
 
             self.target_geometry = new_geometry
 
-            start_geom = QRect(
-                new_geometry.x(),
-                new_geometry.y() - 24,
-                new_geometry.width(),
-                new_geometry.height(),
-            )
             if not self.isVisible():
+                start_geom = QRect(
+                    new_geometry.x(),
+                    new_geometry.y() - 24,
+                    new_geometry.width(),
+                    new_geometry.height(),
+                )
                 self.setGeometry(start_geom)
                 self.setWindowOpacity(0.0)
             else:
@@ -1562,16 +1578,26 @@ class AgentPanel(QWidget):
             self._show_geom_anim.setEndValue(new_geometry)
             self.show_anim_group.start()
         else:
-            if self.target_geometry != new_geometry and not is_fading_in:
+            if self.target_geometry != new_geometry:
                 curr_geom = self.geometry()
-                if (curr_geom.x() == new_geometry.x()
+                anim_running = self.resize_anim.state() == QPropertyAnimation.Running
+
+                if (anim_running
+                        and self.target_geometry is not None
+                        and self.target_geometry.x() == new_geometry.x()
+                        and self.target_geometry.y() == new_geometry.y()
+                        and self.target_geometry.width() == new_geometry.width()
+                        and abs(self.target_geometry.height() - new_geometry.height()) <= 4):
+                    return
+
+                if (not anim_running
+                        and curr_geom.x() == new_geometry.x()
                         and curr_geom.y() == new_geometry.y()
                         and curr_geom.width() == new_geometry.width()
-                        and abs(curr_geom.height() - new_geometry.height()) <= 3):
+                        and abs(curr_geom.height() - new_geometry.height()) <= 4):
                     return
 
                 self.target_geometry = new_geometry
-                anim_running = self.resize_anim.state() == QPropertyAnimation.Running
 
                 if not animate:
                     if anim_running:
@@ -1609,10 +1635,28 @@ class AgentPanel(QWidget):
         self.hide_anim_group.start()
 
     def _on_hidden_finished(self):
+        if self.awaiting_confirmation:
+            return
         self.hide()
         self.pulse_dot.stop_animation()
         if self.rgb_timer.isActive():
             self.rgb_timer.stop()
+        if self.thought_render_timer.isActive():
+            self.thought_render_timer.stop()
+        self._pending_thought_text = None
+        self._current_thought_text = ""
+        self._raw_detail_text = ""
+        self._last_raw_action = ""
+        self._session_thought_floor = 0
+        self.last_status = None
+        self.current_step = -1
+        self.detail_pill.clear()
+        self.detail_pill.hide()
+        self.obs_label.setText("")
+        self.obs_card.hide()
+        self.thought_viewer.set_markdown_content("", self.font_eng, 12, ACCENT_PALETTE["idle"])
+        self.thought_viewer.reset_scroll_lock()
+        self.reset_island_style()
 
     def resolve_action_display(self, action_raw: str):
         action_map = {
@@ -1766,15 +1810,20 @@ class AgentPanel(QWidget):
 
         self.last_status = status_sig
 
-        is_task_complete = False
+        was_visible = self.isVisible()
+        is_task_complete = (step == 0)
+        step_changed = (not is_task_complete) and (self.current_step != step)
+        action_changed = (action != self._last_raw_action)
+        self._last_raw_action = action
+
         formatted_tokens = self.format_tokens(tokens)
         self.token_label.setText(f"{formatted_tokens} tok")
 
-        if step == 0:
+        if is_task_complete:
             self.current_step = -1
             self.last_tag_text = ""
             self.current_action_type = "done"
-            is_task_complete = True
+            self._session_thought_floor = 0
             self._invalidate_height_cache()
         if not self.rgb_timer.isActive():
             self.rgb_timer.start(MOTION["rgb_tick_ms"])
@@ -1802,16 +1851,16 @@ class AgentPanel(QWidget):
                 self.detail_pill.clear()
                 self.detail_pill.hide()
 
-            if self.current_step != step:
-                if step == 1 or self.current_step <= 0:
-                    self.thought_viewer.reset_scroll_lock()
-                    self._invalidate_height_cache()
+            if step_changed:
+                self.thought_viewer.reset_scroll_lock()
+                self._invalidate_height_cache()
                 self.phase_label.setText(f"Step {step:02}")
                 self.current_step = step
 
         self._apply_state_chrome(self.current_action_type)
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
 
+        obs_changed = False
         if observation and not is_task_complete:
             clean_obs = observation.replace("Observation:", "").strip()
             if len(clean_obs) > 155:
@@ -1821,21 +1870,37 @@ class AgentPanel(QWidget):
                 self.obs_label.setText(clean_obs)
                 self.obs_card.set_accent(self.current_rgb, tuple(tuple(col) for col in self.current_tri))
                 self.obs_card.show()
+                obs_changed = True
         else:
             if self.obs_card.isVisible():
                 self.obs_label.setText("")
                 self.obs_card.hide()
+                obs_changed = True
 
-        self.schedule_thought_render(thought if thought else "")
+        if obs_changed:
+            self._invalidate_height_cache()
 
-        if not self.isVisible():
-            self.show_panel()
+        immediate_flush = (
+            (not was_visible)
+            or is_task_complete
+            or step_changed
+            or action_changed
+            or obs_changed
+        )
 
-        if is_task_complete:
+        if immediate_flush:
             if self.thought_render_timer.isActive():
                 self.thought_render_timer.stop()
-            if self._pending_thought_text is not None:
-                self.flush_pending_thought()
+            self._pending_thought_text = None
+            clean_thought = self._trim_thought_safely(thought.strip()) if thought else ""
+            if clean_thought != self._current_thought_text or not was_visible:
+                self._current_thought_text = clean_thought
+                self.render_thought_now()
+            self.show_panel(animate=True)
+        else:
+            self.schedule_thought_render(thought if thought else "")
+
+        if is_task_complete:
             self.hide_timer.start(4000)
         else:
             self.hide_timer.stop()

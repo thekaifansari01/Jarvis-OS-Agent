@@ -818,6 +818,15 @@ If the <Mission> is fully complete, call 'complete_task'.
 """
                 logger.warning("🚨 Truncation observation injected. Forcing agent to reduce output size on next attempt.")
                 if not silent:
+                    update_agent_status(
+                        step=step + 1,
+                        total_steps=max_steps,
+                        thought=mask_secrets_in_text(ai_response.get("thought", "")),
+                        action="THINKING",
+                        action_detail="",
+                        observation="Provider truncated output — retrying smaller payload",
+                        tokens=total_loop_tokens,
+                    )
                     terminal_ui.show_notice("Agentic", "Provider truncated output — retrying smaller payload", level="warning")
                 step += 1
                 time.sleep(1.0)
@@ -1199,6 +1208,16 @@ If the <Mission> is fully complete, call 'complete_task'.
                             )
                             logger.debug(f"Full observation for self-correction:\n{obs_str[:2000]}")
                             if not silent:
+                                clean_err_obs = mask_secrets_in_text(obs_preview)
+                                update_agent_status(
+                                    step=step + 1,
+                                    total_steps=max_steps,
+                                    thought=mask_secrets_in_text(ai_response.get("thought", "")),
+                                    action=action_key,
+                                    action_detail=mask_secrets_in_text(action_detail),
+                                    observation=clean_err_obs,
+                                    tokens=total_loop_tokens,
+                                )
                                 terminal_ui.show_tool_event(
                                     action_key,
                                     mask_secrets_in_text(action_detail),
@@ -1218,6 +1237,16 @@ If the <Mission> is fully complete, call 'complete_task'.
                         f"Observation: Tool execution error - {tool_err}"
                     )
                     if not silent:
+                        clean_err_obs = mask_secrets_in_text(str(observation).replace("\n", " ")[:200])
+                        update_agent_status(
+                            step=step + 1,
+                            total_steps=max_steps,
+                            thought=mask_secrets_in_text(ai_response.get("thought", "")),
+                            action=action_key,
+                            action_detail=mask_secrets_in_text(action_detail),
+                            observation=clean_err_obs,
+                            tokens=total_loop_tokens,
+                        )
                         terminal_ui.show_tool_event(
                             action_key or "tool",
                             str(tool_err)[:84],

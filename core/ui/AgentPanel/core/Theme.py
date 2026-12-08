@@ -49,7 +49,7 @@ SURFACE_CODE_BG = "#0a0b10"
 
 MOTION = {
     "phase_increment": 0.03,
-    "resize_anim_ms": 180,
+    "resize_anim_ms": 220,
     "fade_in_ms": 210,
     "fade_out_ms": 190,
     "thought_throttle_ms": 90,
