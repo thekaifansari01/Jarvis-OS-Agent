@@ -323,6 +323,7 @@ class PrimaryProvider(BaseLLMProvider):
                                             }
 
                                         if delta.get("tool_calls"):
+                                            tc_delta_parts = []
                                             for tc in delta["tool_calls"]:
                                                 idx = tc.get("index", 0)
                                                 if idx not in accumulated_tool_calls:
@@ -330,15 +331,28 @@ class PrimaryProvider(BaseLLMProvider):
                                                         "name": "",
                                                         "arguments": "",
                                                     }
-                                                fn = tc.get("function", {})
-                                                if fn.get("name"):
+                                                fn = tc.get("function") or {}
+                                                name_part = fn.get("name")
+                                                if name_part:
                                                     accumulated_tool_calls[idx][
                                                         "name"
-                                                    ] += fn["name"]
-                                                if fn.get("arguments"):
+                                                    ] += name_part
+                                                    tc_delta_parts.append(name_part)
+                                                args_part = fn.get("arguments")
+                                                if args_part:
                                                     accumulated_tool_calls[idx][
                                                         "arguments"
-                                                    ] += fn["arguments"]
+                                                    ] += args_part
+                                                    tc_delta_parts.append(args_part)
+                                            if tc_delta_parts:
+                                                yield {
+                                                    "content": "",
+                                                    "reasoning_content": "",
+                                                    "tool_calls": [],
+                                                    "tool_call_delta": "".join(tc_delta_parts),
+                                                    "provider": "primary",
+                                                    "error": None,
+                                                }
 
                                 except json.JSONDecodeError:
                                     pass

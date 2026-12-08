@@ -502,12 +502,18 @@ If the <Mission> is fully complete, call 'complete_task'.
                         ]
 
                     if any(name in current_provider.__class__.__name__.lower() for name in ["primary", "fallback"]):
-                        thought_text = ""
+                        raw_thought_text = ""
                         content_text = ""
+                        tool_delta_text = ""
+                        thought_tokens = 0
+                        content_tokens = 0
+                        tool_delta_tokens = 0
+                        rc_dirty = False
+                        ct_dirty = False
+                        tcd_dirty = False
                         tool_calls = []
-                        live_tokens = total_loop_tokens
-                        chunk_counter = 0
                         last_finish_reason = ""
+                        last_ui_update = 0.0
                         for chunk in current_provider.generate_stream(
                             messages=messages,
                             tools=native_tools,
@@ -523,59 +529,67 @@ If the <Mission> is fully complete, call 'complete_task'.
 
                             rc = chunk.get("reasoning_content", "")
                             if rc:
-                                thought_text += rc
-                                live_tokens += count_tokens(rc)
-                                chunk_counter += 1
-                                if not silent and chunk_counter % 4 == 0:
-                                    update_agent_status(
-                                        step=step + 1,
-                                        total_steps=max_steps,
-                                        thought=mask_secrets_in_text(thought_text.strip()) or "Thinking...",
-                                        action="THINKING",
-                                        action_detail="",
-                                        tokens=live_tokens,
-                                    )
+                                raw_thought_text += rc
+                                rc_dirty = True
 
                             ct = chunk.get("content", "")
                             if ct:
                                 content_text += ct
-                                live_tokens += count_tokens(ct)
-                                chunk_counter += 1
-                                if not silent and chunk_counter % 4 == 0:
+                                ct_dirty = True
+
+                            tcd = chunk.get("tool_call_delta", "")
+                            if tcd:
+                                tool_delta_text += tcd
+                                tcd_dirty = True
+
+                            if (rc_dirty or ct_dirty or tcd_dirty) and not silent:
+                                now = time.monotonic()
+                                if (now - last_ui_update) >= 0.08:
+                                    if rc_dirty:
+                                        thought_tokens = count_tokens(raw_thought_text)
+                                        rc_dirty = False
+                                    if ct_dirty:
+                                        content_tokens = count_tokens(content_text)
+                                        ct_dirty = False
+                                    if tcd_dirty:
+                                        tool_delta_tokens = count_tokens(tool_delta_text)
+                                        tcd_dirty = False
+                                    live_tokens = (
+                                        total_loop_tokens
+                                        + thought_tokens
+                                        + content_tokens
+                                        + tool_delta_tokens
+                                    )
                                     update_agent_status(
                                         step=step + 1,
                                         total_steps=max_steps,
-                                        thought=mask_secrets_in_text(thought_text.strip()) or "Thinking...",
+                                        thought=mask_secrets_in_text(raw_thought_text.strip()) or "Thinking...",
                                         action="THINKING",
                                         action_detail="",
                                         tokens=live_tokens,
                                     )
+                                    last_ui_update = now
 
                             tc = chunk.get("tool_calls", [])
                             if tc:
                                 tool_calls = tc
-                                tc_str = str(tc)
-                                live_tokens += max(1, len(tc_str) // 4)
-                                chunk_counter += 1
-                                if not silent and chunk_counter % 4 == 0:
-                                    update_agent_status(
-                                        step=step + 1,
-                                        total_steps=max_steps,
-                                        thought=mask_secrets_in_text(thought_text.strip()),
-                                        action="THINKING",
-                                        action_detail="",
-                                        tokens=live_tokens,
-                                    )
 
-                        if not thought_text:
-                            thought_text = content_text.strip() or "Analyzing context..."
+                        if rc_dirty:
+                            thought_tokens = count_tokens(raw_thought_text)
+                        if ct_dirty:
+                            content_tokens = count_tokens(content_text)
+                        if tcd_dirty:
+                            tool_delta_tokens = count_tokens(tool_delta_text)
 
-                        output_tokens = (
-                            count_tokens(thought_text)
-                            + count_tokens(content_text)
-                            + count_tokens(json.dumps(tool_calls))
+                        tool_tokens = (
+                            tool_delta_tokens
+                            if tool_delta_text
+                            else (count_tokens(json.dumps(tool_calls)) if tool_calls else 0)
                         )
+                        output_tokens = thought_tokens + content_tokens + tool_tokens
                         total_loop_tokens += output_tokens
+
+                        thought_text = raw_thought_text.strip() or content_text.strip() or "Analyzing context..."
 
                         response = {
                             "content": content_text,
