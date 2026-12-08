@@ -20,6 +20,7 @@ from Proactive.Email.EmailProactive import listen_for_emails, stop_email_listene
 from Proactive.Whatsapp.WhatsappProactive import listen_for_whatsapp, stop_whatsapp_listener
 from Proactive.Reminder.ReminderProactive import listen_for_reminders, stop_reminder_listener
 from Proactive.Telegram.TelegramProactive import listen_for_telegram, stop_telegram_listener
+from Proactive.Mobile.MobileProactive import listen_for_mobile_events, stop_mobile_listener
 
 PROACTIVE_AGENT = PROACTIVE_MODEL
 proactive_client = openai.OpenAI(
@@ -95,6 +96,7 @@ def stop_proactive_agent():
     stop_telegram_listener()
     stop_whatsapp_listener()
     stop_reminder_listener()
+    stop_mobile_listener()
 
 
 def is_instant_spam(text: str, source: str = "Gmail", subject: str = "") -> bool:
@@ -362,6 +364,38 @@ def _handle_reminder_events(reminder_events: List[Any], recent_history: str, mem
         mark_event_as_processed(ev)
 
 
+def _handle_system_alert_events(system_events: List[Any], memory_instance):
+    parts = []
+    for ev in system_events:
+        body = str(getattr(ev, "body", "") or ev.data or "").strip()
+        if body:
+            parts.append(body)
+    if not parts:
+        for ev in system_events:
+            mark_event_as_processed(ev)
+        return
+
+    joined = " ".join(parts[:2])
+    spoken_text = _normalize_spoken_text(f"Bhai, {joined}", default_tag="[calm]")
+    logger.info(f"Proactive System Alert queued: {spoken_text}")
+
+    def _after_system_spoken():
+        _memory_add_message(
+            memory_instance,
+            "PROACTIVE_BACKGROUND",
+            spoken_text,
+            metadata={
+                "is_background_event": False,
+                "decision": "SYSTEM_ALERT",
+                "waiting_for_confirmation": False,
+            },
+        )
+
+    safe_proactive_speak(spoken_text, memory_instance, on_after_speak=_after_system_spoken)
+    for ev in system_events:
+        mark_event_as_processed(ev)
+
+
 def _handle_message_events(message_events: List[Any], recent_history: str, memory_instance):
     batched_data = "\n---\n".join([_format_event_for_scout(ev) for ev in message_events])
     decision_data = evaluate_events_batch(batched_data, recent_history)
@@ -370,7 +404,10 @@ def _handle_message_events(message_events: List[Any], recent_history: str, memor
     spoken_text = _normalize_spoken_text(decision_data.get("spoken_text", ""), default_tag="[calm]")
 
     if api_failed:
-        direct_msgs = [ev for ev in message_events if ev.source in ("WhatsApp", "Telegram")]
+        direct_msgs = [
+            ev for ev in message_events
+            if ev.source in ("WhatsApp", "Telegram", "Phone Call", "Phone SMS")
+        ]
         if not direct_msgs:
             return
         decision = "TEASE_AND_ASK"
@@ -448,11 +485,13 @@ def proactive_loop(memory_instance, is_jarvis_busy_callback):
                 valid_events = []
                 for ev in events:
                     try:
+                        ev_type = getattr(ev, "event_type", "message")
                         is_reminder = (
-                            getattr(ev, "event_type", "message") == "reminder"
+                            ev_type == "reminder"
                             or "reminder" in str(ev.source or "").lower()
                         )
-                        if not is_reminder:
+                        is_system_alert = ev_type == "system_alert"
+                        if not is_reminder and not is_system_alert:
                             if is_instant_spam(ev.data, source=ev.source, subject=getattr(ev, "subject", "")):
                                 mark_event_as_processed(ev)
                                 continue
@@ -470,10 +509,21 @@ def proactive_loop(memory_instance, is_jarvis_busy_callback):
                         if getattr(ev, "event_type", "message") == "reminder"
                         or "reminder" in str(ev.source or "").lower()
                     ]
-                    message_events = [ev for ev in valid_events if ev not in reminder_events]
+                    system_alert_events = [
+                        ev for ev in valid_events
+                        if getattr(ev, "event_type", "message") == "system_alert"
+                        and ev not in reminder_events
+                    ]
+                    message_events = [
+                        ev for ev in valid_events
+                        if ev not in reminder_events and ev not in system_alert_events
+                    ]
 
                     if reminder_events:
                         _handle_reminder_events(reminder_events, recent_history, memory_instance)
+
+                    if system_alert_events:
+                        _handle_system_alert_events(system_alert_events, memory_instance)
 
                     if message_events:
                         _handle_message_events(message_events, recent_history, memory_instance)
@@ -541,5 +591,12 @@ def start_proactive_agent(memory_instance, is_jarvis_busy_callback=None):
                 logger.info(f"Skipping {name} listener (not logged in)")
         except Exception as e:
             logger.error(f"Failed to start listener {name}: {e}")
+
+    try:
+        mob_t = threading.Thread(target=listen_for_mobile_events, daemon=True)
+        mob_t.start()
+        logger.info("Started Proactive Listener: Mobile Bridge")
+    except Exception as e:
+        logger.error(f"Failed to start listener Mobile Bridge: {e}")
 
     return brain_thread

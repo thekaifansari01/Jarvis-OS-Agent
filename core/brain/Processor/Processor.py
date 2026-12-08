@@ -327,8 +327,8 @@ def get_local_fallback_route(command: str) -> str:
         r'\b(terminal|cmd|powershell|pip install|npm install|git clone|subprocess)\b',
         r'\b(arxiv|vault|deep research|scrape|webpage)\b',
         r'\b(calendar|reminder|event|schedule)\b',
-        r'\b(turn on|turn off|connect|read|send|check|control|chalu|band|on|off).{0,30}(mobile|phone|smartphone|sms|hotspot|flight mode|wifi)\b',
-        r'\b(mobile|phone).{0,30}(control|connect|hotspot|sms)\b',
+        r'\b(read|send|check|search|find|ring|call|dial|set|open|record|dismiss|transfer|bhejo|lagao|dekho|batao).{0,30}(mobile|phone|smartphone|sms|otp|contact|contacts|call\s*log|missed\s*call|wallpaper|notification)\b',
+        r'\b(mobile|phone).{0,30}(control|connect|sms|call|contact|contacts|notification|wallpaper|battery|location|ring|find|transfer|file|photo|screenshot)\b',
         r'\b(how to).{0,30}(code|build|fix|error|debug|install)\b',
         r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b'
     ]
@@ -372,6 +372,7 @@ _PROACTIVE_ACTION_OVERRIDE_RE = re.compile(
 
 _DELAYED_REVEAL_REF_RE = re.compile(
     r"\b(?:message|msg|mail|email|gmail|whatsapp|telegram|alert|notification|"
+    r"sms|otp|call|missed\s+call|phone|"
     r"wo\s+wala|woh\s+wala|abhi\s+wala|jo\s+aaya|jo\s+abhi)\b",
     re.IGNORECASE,
 )
@@ -399,6 +400,12 @@ def _select_proactive_items(items: List[Dict[str, Any]], cmd_lower: str) -> List
             source_aliases.append("wa")
         elif source == "telegram":
             source_aliases.append("tg")
+        elif source == "phone sms":
+            source_aliases.extend(["sms", "text", "phone", "otp"])
+        elif source == "phone call":
+            source_aliases.extend(["call", "missed", "phone"])
+        elif source == "phone notification":
+            source_aliases.extend(["notification", "notif", "phone", "alert", "otp"])
 
         sender_tokens = [tok for tok in re.findall(r"[a-z0-9]+", sender) if len(tok) >= 3]
         hit = any(re.search(rf"\b{re.escape(tok)}\b", cmd_lower) for tok in sender_tokens)
@@ -468,12 +475,18 @@ def get_route_decision(command: str, memory_instance=None) -> str:
                         memory_instance.mark_proactive_items_revealed([it.get("id") for it in selected if it.get("id")])
                     elif hasattr(memory_instance, "dismiss_proactive_confirmation"):
                         memory_instance.dismiss_proactive_confirmation()
+                    has_phone_item = any(
+                        str(it.get("source") or "").lower().startswith("phone")
+                        for it in selected
+                        if isinstance(it, dict)
+                    )
+                    override_domains = ["communication", "system_mobile"] if has_phone_item else ["communication"]
                     memory_instance.ephemeral["proactive_action_items"] = selected
                     memory_instance.ephemeral["current_english_query"] = command
                     memory_instance.ephemeral["current_domain"] = "communication"
-                    memory_instance.ephemeral["active_domains"] = ["communication"]
+                    memory_instance.ephemeral["active_domains"] = override_domains
                     logger.info("Proactive Action Override detected -> Routing directly to AGENTIC")
-                    terminal_ui.show_route("AGENTIC", domains=["communication"], source="proactive_action")
+                    terminal_ui.show_route("AGENTIC", domains=override_domains, source="proactive_action")
                     return "AGENTIC"
 
                 if pending_items and _PROACTIVE_REVEAL_RE.search(cmd_lower):

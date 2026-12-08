@@ -219,6 +219,12 @@ def update_confirmed_facts(
     elif action_key in ("email_action", "whatsapp_action", "telegram_action"):
         clean_summary = obs_str.replace("Observation:", "").replace("\n", " ").strip()
         facts_ledger[f"Communication ({action_key} {action_detail[:25]})"] = clean_summary[:300]
+    elif action_key == "mobile_action":
+        clean_mob = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
+        facts_ledger[f"Mobile ({action_detail[:35]})"] = clean_mob[:350]
+    elif action_key == "file_transfer_action":
+        clean_xfer = obs_str.replace("Observation:", "").replace("\n", " ").strip()
+        facts_ledger[f"File Transfer ({action_detail[:30]})"] = clean_xfer[:250]
     elif action_key == "ask_user":
         clean_ans = obs_str.replace("Observation:", "").replace("\n", " ").strip()
         facts_ledger[f"User Clarified ({action_detail[:35]})"] = clean_ans[:350]
@@ -912,6 +918,28 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 current_detail = "Scrolling"
                             else:
                                 current_detail = f"GUI: {gui_action}"
+                        elif key == "mobile_action" and isinstance(value, dict):
+                            mob_act = str(value.get("action") or "").strip()
+                            if mob_act == "raw_command" or (not mob_act and value.get("termux_command")):
+                                current_detail = f"Phone Shell: {str(value.get('termux_command', ''))[:50]}"
+                            else:
+                                mob_target = (
+                                    value.get("query")
+                                    or value.get("phone_number")
+                                    or value.get("target")
+                                    or value.get("url")
+                                    or value.get("path")
+                                    or ""
+                                )
+                                suffix = f" ({str(mob_target)[:35]})" if mob_target else ""
+                                current_detail = f"Phone: {mob_act or 'action'}{suffix}"
+                        elif key == "file_transfer_action" and isinstance(value, dict):
+                            if value.get("job_id") and not value.get("file_paths"):
+                                prefix = "Cancel Transfer" if value.get("cancel") else "Transfer Status"
+                                current_detail = f"{prefix}: {value.get('job_id')}"
+                            else:
+                                f_count = len(value.get("file_paths") or [])
+                                current_detail = f"Transfer ({value.get('direction', '')}): {f_count} file(s)"
                         elif key == "ask_user" and isinstance(value, dict):
                             current_detail = f"Asking User: {value.get('question', '')[:60]}"
                         elif key.startswith("mcp__"):
@@ -1149,7 +1177,20 @@ If the <Mission> is fully complete, call 'complete_task'.
                                             for p in t_val["file_paths"]:
                                                 if p and str(p) not in metadata_tracker["files_touched"]:
                                                     metadata_tracker["files_touched"].append(str(p))
-                                        metadata_tracker["system_events"].append(f"File Transfer ({t_val.get('direction', '')})")
+                                        if t_val.get("job_id") and not t_val.get("file_paths"):
+                                            metadata_tracker["system_events"].append(f"File Transfer Job Check ({t_val.get('job_id')})")
+                                        else:
+                                            metadata_tracker["system_events"].append(f"File Transfer ({t_val.get('direction', '')})")
+                                    elif t_key == "mobile_action":
+                                        mob_act = str(t_val.get("action") or "raw_command")
+                                        mob_to = str(t_val.get("phone_number") or t_val.get("query") or "")
+                                        if is_user_cancelled:
+                                            evt_desc = f"mobile_action ({mob_act} cancelled by user)" + (f" -> {mob_to}" if mob_to else "")
+                                        elif is_user_edited:
+                                            evt_desc = f"mobile_action ({mob_act})" + (f" -> {mob_to}" if mob_to else "") + " [User Edited in UI]"
+                                        else:
+                                            evt_desc = f"mobile_action ({mob_act})" + (f" -> {mob_to}" if mob_to else "")
+                                        metadata_tracker["system_events"].append(evt_desc)
                                     elif t_key in ["email_action", "whatsapp_action", "telegram_action"]:
                                         act_mode = t_val.get("action", "send")
                                         target_to = t_val.get("to", "")

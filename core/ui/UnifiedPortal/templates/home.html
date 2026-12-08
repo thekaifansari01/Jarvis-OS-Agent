@@ -1450,7 +1450,170 @@ textarea {
 }
 .device-actions .btn.revoke { margin-left: auto; }
 
-/* TOAST */
+.cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.cap-pill {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(16,185,129,0.3);
+  background: rgba(16,185,129,0.08);
+  color: var(--success);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.cap-pill.off {
+  border-color: rgba(148,163,184,0.22);
+  background: rgba(148,163,184,0.06);
+  color: var(--text-muted);
+}
+
+.transfer-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mobile-lower-grid {
+  display: grid;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 16px;
+  margin-top: 16px;
+  align-items: start;
+}
+@media (max-width: 1024px) { .mobile-lower-grid { grid-template-columns: 1fr; } }
+
+.feed-list {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.notif-item {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: linear-gradient(160deg, rgba(30,41,59,0.38), rgba(2,6,23,0.55));
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.notif-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.notif-sender {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.notif-meta {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.notif-body {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.notif-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.notif-pkg {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9.5px;
+  color: var(--text-muted);
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.otp-chip {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: rgba(0,212,255,0.14);
+  border: 1px solid rgba(0,212,255,0.35);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.otp-chip:hover {
+  background: rgba(0,212,255,0.24);
+}
+.otp-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+.otp-toggle input {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+.activity-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+}
+.activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--warning);
+}
+.activity-dot.ok { background: var(--success); }
+.activity-dot.error { background: var(--danger); }
+.activity-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+.activity-ts {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 .toast {
   position: fixed;
   bottom: 24px;
@@ -1946,7 +2109,7 @@ textarea {
             </div>
             <div class="pair-toolbar">
               <select class="ip-select" id="ip-select" aria-label="Network IP"></select>
-              <button class="btn sm" type="button" onclick="loadMobilePairingInfo(selectedPairingIp)" title="Refresh IP and QR">
+              <button class="btn sm" type="button" onclick="loadMobilePairingInfo(selectedPairingIp, true)" title="Refresh IP and QR">
                 <span class="material-symbols-outlined">refresh</span>
               </button>
             </div>
@@ -1978,7 +2141,10 @@ textarea {
             <div class="transfer-banner" id="transfer-banner">
               <div class="transfer-head">
                 <span class="name" id="transfer-title">Transferring</span>
-                <span class="pct" id="transfer-pct">0%</span>
+                <div class="transfer-head-right">
+                  <span class="pct" id="transfer-pct">0%</span>
+                  <button class="btn sm dgr" id="transfer-cancel-btn" type="button" style="display:none" onclick="cancelActiveTransfer()">Cancel</button>
+                </div>
               </div>
               <div class="track"><div class="fill" id="transfer-fill"></div></div>
             </div>
@@ -1988,6 +2154,43 @@ textarea {
                 <div class="empty-title">No devices connected</div>
                 <div class="empty-sub">Scan the QR code to pair your phone</div>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="mobile-lower-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="material-symbols-outlined">notifications_active</span>
+              Live Notifications
+            </div>
+            <label class="otp-toggle">
+              <input type="checkbox" id="otp-auto-toggle" checked onchange="toggleOtpAutoCopy(this.checked)">
+              Auto-Copy OTP
+            </label>
+          </div>
+          <div class="feed-list" id="notif-list">
+            <div class="empty-state">
+              <div class="empty-title">No phone notifications yet</div>
+              <div class="empty-sub">SMS, OTPs, and app alerts appear here in real time</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span class="material-symbols-outlined">terminal</span>
+              Live Command Activity
+            </div>
+            <div class="panel-badge" id="activity-count">0</div>
+          </div>
+          <div class="feed-list" id="activity-list">
+            <div class="empty-state">
+              <div class="empty-title">No recent commands</div>
+              <div class="empty-sub">Jarvis phone actions will stream here live</div>
             </div>
           </div>
         </div>
@@ -2006,12 +2209,15 @@ const RAG_PORT = {{ rag_port }};
 const MOBILE_PORT = {{ mobile_port }};
 const RAG_BASE = `http://${HOST}:${RAG_PORT}`;
 const MOBILE_BASE = `http://${HOST}:${MOBILE_PORT}`;
-const WS_URL = `ws://${HOST}:${MOBILE_PORT}/ws/ui`;
+let BRIDGE_TOKEN = "{{ bridge_token or '' }}";
 
 let toastTimer = null;
 let folderPaths = [];
 let mobileDevices = new Map();
+let liveNotifications = [];
+let liveActivity = [];
 let currentUploadTarget = null;
+let currentTransferJobId = null;
 let transferBannerTimer = null;
 let socket = null;
 let reconnectTimer = null;
@@ -2019,6 +2225,11 @@ let activeView = "home";
 let selectedPairingIp = null;
 let currentPairingCmd = "";
 let lastMobileOnline = null;
+
+function buildWsUrl() {
+  const q = BRIDGE_TOKEN ? `?token=${encodeURIComponent(BRIDGE_TOKEN)}` : "";
+  return `ws://${HOST}:${MOBILE_PORT}/ws/ui${q}`;
+}
 
 function showToast(msg, isErr) {
   const t = document.getElementById("toast");
@@ -2225,9 +2436,11 @@ async function purgeAll() {
 }
 
 async function mobApi(path, method, body) {
-  const opts = { method: method || "GET" };
+  const headers = {};
+  if (BRIDGE_TOKEN) headers["X-Jarvis-Token"] = BRIDGE_TOKEN;
+  const opts = { method: method || "GET", headers };
   if (body && !(body instanceof FormData)) {
-    opts.headers = { "Content-Type": "application/json" };
+    headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   } else if (body) {
     opts.body = body;
@@ -2275,7 +2488,19 @@ function subLineHTML(storage, network) {
   return parts.join('<span class="sep">·</span>');
 }
 
-function deviceHTML(id, battery, storage, network) {
+function capsHTML(caps) {
+  if (!caps || typeof caps !== "object" || !Object.keys(caps).length) return "";
+  const badges = [
+    ["API", !!caps.termux_api],
+    ["Storage", !!caps.storage],
+    ["SMS", !!caps.sms],
+    ["Calls", !!caps.calls],
+    ["Notif", !!caps.notifications],
+  ];
+  return `<div class="cap-row">${badges.map(([label, ok]) => `<span class="cap-pill${ok ? "" : " off"}">${label}</span>`).join("")}</div>`;
+}
+
+function deviceHTML(id, battery, storage, network, capabilities) {
   const safeId = escapeHtml(id);
   return `<div class="device-head">
     <div class="device-avatar" style="background:${hashColor(id)}">${getInitials(id)}</div>
@@ -2285,11 +2510,12 @@ function deviceHTML(id, battery, storage, network) {
     </div>
     ${batteryHTML(battery)}
   </div>
+  ${capsHTML(capabilities)}
   <div class="device-actions">
     <button class="btn sm" data-act="send"><span class="material-symbols-outlined">send</span>Send</button>
     <button class="btn sm" data-act="ring"><span class="material-symbols-outlined">notifications_active</span>Ring</button>
     <button class="btn sm" data-act="photo"><span class="material-symbols-outlined">image</span>Photo</button>
-    <button class="btn sm" data-act="shot"><span class="material-symbols-outlined">screenshot_monitor</span>Screen</button>
+    <button class="btn sm" data-act="shot" title="Fetch most recent saved screenshot"><span class="material-symbols-outlined">screenshot_monitor</span>Latest Shot</button>
     <button class="btn sm" data-act="clip"><span class="material-symbols-outlined">content_paste</span>Paste</button>
     <button class="btn sm" data-act="clip-get"><span class="material-symbols-outlined">content_paste_go</span>Copy</button>
     <button class="btn sm dgr revoke" data-act="revoke"><span class="material-symbols-outlined">close</span></button>
@@ -2331,15 +2557,20 @@ document.getElementById("hidden-file-input").addEventListener("change", function
   }
 });
 
-function addDevice(id, battery, storage, network) {
-  if (mobileDevices.has(id)) { updateDeviceTelemetry(id, battery, storage, network); return; }
-  mobileDevices.set(id, { battery: battery || null, storage: storage || null, network: network || null });
+function addDevice(id, battery, storage, network, capabilities) {
+  if (mobileDevices.has(id)) { updateDeviceTelemetry(id, battery, storage, network, capabilities); return; }
+  mobileDevices.set(id, {
+    battery: battery || null,
+    storage: storage || null,
+    network: network || null,
+    capabilities: capabilities || {}
+  });
   const empty = document.getElementById("empty-msg");
   if (empty) empty.remove();
   const card = document.createElement("div");
   card.className = "device-card";
   card.id = "dev-" + cssId(id);
-  card.innerHTML = deviceHTML(id, battery, storage, network);
+  card.innerHTML = deviceHTML(id, battery, storage, network, capabilities);
   bindDeviceEvents(card, id);
   document.getElementById("device-list").appendChild(card);
   updateMobileStats();
@@ -2347,12 +2578,13 @@ function addDevice(id, battery, storage, network) {
 
 function cssId(id) { return String(id).replace(/[^a-zA-Z0-9_-]/g, "_"); }
 
-function updateDeviceTelemetry(id, battery, storage, network) {
+function updateDeviceTelemetry(id, battery, storage, network, capabilities) {
   const prev = mobileDevices.get(id) || {};
   const upd = {
     battery: battery !== undefined && battery !== null ? battery : prev.battery,
     storage: storage || prev.storage,
-    network: network || prev.network
+    network: network || prev.network,
+    capabilities: (capabilities && Object.keys(capabilities).length) ? capabilities : (prev.capabilities || {})
   };
   mobileDevices.set(id, upd);
   const el = document.getElementById("dev-" + cssId(id));
@@ -2375,6 +2607,16 @@ function updateDeviceTelemetry(id, battery, storage, network) {
   }
   const oldSub = el.querySelector(".device-sub");
   if (oldSub) oldSub.innerHTML = subLineHTML(upd.storage, upd.network);
+  const newCaps = capsHTML(upd.capabilities);
+  const oldCaps = el.querySelector(".cap-row");
+  if (oldCaps && newCaps) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = newCaps;
+    oldCaps.replaceWith(tmp.firstElementChild);
+  } else if (!oldCaps && newCaps) {
+    const head = el.querySelector(".device-head");
+    if (head) head.insertAdjacentHTML("afterend", newCaps);
+  }
   updateMobileStats();
 }
 
@@ -2407,8 +2649,14 @@ async function uploadFilesToDevice(deviceId, fileList) {
   showToast(`Sending ${fileList.length} file(s) to ${deviceId}…`);
   try {
     const r = await mobApi(`/api/send_to_device/${encodeURIComponent(deviceId)}`, "POST", fd);
-    if (r.status === "success") showToast("Sent to /sdcard/JarvisShare");
-    else showToast(`Transfer failed: ${r.detail || "Error"}`, true);
+    if (r.status === "started" && r.background) {
+      currentTransferJobId = r.job_id || null;
+      showToast(r.result || "Large file transfer started in background");
+    } else if (r.status === "success") {
+      showToast("Sent to /sdcard/JarvisShare");
+    } else {
+      showToast(`Transfer failed: ${r.detail || "Error"}`, true);
+    }
   } catch (e) { showToast(`Upload error: ${e.message}`, true); }
 }
 
@@ -2470,18 +2718,155 @@ const transferTitle = document.getElementById("transfer-title");
 const transferPct = document.getElementById("transfer-pct");
 const transferFill = document.getElementById("transfer-fill");
 
-function showTransferBanner(direction, filename, percent) {
+function showTransferBanner(direction, filename, percent, jobId) {
   clearTimeout(transferBannerTimer);
+  if (jobId) currentTransferJobId = jobId;
   transferBanner.classList.add("active");
   const verb = direction === "pc_to_mobile" ? "Sending" : "Receiving";
   transferTitle.textContent = `${verb} · ${filename}`;
   transferPct.textContent = `${percent}%`;
   transferFill.style.width = `${percent}%`;
+  const cancelBtn = document.getElementById("transfer-cancel-btn");
+  if (cancelBtn) {
+    cancelBtn.style.display = (currentTransferJobId && percent < 100) ? "inline-flex" : "none";
+  }
 }
 
 function hideTransferBanner(delay) {
   clearTimeout(transferBannerTimer);
-  transferBannerTimer = setTimeout(() => transferBanner.classList.remove("active"), delay);
+  transferBannerTimer = setTimeout(() => {
+    transferBanner.classList.remove("active");
+    currentTransferJobId = null;
+    const cancelBtn = document.getElementById("transfer-cancel-btn");
+    if (cancelBtn) cancelBtn.style.display = "none";
+  }, delay);
+}
+
+async function cancelActiveTransfer() {
+  if (!currentTransferJobId) return;
+  const jid = currentTransferJobId;
+  try {
+    const r = await mobApi(`/api/transfer/cancel/${encodeURIComponent(jid)}`, "POST");
+    if (r && r.status === "success") showToast("Cancelling transfer…");
+    else showToast((r && r.detail) || "Could not cancel transfer", true);
+  } catch (e) {
+    showToast(`Cancel error: ${e.message}`, true);
+  }
+}
+
+function renderNotifications() {
+  const el = document.getElementById("notif-list");
+  if (!el) return;
+  if (!liveNotifications.length) {
+    el.innerHTML = '<div class="empty-state"><div class="empty-title">No phone notifications yet</div><div class="empty-sub">SMS, OTPs, and app alerts appear here in real time</div></div>';
+    return;
+  }
+  el.innerHTML = liveNotifications.slice(0, 25).map((n) => {
+    const sender = escapeHtml(n.title || n.package || "Notification");
+    const body = escapeHtml(n.content || "");
+    const pkg = escapeHtml(n.package || "");
+    const ts = escapeHtml(n.received_at || "");
+    const dev = escapeHtml(n.device_id || "");
+    const nid = escapeHtml(n.id || "");
+    const otpBtn = n.otp
+      ? `<button class="otp-chip" type="button" data-copy-otp="${escapeHtml(n.otp)}"><span class="material-symbols-outlined" style="font-size:13px">content_copy</span>OTP ${escapeHtml(n.otp)}</button>`
+      : "";
+    const dismissBtn = (nid && dev)
+      ? `<button class="btn sm" type="button" data-dismiss-dev="${dev}" data-dismiss-id="${nid}">Dismiss</button>`
+      : "";
+    return `<div class="notif-item">
+      <div class="notif-top">
+        <span class="notif-sender">${sender}</span>
+        <span class="notif-meta">${ts}</span>
+      </div>
+      <div class="notif-body">${body}</div>
+      <div class="notif-foot">
+        <span class="notif-pkg">${pkg}</span>
+        ${otpBtn}
+        ${dismissBtn}
+      </div>
+    </div>`;
+  }).join("");
+  el.querySelectorAll("[data-copy-otp]").forEach((btn) => {
+    btn.addEventListener("click", () => copyOtpToClipboard(btn.dataset.copyOtp));
+  });
+  el.querySelectorAll("[data-dismiss-id]").forEach((btn) => {
+    btn.addEventListener("click", () => dismissPhoneNotification(btn.dataset.dismissDev, btn.dataset.dismissId, btn));
+  });
+}
+
+async function copyOtpToClipboard(code) {
+  if (!code) return;
+  const done = () => showToast(`Copied OTP: ${code}`);
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(code).then(done).catch(() => fallbackCopy(code, done));
+  } else {
+    fallbackCopy(code, done);
+  }
+}
+
+async function dismissPhoneNotification(deviceId, notifId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await mobApi(`/api/action/${encodeURIComponent(deviceId)}`, "POST", {
+      action: "dismiss_notification",
+      payload: notifId
+    });
+    if (r && r.status === "success") {
+      liveNotifications = liveNotifications.filter(n => !(n.device_id === deviceId && String(n.id) === String(notifId)));
+      renderNotifications();
+      showToast("Notification dismissed");
+    } else {
+      showToast((r && r.detail) || "Dismiss failed", true);
+    }
+  } catch (e) {
+    showToast(`Dismiss error: ${e.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleOtpAutoCopy(enabled) {
+  const chk = document.getElementById("otp-auto-toggle");
+  try {
+    const r = await mobApi("/api/settings", "POST", { otp_auto_clipboard: !!enabled });
+    if (r && r.status === "success") {
+      showToast(enabled ? "OTP auto-clipboard enabled" : "OTP auto-clipboard paused");
+    } else {
+      if (chk) chk.checked = !enabled;
+      showToast((r && r.detail) || "Failed to update setting", true);
+    }
+  } catch (e) {
+    if (chk) chk.checked = !enabled;
+    showToast(`Setting error: ${e.message}`, true);
+  }
+}
+
+function renderActivity() {
+  const el = document.getElementById("activity-list");
+  const badge = document.getElementById("activity-count");
+  if (badge) badge.textContent = liveActivity.length;
+  if (!el) return;
+  if (!liveActivity.length) {
+    el.innerHTML = '<div class="empty-state"><div class="empty-title">No recent commands</div><div class="empty-sub">Jarvis phone actions will stream here live</div></div>';
+    return;
+  }
+  el.innerHTML = liveActivity.slice(0, 25).map((a) => {
+    const dotCls = a.status === "ok" ? "ok" : (a.status === "error" ? "error" : "");
+    return `<div class="activity-row">
+      <span class="activity-dot ${dotCls}"></span>
+      <span class="activity-cmd" title="${escapeHtml(a.command)}">${escapeHtml(a.command)}</span>
+      <span class="activity-ts">${escapeHtml(a.ts || "")}</span>
+    </div>`;
+  }).join("");
+}
+
+function upsertActivity(item) {
+  const idx = item.id ? liveActivity.findIndex(x => x.id === item.id) : -1;
+  if (idx >= 0) liveActivity[idx] = { ...liveActivity[idx], ...item };
+  else liveActivity.unshift(item);
+  if (liveActivity.length > 30) liveActivity = liveActivity.slice(0, 30);
+  renderActivity();
 }
 
 function setBridgeStatus(online) {
@@ -2526,7 +2911,7 @@ document.getElementById("ip-select").addEventListener("change", (e) => {
 
 function connectWS() {
   clearTimeout(reconnectTimer);
-  try { socket = new WebSocket(WS_URL); }
+  try { socket = new WebSocket(buildWsUrl()); }
   catch (e) { setBridgeStatus(false); reconnectTimer = setTimeout(connectWS, 2500); return; }
 
   socket.onopen = () => {
@@ -2544,25 +2929,65 @@ function connectWS() {
         document.getElementById("device-list").innerHTML =
           '<div class="empty-state" id="empty-msg"><div class="empty-icon">📱</div><div class="empty-title">No devices connected</div><div class="empty-sub">Scan the QR code to pair your phone</div></div>';
       } else {
-        data.devices.forEach(d => addDevice(d.id, d.battery, d.storage, d.network));
+        data.devices.forEach(d => addDevice(d.id, d.battery, d.storage, d.network, d.capabilities));
+      }
+      if (Array.isArray(data.notifications)) {
+        liveNotifications = data.notifications;
+        renderNotifications();
+      }
+      if (Array.isArray(data.activity)) {
+        liveActivity = data.activity;
+        renderActivity();
+      }
+      if (data.settings && typeof data.settings.otp_auto_clipboard === "boolean") {
+        const chk = document.getElementById("otp-auto-toggle");
+        if (chk) chk.checked = data.settings.otp_auto_clipboard;
       }
       updateMobileStats();
     } else if (data.type === "device_connected") {
-      addDevice(data.device_id, data.battery, data.storage, data.network);
+      addDevice(data.device_id, data.battery, data.storage, data.network, data.capabilities);
       showToast(`Connected: ${data.device_id}`);
     } else if (data.type === "device_disconnected") {
       removeDevice(data.device_id);
+      liveNotifications = liveNotifications.filter(n => n.device_id !== data.device_id);
+      renderNotifications();
       showToast(`Disconnected: ${data.device_id}`);
     } else if (data.type === "battery_update") {
-      updateDeviceTelemetry(data.device_id, data.battery, data.storage, data.network);
+      updateDeviceTelemetry(data.device_id, data.battery, data.storage, data.network, data.capabilities);
+    } else if (data.type === "notification_new" && data.notification) {
+      const incomingSig = data.notification.sig;
+      if (incomingSig) {
+        liveNotifications = liveNotifications.filter(n => n.sig !== incomingSig);
+      }
+      liveNotifications.unshift(data.notification);
+      if (liveNotifications.length > 40) liveNotifications = liveNotifications.slice(0, 40);
+      renderNotifications();
+    } else if (data.type === "notifications_sync" && Array.isArray(data.notifications)) {
+      liveNotifications = data.notifications;
+      renderNotifications();
+    } else if (data.type === "notification_dismissed") {
+      liveNotifications = liveNotifications.filter(n => !(n.device_id === data.device_id && String(n.id) === String(data.notification_id)));
+      renderNotifications();
+    } else if (data.type === "otp_detected" && data.otp) {
+      showToast(`OTP ${data.otp} auto-copied to PC clipboard`);
+    } else if (data.type === "settings_updated" && data.settings) {
+      const chk = document.getElementById("otp-auto-toggle");
+      if (chk && typeof data.settings.otp_auto_clipboard === "boolean") chk.checked = data.settings.otp_auto_clipboard;
+    } else if (data.type === "command_start") {
+      upsertActivity({ id: data.id, device_id: data.device_id, command: data.command, status: "running", ts: data.ts });
+    } else if (data.type === "command_complete") {
+      upsertActivity({ id: data.id, device_id: data.device_id, command: data.command, status: data.returncode === 0 ? "ok" : "error", ts: data.ts });
     } else if (data.type === "transfer_start") {
-      showTransferBanner(data.direction, data.filename, 0);
+      showTransferBanner(data.direction, data.filename, 0, data.job_id);
     } else if (data.type === "transfer_progress") {
-      showTransferBanner(data.direction, data.filename, data.percent);
+      showTransferBanner(data.direction, data.filename, data.percent, data.job_id);
     } else if (data.type === "transfer_complete") {
-      showTransferBanner(data.direction, data.filename, 100);
+      showTransferBanner(data.direction, data.filename, 100, data.job_id);
       showToast(`Transfer complete: ${data.filename}`);
       hideTransferBanner(1800);
+    } else if (data.type === "transfer_cancelled") {
+      hideTransferBanner(200);
+      showToast(`Transfer cancelled: ${data.filename || ""}`, true);
     } else if (data.type === "transfer_error") {
       hideTransferBanner(200);
       showToast(`Transfer failed (${data.filename}): ${data.error || "Interrupted"}`, true);
@@ -2578,12 +3003,16 @@ function connectWS() {
   socket.onerror = () => { try { socket.close(); } catch (e) {} };
 }
 
-async function loadMobilePairingInfo(preferredIp) {
+async function loadMobilePairingInfo(preferredIp, forceRefresh = false) {
   const cmdEl = document.getElementById("cmd-text");
   const selectEl = document.getElementById("ip-select");
   try {
-    const query = preferredIp ? `?ip=${encodeURIComponent(preferredIp)}` : "";
-    const resp = await fetch(`${MOBILE_BASE}/api/local_ip${query}`, { cache: "no-store" });
+    const params = new URLSearchParams();
+    if (preferredIp) params.set("ip", preferredIp);
+    if (forceRefresh) params.set("refresh", "true");
+    const headers = BRIDGE_TOKEN ? { "X-Jarvis-Token": BRIDGE_TOKEN } : {};
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const resp = await fetch(`${MOBILE_BASE}/api/local_ip${qs}`, { cache: "no-store", headers });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const ipRes = await resp.json();
     const candidates = Array.isArray(ipRes.candidates) && ipRes.candidates.length ? ipRes.candidates : [ipRes.ip || HOST];
@@ -2595,9 +3024,11 @@ async function loadMobilePairingInfo(preferredIp) {
       .join("");
     selectEl.disabled = candidates.length <= 1;
 
-    currentPairingCmd = ipRes.command || `curl -fsSL --connect-timeout 8 --max-time 25 http://${activeIp}:${MOBILE_PORT}/api/setup -o ~/.jarvis_bridge.py && python ~/.jarvis_bridge.py`;
+    currentPairingCmd = ipRes.command || "";
     cmdEl.textContent = currentPairingCmd;
-    document.getElementById("qr-img").src = `${MOBILE_BASE}/api/qr?ip=${encodeURIComponent(activeIp)}&t=${Date.now()}`;
+    const qrParams = new URLSearchParams({ ip: activeIp, t: String(Date.now()) });
+    if (BRIDGE_TOKEN) qrParams.set("token", BRIDGE_TOKEN);
+    document.getElementById("qr-img").src = `${MOBILE_BASE}/api/qr?${qrParams.toString()}`;
 
     if (ipRes.is_loopback) {
       setPairWarning("No Wi-Fi/LAN IP detected (127.0.0.1). Connect PC and phone to the same network, then click refresh.", false);
@@ -2620,6 +3051,12 @@ async function checkHealth() {
     ragPill.classList.remove("online", "offline", "checking");
     ragPill.classList.add(d.rag.status === "online" ? "online" : "offline");
     document.getElementById("pill-rag-text").textContent = d.rag.status === "online" ? "Live" : "Down";
+
+    if (d.mobile && d.mobile.bridge_token && d.mobile.bridge_token !== BRIDGE_TOKEN) {
+      BRIDGE_TOKEN = d.mobile.bridge_token;
+      currentPairingCmd = "";
+      if (socket) { try { socket.close(); } catch (e) {} }
+    }
 
     const mobileOnline = d.mobile && d.mobile.status === "online";
     setBridgeStatus(mobileOnline);

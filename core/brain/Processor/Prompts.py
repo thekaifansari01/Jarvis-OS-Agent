@@ -391,56 +391,157 @@ def get_native_tools():
                 types.FunctionDeclaration(
                     name="mobile_action",
                     description=(
-                        "[WHEN TO USE]: Control the user's connected Android devices. You have UNLIMITED power via Termux API and Android Intents.\n"
-                        "[FUN & ADVANCED COMMANDS]:\n"
-                        "1. HARDWARE: 'termux-torch on/off' (Flashlight), 'termux-vibrate -d 2000' (Vibrate), 'termux-volume music 15' (Max Volume), 'termux-tts-speak \"Hello sir\"'.\n"
-                        "2. SENSORS: 'termux-location' (GPS), 'termux-camera-photo -c 0 /sdcard/JarvisShare/pic.jpg' (Silent photo).\n"
-                        "3. OPEN APPS (INTENTS): Use 'am start' to launch apps visually on the phone screen!\n"
-                        "   - Open YouTube: am start -a android.intent.action.VIEW -d \"https://youtube.com\"\n"
-                        "   - Open WhatsApp: am start -n com.whatsapp/.Main\n"
-                        "   - Dial a number: am start -a android.intent.action.DIAL -d \"tel:+91XXXXXXXXXX\"\n"
-                        "[RULE]: Pass the exact command in 'termux_command'."
+                        "[WHEN TO USE]: Control the user's connected Android device via structured Termux:API actions or raw shell commands.\n"
+                        "[PREFER STRUCTURED ACTIONS]:\n"
+                        "- 'search_contacts': Search phone contacts locally by name/number (pass 'query', optional 'limit'). Use before asking user for a contact number.\n"
+                        "- 'read_sms': Read/filter SMS messages (optional 'query', 'sender', 'box', 'limit').\n"
+                        "- 'send_sms': Send an SMS (requires 'phone_number' and 'message'; triggers user confirmation panel).\n"
+                        "- 'call_logs': Fetch recent or missed calls (optional 'call_type'='MISSED'|'INCOMING'|'OUTGOING', 'limit').\n"
+                        "- 'make_call': Place a direct call (requires 'phone_number'; triggers user confirmation panel).\n"
+                        "- 'get_notifications': List active phone notifications (optional 'limit').\n"
+                        "- 'dismiss_notification': Dismiss a notification by 'notification_id'.\n"
+                        "- 'set_wallpaper': Apply a phone image file as wallpaper (requires 'path', optional 'target'='homescreen'|'lockscreen'|'both').\n"
+                        "- 'open_on_phone': Open a transferred file ('path') or web link ('url') directly on the phone screen.\n"
+                        "- 'find_phone': Ring/locate phone loudly with boosted volume, vibrate, and voice alert (optional 'message').\n"
+                        "- 'location': Get phone coordinates (optional 'provider'='network'|'gps'; defaults to fast 'network').\n"
+                        "- 'device_status': Get live battery, storage, Wi-Fi info, and Termux:API capability flags.\n"
+                        "- 'record_audio': Record phone microphone audio to /sdcard/JarvisShare (optional 'duration' 1-120s, 'filename').\n"
+                        "- 'dialog_prompt': Show a native Android dialog on the phone ('widget'='confirm'|'text'|'radio'|'sheet', 'title', 'hint', 'values').\n"
+                        "- 'raw_command': Escape hatch for custom Termux/shell commands or 'am start' intents (requires 'termux_command')."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
+                            "action": types.Schema(
+                                type=types.Type.STRING,
+                                description="MANDATORY. One of: 'search_contacts', 'read_sms', 'send_sms', 'call_logs', 'make_call', 'get_notifications', 'dismiss_notification', 'set_wallpaper', 'open_on_phone', 'find_phone', 'location', 'device_status', 'record_audio', 'dialog_prompt', 'raw_command'."
+                            ),
                             "device_id": types.Schema(
                                 type=types.Type.STRING,
-                                description="ID of the target mobile device (e.g., 'vivo_t2_pro'). Check [EPHEMERAL] context for active devices."
+                                description="Optional target mobile device ID. Omit when exactly one phone is connected."
+                            ),
+                            "query": types.Schema(
+                                type=types.Type.STRING,
+                                description="Search keyword for 'search_contacts' or 'read_sms'."
+                            ),
+                            "phone_number": types.Schema(
+                                type=types.Type.STRING,
+                                description="Target numeric phone number for 'send_sms' or 'make_call'."
+                            ),
+                            "message": types.Schema(
+                                type=types.Type.STRING,
+                                description="SMS body for 'send_sms' or spoken alert message for 'find_phone'."
+                            ),
+                            "sender": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optional sender filter for 'read_sms'."
+                            ),
+                            "box": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optional mailbox for 'read_sms': 'inbox', 'sent', or 'all'."
+                            ),
+                            "call_type": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optional filter for 'call_logs': 'MISSED', 'INCOMING', or 'OUTGOING'."
+                            ),
+                            "limit": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Optional maximum number of items for list actions."
+                            ),
+                            "notification_id": types.Schema(
+                                type=types.Type.STRING,
+                                description="Notification ID to dismiss for 'dismiss_notification'."
+                            ),
+                            "path": types.Schema(
+                                type=types.Type.STRING,
+                                description="Absolute file path on the phone (e.g., '/sdcard/JarvisShare/wall.png') for 'set_wallpaper' or 'open_on_phone'."
+                            ),
+                            "target": types.Schema(
+                                type=types.Type.STRING,
+                                description="For 'set_wallpaper': 'homescreen', 'lockscreen', or 'both'."
+                            ),
+                            "url": types.Schema(
+                                type=types.Type.STRING,
+                                description="HTTPS URL to open on the phone for 'open_on_phone'."
+                            ),
+                            "provider": types.Schema(
+                                type=types.Type.STRING,
+                                description="For 'location': 'network' (fast default) or 'gps'."
+                            ),
+                            "duration": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Recording duration in seconds (1-120) for 'record_audio'."
+                            ),
+                            "filename": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optional output filename inside /sdcard/JarvisShare for 'record_audio'."
+                            ),
+                            "widget": types.Schema(
+                                type=types.Type.STRING,
+                                description="For 'dialog_prompt': 'confirm', 'text', 'radio', or 'sheet'."
+                            ),
+                            "title": types.Schema(
+                                type=types.Type.STRING,
+                                description="Dialog title for 'dialog_prompt'."
+                            ),
+                            "hint": types.Schema(
+                                type=types.Type.STRING,
+                                description="Dialog hint or prompt body for 'dialog_prompt'."
+                            ),
+                            "values": types.Schema(
+                                type=types.Type.ARRAY,
+                                items=types.Schema(type=types.Type.STRING),
+                                description="Selectable options for 'dialog_prompt' ('radio' or 'sheet')."
                             ),
                             "termux_command": types.Schema(
                                 type=types.Type.STRING,
-                                description="The exact Termux API command to execute on the phone."
+                                description="Exact Termux/shell command ONLY when action='raw_command'."
+                            ),
+                            "timeout": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Optional timeout in seconds (10-300, default 65)."
                             )
                         },
-                        required=["termux_command"]
+                        required=["action"]
                     )
                 ),
                 types.FunctionDeclaration(
                     name="file_transfer_action",
                     description=(
-                        "[WHEN TO USE]: Transfer ONE OR MANY files between the PC and connected Mobile devices over Local WiFi in a SINGLE call.\n"
-                        "[CRITICAL RULE]: ALWAYS pass ALL file paths together in the 'file_paths' array. NEVER call this tool once per file. NEVER loop this tool.\n"
-                        "[RULE]: Files sent from PC go to the phone's '/sdcard/JarvisShare/' folder. Files sent from phone go to the PC's 'Documents/Jarvis/JarvisShare/' folder."
+                        "[WHEN TO USE]: Transfer ONE OR MANY files between the PC and connected Mobile devices over Local WiFi in a SINGLE call, OR inspect/cancel an active background transfer via 'job_id'.\n"
+                        "[CRITICAL RULE]: ALWAYS pass ALL file paths together in the 'file_paths' array. NEVER call this tool once per file.\n"
+                        "[LARGE FILES (>50 MB)]: Movies and large files automatically run in background async mode with HTTP Range resume and return a 'job_id' immediately without blocking Jarvis.\n"
+                        "[DESTINATIONS]: 'pc_to_mobile' saves to '/sdcard/JarvisShare/'. 'mobile_to_pc' saves to 'Documents/Jarvis/JarvisShare/'."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
                             "direction": types.Schema(
                                 type=types.Type.STRING,
-                                description="Must be exactly 'pc_to_mobile' or 'mobile_to_pc'."
+                                description="Required for transfers: 'pc_to_mobile' or 'mobile_to_pc'."
                             ),
                             "device_id": types.Schema(
                                 type=types.Type.STRING,
-                                description="Target mobile device ID from the connected devices list."
+                                description="Optional target mobile device ID. Omit when exactly one phone is connected."
                             ),
                             "file_paths": types.Schema(
                                 type=types.Type.ARRAY,
                                 items=types.Schema(type=types.Type.STRING),
-                                description="Array of absolute file paths on the source device. Pass ALL files (1, 5, 10 - anything) in this single array in ONE call."
+                                description="Array of absolute file paths (or '__latest_photo__' / '__latest_screenshot__' for mobile_to_pc) to transfer in ONE call."
+                            ),
+                            "background": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Optional. Set true to force background async mode even for smaller files."
+                            ),
+                            "job_id": types.Schema(
+                                type=types.Type.STRING,
+                                description="Pass an existing background transfer job_id (without file_paths) to check its live progress or cancel it."
+                            ),
+                            "cancel": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Set true together with 'job_id' to cancel an active background transfer."
                             )
-                        },
-                        required=["direction", "file_paths"]
+                        }
                     )
                 ),
                 types.FunctionDeclaration(
@@ -507,7 +608,7 @@ def get_native_tools():
                         "[WHEN TO USE]: Mode 1 ('send'): Send a WhatsApp message or document/image. "
                         "Mode 2 ('fetch'): Read and retrieve past WhatsApp chat history with a phone number.\n"
                         "[CRITICAL PHONE NUMBER RULE]: The 'to' parameter accepts ONLY a valid numeric phone number (10-digit mobile number or full number with country code). "
-                        "NEVER pass a contact's name in 'to'. If the user only provides a contact's name, you MUST first call 'memory_actions' ('lifetime_recall' or 'recent_logs') to retrieve their phone number, or ask the user for the number via 'complete_task' if not found in memory.\n"
+                        "NEVER pass a contact's name in 'to'. If the user only provides a contact's name, first check 'memory_actions'; if not found and a phone is connected in [NETWORK], call 'mobile_action' with action='search_contacts'; only if still not found, call 'ask_user' for the number.\n"
                         "[CRITICAL RULE]: Never mix parameters from 'send' mode with 'fetch' mode."
                     ),
                     parameters=types.Schema(

@@ -98,6 +98,8 @@ class ContextMemory:
         self._ephemeral_expiry = {}
         self._devices_cache = []
         self._devices_cache_mtime = 0.0
+        self._devices_meta_cache = {}
+        self._devices_meta_mtime = 0.0
         self._sys_info_cache = {}
         self._sys_info_expiry = {}
         self._net_info_cache = {}
@@ -512,12 +514,56 @@ class ContextMemory:
                     self._devices_cache = []
                     self._devices_cache_mtime = 0.0
 
+                meta_file = devices_file.parent / "connected_devices_meta.json"
+                if meta_file.exists():
+                    meta_mtime = meta_file.stat().st_mtime
+                    if meta_mtime != self._devices_meta_mtime:
+                        with open(meta_file, "r", encoding="utf-8") as mf:
+                            mdata = json.load(mf)
+                        self._devices_meta_cache = mdata if isinstance(mdata, dict) else {}
+                        self._devices_meta_mtime = meta_mtime
+                else:
+                    self._devices_meta_cache = {}
+                    self._devices_meta_mtime = 0.0
+
                 if self._devices_cache:
                     self.ephemeral["connected_devices"] = list(self._devices_cache)
+                    self.ephemeral["connected_devices_meta"] = dict(self._devices_meta_cache)
                 else:
                     self.ephemeral.pop("connected_devices", None)
+                    self.ephemeral.pop("connected_devices_meta", None)
             except Exception as e:
                 logger.warning(f"Failed to sync connected devices: {e}")
+
+    @staticmethod
+    def _format_connected_phones(devices, devices_meta) -> str:
+        if not devices:
+            return "None"
+        meta_map = devices_meta if isinstance(devices_meta, dict) else {}
+        formatted = []
+        for did in devices:
+            did_str = str(did)
+            info = meta_map.get(did_str)
+            if not isinstance(info, dict):
+                formatted.append(did_str)
+                continue
+            details = []
+            bat = info.get("battery")
+            if isinstance(bat, dict) and isinstance(bat.get("level"), int):
+                chg = ", charging" if bat.get("charging") else ""
+                details.append(f"bat:{bat['level']}%{chg}")
+            sto = info.get("storage")
+            if isinstance(sto, dict) and sto.get("free_gb") is not None:
+                details.append(f"free:{sto['free_gb']}GB")
+            caps = info.get("capabilities")
+            if isinstance(caps, dict) and caps:
+                enabled = [k for k in ("termux_api", "storage", "contacts", "sms", "calls", "notifications", "wallpaper", "open_files") if caps.get(k)]
+                if enabled:
+                    details.append("caps:" + "/".join(enabled))
+                else:
+                    details.append("caps:none")
+            formatted.append(f"{did_str} ({'; '.join(details)})" if details else did_str)
+        return ", ".join(formatted)
 
     def set_ml_ephemeral(self, ml_payload: dict, ttl_seconds: int = 600):
         if not isinstance(ml_payload, dict) or not ml_payload:
@@ -712,6 +758,7 @@ class ContextMemory:
             self._prune_pending_proactive_items_locked()
 
             devices = self.ephemeral.get("connected_devices") or []
+            devices_meta = self.ephemeral.get("connected_devices_meta") or {}
             english_query = self.ephemeral.get("current_english_query", "")
             domain = self.ephemeral.get("current_domain", "")
             waiting_confirm = bool(self.ephemeral.get("waiting_for_confirmation"))
@@ -742,7 +789,7 @@ class ContextMemory:
 
         tz_str = sys_info.get("timezone", "Unknown")
         os_line = f"{sys_info.get('os_name', 'Unknown')} {sys_info.get('os_release', '')}".strip()
-        phones_str = ", ".join(str(d) for d in devices) if devices else "None"
+        phones_str = self._format_connected_phones(devices, devices_meta)
 
         if waiting_confirm:
             if confirm_mode == "proactive_inbox":
@@ -841,13 +888,14 @@ class ContextMemory:
             self._prune_expired_ephemeral()
             self.sync_connected_devices()
             devices = self.ephemeral.get("connected_devices") or []
+            devices_meta = self.ephemeral.get("connected_devices_meta") or {}
             waiting_confirm = bool(self.ephemeral.get("waiting_for_confirmation"))
             pending_data = self.ephemeral.get("pending_task_data") or {}
             current_mode = self.current_mode
 
         wifi_ssid = self._get_wifi_ssid()
         local_ip = self._get_local_ip()
-        phones_str = ", ".join(str(d) for d in devices) if devices else "None"
+        phones_str = self._format_connected_phones(devices, devices_meta)
         tz_str = self._gather_system_info().get("timezone", "Unknown")
 
         if waiting_confirm:

@@ -331,9 +331,49 @@ def handle_python_code(python_cmd: dict) -> str:
         )
     return result_str
 
+MOBILE_BRIDGE_PORT = int(os.getenv("JARVIS_MOBILE_PORT", "8090"))
+MOBILE_BRIDGE_BASE = f"http://127.0.0.1:{MOBILE_BRIDGE_PORT}"
+_STRUCTURED_MOBILE_ACTIONS = {
+    "search_contacts",
+    "read_sms",
+    "send_sms",
+    "call_logs",
+    "make_call",
+    "get_notifications",
+    "dismiss_notification",
+    "set_wallpaper",
+    "open_on_phone",
+    "find_phone",
+    "location",
+    "device_status",
+    "record_audio",
+    "dialog_prompt",
+    "raw_command",
+}
+
+
+def _get_mobile_bridge_headers() -> Dict[str, str]:
+    try:
+        root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        token_path = os.path.join(root_dir, "Data", "SessionCookies", "mobile_bridge_token.json")
+        if os.path.isfile(token_path):
+            with open(token_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            tok = str(data.get("token") or "").strip()
+            if tok:
+                return {"X-Jarvis-Token": tok}
+    except Exception:
+        pass
+    return {}
+
+
 def _get_mobile_bridge_state() -> Dict[str, Any]:
     try:
-        resp = requests.get("http://127.0.0.1:8090/api/health", timeout=2.5)
+        resp = requests.get(
+            f"{MOBILE_BRIDGE_BASE}/api/health",
+            headers=_get_mobile_bridge_headers(),
+            timeout=2.5,
+        )
         if resp.status_code == 200:
             data = resp.json()
             return {
@@ -350,13 +390,13 @@ def _get_mobile_bridge_state() -> Dict[str, Any]:
         return {
             "online": False,
             "devices": [],
-            "error": "Mobile Bridge health check timed out on port 8090.",
+            "error": f"Mobile Bridge health check timed out on port {MOBILE_BRIDGE_PORT}.",
         }
     except requests.exceptions.ConnectionError:
         return {
             "online": False,
             "devices": [],
-            "error": "Mobile Bridge server is not running on port 8090.",
+            "error": f"Mobile Bridge server is not running on port {MOBILE_BRIDGE_PORT}.",
         }
     except Exception as e:
         return {
@@ -364,6 +404,23 @@ def _get_mobile_bridge_state() -> Dict[str, Any]:
             "devices": [],
             "error": str(e),
         }
+
+
+def _resolve_mobile_target_device(requested_device: Any, active_devices: List[str]):
+    req = str(requested_device or "").strip()
+    if req:
+        if req in active_devices:
+            return req, None
+        return None, (
+            f"Observation: [ERROR] Device '{req}' is not connected. "
+            f"Currently connected device(s): {', '.join(active_devices)}."
+        )
+    if len(active_devices) == 1:
+        return active_devices[0], None
+    return None, (
+        f"Observation: [ERROR] Multiple Android devices are connected ({', '.join(active_devices)}). "
+        "Call 'ask_user' to ask the user which device to target, then retry with 'device_id'."
+    )
 
 
 def _extract_http_error(response) -> str:
@@ -378,15 +435,26 @@ def _extract_http_error(response) -> str:
 
 @with_observation
 def handle_mobile_action(mobile_cmd: dict) -> str:
-    command = mobile_cmd.get('termux_command')
-    if not command:
-        return "Observation: [ERROR] Mobile action missing 'termux_command' parameter."
+    raw_action = str(mobile_cmd.get("action") or "").strip().lower()
+    raw_command = str(mobile_cmd.get("termux_command") or mobile_cmd.get("command") or "").strip()
+
+    if not raw_action:
+        if raw_command:
+            raw_action = "raw_command"
+        else:
+            return "Observation: [ERROR] Mobile action requires 'action' (or 'termux_command' for raw_command)."
+
+    if raw_action not in _STRUCTURED_MOBILE_ACTIONS:
+        return (
+            f"Observation: [ERROR] Unsupported mobile action '{raw_action}'. "
+            f"Supported: {', '.join(sorted(_STRUCTURED_MOBILE_ACTIONS))}."
+        )
 
     state = _get_mobile_bridge_state()
     if not state.get("online"):
         return (
             f"Observation: [ERROR] {state.get('error', 'Mobile Bridge server is offline.')} "
-            "ACTION_REQUIRED: Tell the user that Mobile Bridge (port 8090) is currently offline and to check Data/logs/mobile_bridge.log or restart Jarvis. Do NOT retry."
+            f"ACTION_REQUIRED: Tell the user that Mobile Bridge (port {MOBILE_BRIDGE_PORT}) is currently offline and to check Data/logs/mobile_bridge.log or restart Jarvis. Do NOT retry."
         )
 
     active_devices = state.get("devices") or []
@@ -396,21 +464,149 @@ def handle_mobile_action(mobile_cmd: dict) -> str:
             "ACTION_REQUIRED: Ask the user to open Unified Portal (http://127.0.0.1:8000 -> Mobile Bridge), scan the QR code or run the pairing command in Termux on the same Wi-Fi, then try again. Do NOT retry."
         )
 
-    target_device = mobile_cmd.get('device_id')
-    if not target_device or target_device not in active_devices:
-        target_device = active_devices[0]
-
-    cmd_timeout = float(mobile_cmd.get('timeout', 65.0))
-    logger.info(f"Agent Sending Mobile Command to {target_device}: {command}")
-
-    url = "http://127.0.0.1:8090/api/execute"
-    payload = {"target_device": target_device, "command": command, "timeout": cmd_timeout}
+    target_device, dev_err = _resolve_mobile_target_device(mobile_cmd.get("device_id"), active_devices)
+    if dev_err:
+        return dev_err
 
     try:
-        response = requests.post(url, json=payload, timeout=cmd_timeout + 5.0)
+        cmd_timeout = max(10.0, min(float(mobile_cmd.get("timeout", 65.0)), 300.0))
+    except (ValueError, TypeError):
+        cmd_timeout = 65.0
+
+    headers = _get_mobile_bridge_headers()
+
+    if raw_action == "raw_command":
+        if not raw_command:
+            return "Observation: [ERROR] action='raw_command' requires 'termux_command'."
+        cmd_low = raw_command.lower()
+        if "termux-sms-send" in cmd_low:
+            return "Observation: [ERROR] Do not use raw_command for sending SMS. Use action='send_sms' with 'phone_number' and 'message' so user confirmation is respected."
+        if "termux-telephony-call" in cmd_low:
+            return "Observation: [ERROR] Do not use raw_command for placing calls. Use action='make_call' with 'phone_number' so user confirmation is respected."
+
+        logger.info(f"Agent Sending Raw Mobile Command to {target_device}: {raw_command}")
+        url = f"{MOBILE_BRIDGE_BASE}/api/execute"
+        payload = {"target_device": target_device, "command": raw_command, "timeout": cmd_timeout}
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=cmd_timeout + 5.0)
+            if response.status_code == 401:
+                return "Observation: [ERROR] Mobile Bridge rejected auth token (HTTP 401). Restart Jarvis to resync bridge token."
+            if response.status_code == 404:
+                return (
+                    f"Observation: [ERROR] Device '{target_device}' disconnected before the command could run. "
+                    "Ask the user to check Termux on their phone."
+                )
+            if response.status_code != 200:
+                return f"Observation: [ERROR] Bridge returned HTTP {response.status_code} -> {_extract_http_error(response)}"
+
+            data = response.json()
+            if data.get("error"):
+                if data.get("error_code") == "timeout":
+                    return f"Observation: [ERROR] Mobile command timed out on '{target_device}' -> {data['error']}"
+                return f"Observation: [ERROR] Mobile execution error -> {data['error']}"
+
+            returncode = data.get("returncode", 0)
+            result_output = data.get("result", "")
+            if returncode == 127 or ("termux-" in cmd_low and "not found" in str(result_output).lower()):
+                return (
+                    f"Observation: [FAILED] Termux command not found on '{target_device}' (exit={returncode}) -> {result_output}. "
+                    "User needs 'pkg install termux-api' and the Termux:API Android app (F-Droid) installed."
+                )
+            if returncode != 0:
+                return f"Observation: [FAILED] Command exited with code {returncode} -> {result_output}"
+            return f"Observation: {result_output if result_output else 'Command executed successfully on mobile.'}"
+        except requests.exceptions.Timeout:
+            return f"Observation: [ERROR] Timed out waiting for '{target_device}' to finish the command."
+        except requests.exceptions.ConnectionError:
+            return f"Observation: [ERROR] Lost connection to Mobile Bridge server on port {MOBILE_BRIDGE_PORT}."
+        except Exception as e:
+            return f"Observation: [ERROR] Mobile Bridge Connection Failed -> {e}"
+
+    params: Dict[str, Any] = {}
+    for field_name in (
+        "query",
+        "phone_number",
+        "message",
+        "sender",
+        "box",
+        "call_type",
+        "limit",
+        "include_ongoing",
+        "notification_id",
+        "path",
+        "target",
+        "url",
+        "provider",
+        "duration",
+        "filename",
+        "widget",
+        "title",
+        "hint",
+        "values",
+    ):
+        val = mobile_cmd.get(field_name)
+        if val is not None and val != "":
+            params[field_name] = val
+
+    edit_note = ""
+    if raw_action == "send_sms":
+        phone_number = str(params.get("phone_number") or "").strip()
+        sms_body = str(params.get("message") or "").strip()
+        if not phone_number or not sms_body:
+            return "Observation: [ERROR] action='send_sms' requires both 'phone_number' and 'message'."
+        orig_body_norm = sms_body.replace("\r\n", "\n").replace("\r", "\n").strip()
+        confirm_res = request_action_confirmation(
+            platform_name="sms",
+            to_recipient=phone_number,
+            body_text=sms_body,
+            subject_text=f"Phone SMS via {target_device}",
+        )
+        if not confirm_res.get("approved"):
+            logger.info(f"SMS to {phone_number} cancelled by user via Agent Panel.")
+            return f"Observation: [USER_CANCELLED] User cancelled sending the SMS to {phone_number} from the preview panel. Do NOT retry."
+        sms_body = str(confirm_res.get("body", sms_body)).strip()
+        params["message"] = sms_body
+        if sms_body.replace("\r\n", "\n").replace("\r", "\n").strip() != orig_body_norm:
+            edit_note = f" [NOTE: User explicitly edited the body from UI to: '{sms_body}']"
+
+    elif raw_action == "make_call":
+        phone_number = str(params.get("phone_number") or "").strip()
+        if not phone_number:
+            return "Observation: [ERROR] action='make_call' requires 'phone_number'."
+        confirm_res = request_action_confirmation(
+            platform_name="phone_call",
+            to_recipient=phone_number,
+            body_text=f"Place a direct phone call to {phone_number} from {target_device}?",
+            subject_text=f"Direct Call via {target_device}",
+        )
+        if not confirm_res.get("approved"):
+            logger.info(f"Phone call to {phone_number} cancelled by user via Agent Panel.")
+            return f"Observation: [USER_CANCELLED] User cancelled placing the phone call to {phone_number} from the preview panel. Do NOT retry."
+
+    elif raw_action == "record_audio":
+        try:
+            dur = max(1, min(int(params.get("duration") or 10), 120))
+            params["duration"] = dur
+            cmd_timeout = max(cmd_timeout, float(dur) + 25.0)
+        except (ValueError, TypeError):
+            params["duration"] = 10
+
+    logger.info(f"Agent Sending Structured Mobile Action to {target_device}: {raw_action}")
+    url = f"{MOBILE_BRIDGE_BASE}/api/structured_action"
+    payload = {
+        "device_id": target_device,
+        "action": raw_action,
+        "params": params,
+        "timeout": cmd_timeout,
+    }
+
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=cmd_timeout + 5.0)
+        if response.status_code == 401:
+            return "Observation: [ERROR] Mobile Bridge rejected auth token (HTTP 401). Restart Jarvis to resync bridge token."
         if response.status_code == 404:
             return (
-                f"Observation: [ERROR] Device '{target_device}' disconnected before the command could run. "
+                f"Observation: [ERROR] Device '{target_device}' disconnected before '{raw_action}' could run. "
                 "Ask the user to check Termux on their phone."
             )
         if response.status_code != 200:
@@ -418,34 +614,68 @@ def handle_mobile_action(mobile_cmd: dict) -> str:
 
         data = response.json()
         if data.get("error"):
-            err_code = data.get("error_code", "")
-            if err_code == "timeout":
-                return f"Observation: [ERROR] Mobile command timed out on '{target_device}' -> {data['error']}"
-            return f"Observation: [ERROR] Mobile execution error -> {data['error']}"
+            if data.get("error_code") == "timeout":
+                return f"Observation: [ERROR] Mobile action '{raw_action}' timed out on '{target_device}' -> {data['error']}"
+            return f"Observation: [ERROR] Mobile action '{raw_action}' error -> {data['error']}"
 
         returncode = data.get("returncode", 0)
-        result_output = data.get("result", "")
-        if returncode == 127 or ("termux-" in command.lower() and "not found" in str(result_output).lower()):
+        result_output = str(data.get("result") or "").strip()
+        if returncode == 127 or ("not found" in result_output.lower() and "termux-" in result_output.lower()):
             return (
-                f"Observation: [FAILED] Termux command not found on '{target_device}' (exit={returncode}) -> {result_output}. "
-                "User needs 'pkg install termux-api' and the Termux:API Android app installed."
+                f"Observation: [FAILED] Termux:API binary missing on '{target_device}' for '{raw_action}' -> {result_output}. "
+                "User needs 'pkg install termux-api' and the Termux:API Android app (F-Droid) installed."
             )
         if returncode != 0:
-            return f"Observation: [FAILED] Command exited with code {returncode} -> {result_output}"
-        return f"Observation: {result_output if result_output else 'Command executed successfully on mobile.'}"
+            return f"Observation: [FAILED] Mobile action '{raw_action}' exited with code {returncode} -> {result_output}{edit_note}"
+        return f"Observation: {result_output if result_output else f'Mobile action {raw_action} completed successfully.'}{edit_note}"
     except requests.exceptions.Timeout:
-        return f"Observation: [ERROR] Timed out waiting for '{target_device}' to finish the command."
+        return f"Observation: [ERROR] Timed out waiting for '{target_device}' to complete '{raw_action}'."
     except requests.exceptions.ConnectionError:
-        return "Observation: [ERROR] Lost connection to Mobile Bridge server on port 8090."
+        return f"Observation: [ERROR] Lost connection to Mobile Bridge server on port {MOBILE_BRIDGE_PORT}."
     except Exception as e:
         return f"Observation: [ERROR] Mobile Bridge Connection Failed -> {e}"
 
 
 @with_observation
 def handle_file_transfer(transfer_cmd: dict) -> str:
-    direction = transfer_cmd.get('direction')
-    device_id = transfer_cmd.get('device_id')
-    file_paths = transfer_cmd.get('file_paths') or []
+    headers = _get_mobile_bridge_headers()
+    job_id = str(transfer_cmd.get("job_id") or "").strip()
+    cancel_flag = bool(transfer_cmd.get("cancel", False))
+
+    if job_id and not transfer_cmd.get("file_paths"):
+        try:
+            if cancel_flag:
+                resp = requests.post(
+                    f"{MOBILE_BRIDGE_BASE}/api/transfer/cancel/{job_id}",
+                    headers=headers,
+                    timeout=10.0,
+                )
+                if resp.status_code != 200:
+                    return f"Observation: [ERROR] Could not cancel transfer '{job_id}' -> {_extract_http_error(resp)}"
+                return f"Observation: Cancellation requested for transfer job '{job_id}'."
+            resp = requests.get(
+                f"{MOBILE_BRIDGE_BASE}/api/transfer/status/{job_id}",
+                headers=headers,
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
+                return f"Observation: [ERROR] Transfer job '{job_id}' lookup failed -> {_extract_http_error(resp)}"
+            st = resp.json()
+            total_mb = round((st.get("total_bytes") or 0) / (1024 ** 2), 1)
+            done_mb = round((st.get("transferred_bytes") or 0) / (1024 ** 2), 1)
+            err_part = f" | Error: {st.get('error')}" if st.get("error") else ""
+            return (
+                f"Observation: Transfer Job '{job_id}' | Status: {st.get('status')} | "
+                f"Progress: {st.get('percent', 0)}% ({done_mb}/{total_mb} MB) | "
+                f"Direction: {st.get('direction')} | Current: {st.get('current_file')} | "
+                f"Destination: {st.get('destination')}{err_part}"
+            )
+        except Exception as e:
+            return f"Observation: [ERROR] Failed to check transfer job '{job_id}' -> {e}"
+
+    direction = transfer_cmd.get("direction")
+    device_id = transfer_cmd.get("device_id")
+    file_paths = transfer_cmd.get("file_paths") or []
 
     if direction not in ("pc_to_mobile", "mobile_to_pc"):
         return f"Observation: [ERROR] Invalid transfer direction '{direction}'. Use 'pc_to_mobile' or 'mobile_to_pc'."
@@ -457,7 +687,7 @@ def handle_file_transfer(transfer_cmd: dict) -> str:
     if not state.get("online"):
         return (
             f"Observation: [ERROR] {state.get('error', 'Mobile Bridge server is offline.')} "
-            "ACTION_REQUIRED: Tell the user that Mobile Bridge (port 8090) is offline and to check Data/logs/mobile_bridge.log or restart Jarvis. Do NOT retry."
+            f"ACTION_REQUIRED: Tell the user that Mobile Bridge (port {MOBILE_BRIDGE_PORT}) is offline and to check Data/logs/mobile_bridge.log or restart Jarvis. Do NOT retry."
         )
 
     active_devices = state.get("devices") or []
@@ -467,54 +697,72 @@ def handle_file_transfer(transfer_cmd: dict) -> str:
             "ACTION_REQUIRED: Ask the user to open Unified Portal (http://127.0.0.1:8000 -> Mobile Bridge) and pair their phone in Termux first. Do NOT retry."
         )
 
-    if not device_id or device_id not in active_devices:
-        device_id = active_devices[0]
+    target_device, dev_err = _resolve_mobile_target_device(device_id, active_devices)
+    if dev_err:
+        return dev_err
 
     normalized_paths = []
     for p in file_paths:
         p_clean = str(p).strip()
         low = p_clean.lower()
-        if direction == 'mobile_to_pc' and low in ("latest_photo", "last_photo", "__latest_photo__"):
+        if direction == "mobile_to_pc" and low in ("latest_photo", "last_photo", "__latest_photo__"):
             normalized_paths.append("__latest_photo__")
-        elif direction == 'mobile_to_pc' and low in ("latest_screenshot", "last_screenshot", "screenshot", "__latest_screenshot__"):
+        elif direction == "mobile_to_pc" and low in ("latest_screenshot", "last_screenshot", "screenshot", "__latest_screenshot__"):
             normalized_paths.append("__latest_screenshot__")
-        elif direction == 'pc_to_mobile':
+        elif direction == "pc_to_mobile":
             normalized_paths.append(os.path.abspath(p_clean.replace("\\", "/")))
         else:
             normalized_paths.append(p_clean)
 
-    if direction == 'pc_to_mobile':
+    if direction == "pc_to_mobile":
         missing = [p for p in normalized_paths if not os.path.isfile(p)]
         if missing:
             return f"Observation: [ERROR] Files not found on PC: {missing}"
 
-    url = "http://127.0.0.1:8090/api/transfer"
-    http_timeout = max(65.0, 25.0 * len(normalized_paths))
+    url = f"{MOBILE_BRIDGE_BASE}/api/transfer"
+    http_timeout = max(95.0, 35.0 * len(normalized_paths))
     payload = {
         "direction": direction,
-        "device_id": device_id,
+        "device_id": target_device,
         "file_paths": normalized_paths,
+        "background": bool(transfer_cmd.get("background", False)),
     }
 
     try:
-        response = requests.post(url, json=payload, timeout=http_timeout)
+        response = requests.post(url, json=payload, headers=headers, timeout=http_timeout)
+        if response.status_code == 401:
+            return "Observation: [ERROR] Mobile Bridge rejected auth token (HTTP 401). Restart Jarvis to resync bridge token."
         if response.status_code == 404:
-            return f"Observation: [ERROR] Device '{device_id}' disconnected during transfer."
+            return f"Observation: [ERROR] Device '{target_device}' disconnected during transfer."
         if response.status_code != 200:
             return f"Observation: [ERROR] Transfer failed (HTTP {response.status_code}) -> {_extract_http_error(response)}"
         data = response.json()
-        if data.get("status") != "success":
+        status = data.get("status")
+        if status == "started" and data.get("background"):
+            total_bytes = int(data.get("total_bytes") or 0)
+            size_label = (
+                f"{round(total_bytes / (1024 ** 3), 2)} GB"
+                if total_bytes >= (1024 ** 3)
+                else f"{round(total_bytes / (1024 ** 2), 1)} MB"
+            )
+            return (
+                f"Observation: Large file transfer started in BACKGROUND (job_id={data.get('job_id')}) | "
+                f"Size: {size_label} | Direction: {direction} | Device: {target_device} | "
+                f"Destination: {data.get('destination')} | Files: {', '.join(data.get('files') or [])}. "
+                "Live progress is visible on the Unified Portal (http://127.0.0.1:8000 -> Mobile Bridge) and Jarvis will announce completion automatically. Call 'complete_task' now."
+            )
+        if status != "success":
             return f"Observation: [ERROR] Transfer failed -> {data.get('error', data)}"
         transferred_files = data.get("files", [])
         destination = data.get("destination", "")
         return (
             f"Observation: Successfully transferred {len(transferred_files)} file(s) "
-            f"({direction}) with {device_id}. Destination: {destination} | Files: {', '.join(transferred_files)}"
+            f"({direction}) with {target_device}. Destination: {destination} | Files: {', '.join(transferred_files)}"
         )
     except requests.exceptions.Timeout:
-        return f"Observation: [ERROR] File transfer timed out while communicating with '{device_id}'."
+        return f"Observation: [ERROR] File transfer timed out while communicating with '{target_device}'."
     except requests.exceptions.ConnectionError:
-        return "Observation: [ERROR] Lost connection to Mobile Bridge server on port 8090."
+        return f"Observation: [ERROR] Lost connection to Mobile Bridge server on port {MOBILE_BRIDGE_PORT}."
     except Exception as e:
         return f"Observation: [ERROR] File Transfer Connection Failed -> {e}"
 
