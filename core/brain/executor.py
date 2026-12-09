@@ -3,6 +3,7 @@ from typing import Dict, List, Callable, Any
 from concurrent.futures import ThreadPoolExecutor
 from core.logger.logger import logger
 from core.utils.shutdown import is_shutdown
+from core.ui.terminalUi import terminal_ui
 from tools.OpenCloseApps.open_any import open_any_app, open_url, open_urls_batch
 from tools.OpenCloseApps.close_any import close_any_app
 from tools.ImageGeneration.generate_image import handle_image_command
@@ -93,12 +94,19 @@ def request_action_confirmation(
             }
 
             push_sock.send_json(payload)
+            terminal_ui.show_confirmation(platform_name, to_recipient, state="waiting")
 
             poller = zmq.Poller()
             poller.register(pull_sock, zmq.POLLIN)
 
             while (time.time() - wait_start) < timeout:
                 if is_shutdown():
+                    terminal_ui.show_confirmation(
+                        platform_name,
+                        to_recipient,
+                        state="cancelled",
+                        detail="shutdown",
+                    )
                     return {"approved": False, "subject": subject_text, "body": body_text}
 
                 socks = dict(poller.poll(200))
@@ -108,15 +116,36 @@ def request_action_confirmation(
                         waited = time.time() - wait_start
                         with _CONFIRM_WAIT_LOCK:
                             _TOTAL_CONFIRM_WAIT_SECONDS += waited
+                        approved = bool(reply.get("approved", False))
+                        new_subj = reply.get("subject", subject_text)
+                        new_body = reply.get("body", body_text)
+                        edited = (
+                            str(new_subj or "").strip() != str(subject_text or "").strip()
+                            or str(new_body or "").strip() != str(body_text or "").strip()
+                        )
+                        if approved:
+                            terminal_ui.show_confirmation(
+                                platform_name,
+                                to_recipient,
+                                state="approved",
+                                detail="edited" if edited else "",
+                            )
+                        else:
+                            terminal_ui.show_confirmation(
+                                platform_name,
+                                to_recipient,
+                                state="cancelled",
+                            )
                         return {
-                            "approved": bool(reply.get("approved", False)),
-                            "subject": reply.get("subject", subject_text),
-                            "body": reply.get("body", body_text),
+                            "approved": approved,
+                            "subject": new_subj,
+                            "body": new_body,
                         }
 
             waited = time.time() - wait_start
             with _CONFIRM_WAIT_LOCK:
                 _TOTAL_CONFIRM_WAIT_SECONDS += waited
+            terminal_ui.show_confirmation(platform_name, to_recipient, state="timeout")
             return {"approved": False, "subject": subject_text, "body": body_text}
         except Exception as e:
             logger.error(f"Confirmation UI bridge error: {e}")
@@ -137,10 +166,12 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
         logger.info(message)
 
     try:
+        mute_voice = bool(result.get("mute_voice", False))
         response_text = result.get('response', '')
         if response_text:
             log_action(f"🤖 JARVIS: {response_text}")
-            executor.submit(speak, response_text)
+            if not mute_voice:
+                executor.submit(speak, response_text)
 
         if result.get("agent_executed"):
             logger.debug("🤖 Agent tool execution complete. Skipping duplicate async execution.")
@@ -153,8 +184,13 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
                 try:
                     pywhatkit.playonyt(query)
                 except Exception as e:
-                    logger.error(f"❌ Failed to play on YouTube. Error: {e}\n{traceback.format_exc()}")
-                    executor.submit(speak, "Sorry sir, YouTube par play karne mein error aa gaya.")
+                    logger.error(
+                        f"❌ Failed to play on YouTube. Error: {e}\n{traceback.format_exc()}",
+                        extra={"ui_shown": True},
+                    )
+                    terminal_ui.show_notice("YouTube", f"Playback failed: {e}", level="error")
+                    if not mute_voice:
+                        executor.submit(speak, "Sorry sir, YouTube par play karne mein error aa gaya.")
             executor.submit(play_on_youtube, youtube_query)
 
         if result.get('apps_to_open'):
@@ -164,9 +200,17 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
                     if opened:
                         log_action(f"✅ Opened Apps: {', '.join(opened)}")
                     else:
-                        logger.warning(f"⚠️ Failed to open some/all apps: {', '.join(apps)}")
+                        logger.warning(
+                            f"⚠️ Failed to open some/all apps: {', '.join(apps)}",
+                            extra={"ui_shown": True},
+                        )
+                        terminal_ui.show_notice("Apps", f"Could not open: {', '.join(apps)}", level="warning")
                 except Exception as e:
-                    logger.error(f"❌ App opening failed: {e}\n{traceback.format_exc()}")
+                    logger.error(
+                        f"❌ App opening failed: {e}\n{traceback.format_exc()}",
+                        extra={"ui_shown": True},
+                    )
+                    terminal_ui.show_notice("Apps", f"Open failed: {e}", level="error")
             executor.submit(thread_open, result['apps_to_open'])
 
         if result.get('apps_to_close'):
@@ -176,9 +220,17 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
                     if closed:
                         log_action(f"✅ Closed Apps: {', '.join(closed)}")
                     else:
-                        logger.warning(f"⚠️ Failed to close some/all apps: {', '.join(apps)}")
+                        logger.warning(
+                            f"⚠️ Failed to close some/all apps: {', '.join(apps)}",
+                            extra={"ui_shown": True},
+                        )
+                        terminal_ui.show_notice("Apps", f"Could not close: {', '.join(apps)}", level="warning")
                 except Exception as e:
-                    logger.error(f"❌ App closing failed: {e}\n{traceback.format_exc()}")
+                    logger.error(
+                        f"❌ App closing failed: {e}\n{traceback.format_exc()}",
+                        extra={"ui_shown": True},
+                    )
+                    terminal_ui.show_notice("Apps", f"Close failed: {e}", level="error")
             executor.submit(thread_close, result['apps_to_close'])
 
         if result.get('urls_to_open'):
@@ -187,7 +239,8 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
                 for msg in opened_msgs:
                     log_action(f"🔗 {msg}")
                 for msg in failed_msgs:
-                    logger.error(f"❌ {msg}")
+                    logger.error(f"❌ {msg}", extra={"ui_shown": True})
+                    terminal_ui.show_notice("Browser", msg, level="error")
             executor.submit(thread_open_urls, result['urls_to_open'])
 
         if result.get('volume'):
@@ -220,7 +273,7 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
                     shot_filename = result.get('screenshot_filename') or f"jarvis_screenshot_{int(time.time())}.png"
                     msg = SystemController.capture_screenshot(filename=shot_filename, save_dir=temp_dir)
                     log_action(f"📸 {msg}")
-                    if not response_text:
+                    if not response_text and not mute_voice:
                         executor.submit(speak, "Screenshot save ho gaya sir.")
                 elif action in ['lock', 'sleep']:
                     time.sleep(0.8)
@@ -254,7 +307,10 @@ def with_observation(func):
                 return str(result)
             return f"Observation: {result}"
         except Exception as e:
-            logger.error(f"❌ Tool execution failed in {func.__name__}: {e}\n{traceback.format_exc()}")
+            logger.error(
+                f"❌ Tool execution failed in {func.__name__}: {e}\n{traceback.format_exc()}",
+                extra={"ui_shown": True},
+            )
             return f"Observation: [ERROR] Tool runtime crash: {str(e)}"
     return wrapper
 
@@ -1293,26 +1349,44 @@ def execute_single_tool_sync(action_dict: Dict[str, any]) -> str:
 
 from concurrent.futures import as_completed
 
-def execute_tools_parallel(action_dict: Dict[str, any]):
+def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_tool_done=None):
     observations = []
     image_payload = None
-    
+
     def run_tool(t_name, t_data):
-        if _is_mcp_tool(t_name):
+        started = time.perf_counter()
+        if callable(on_tool_start):
             try:
-                res = _dispatch_mcp(t_name, t_data)
-                if isinstance(res, dict):
-                    return res
-                return f"[{t_name} Result]:\n{res}"
-            except Exception as e:
-                return f"[{t_name} Result]:\nObservation: [ERROR] [MCP] dispatch failed: {e}"
-        handler = TOOL_REGISTRY.get(t_name)
-        if handler:
-            res = handler(t_data)
-            if isinstance(res, dict):
-                return res
-            return f"[{t_name} Result]:\n{res}"
-        return f"[{t_name} Result]: Tool not found in registry."
+                on_tool_start(t_name)
+            except Exception:
+                pass
+        try:
+            if _is_mcp_tool(t_name):
+                try:
+                    res = _dispatch_mcp(t_name, t_data)
+                except Exception as e:
+                    res = f"Observation: [ERROR] [MCP] dispatch failed: {e}"
+            else:
+                handler = TOOL_REGISTRY.get(t_name)
+                if handler:
+                    res = handler(t_data)
+                else:
+                    res = "Tool not found in registry."
+        except Exception as e:
+            logger.error(
+                f"❌ Tool execution crashed in {t_name}: {e}\n{traceback.format_exc()}",
+                extra={"ui_shown": True},
+            )
+            res = f"Observation: [ERROR] Tool runtime crash: {e}"
+        elapsed = time.perf_counter() - started
+        if callable(on_tool_done):
+            try:
+                on_tool_done(t_name, res, elapsed)
+            except Exception:
+                pass
+        if isinstance(res, dict):
+            return res
+        return f"[{t_name} Result]:\n{res}"
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         futures = []

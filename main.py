@@ -33,7 +33,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(write_through=True)
 
-from core.logger.logger import logger, set_console_logging
+from core.logger.logger import logger, set_console_logging, configure_ui_log_bridge
 from core.ui.terminalUi import terminal_ui
 from terminalCommands import handle_cli_commands, create_lock_file, remove_lock_file, is_jarvis_running
 
@@ -796,6 +796,14 @@ def shutdown_jarvis(reason="Shutdown signal received", exit_code=0):
     except Exception:
         pass
 
+    if "Proactive.proactive_agent" in sys.modules:
+        try:
+            from Proactive.proactive_agent import stop_proactive_agent
+            stop_proactive_agent()
+            logger.info("Proactive agent stopped successfully.")
+        except Exception as e:
+            logger.error(f"Error stopping proactive agent: {e}")
+
     try:
         from core.main.ServiceWatchdog import stop_watchdog
         stop_watchdog()
@@ -1029,7 +1037,14 @@ def run_jarvis():
 
     args = [arg.lower() for arg in sys.argv[1:]]
     debug_mode = "--debug" in args or "debug" in args
+    verbose_mode = ("--verbose" in args or "-v" in args) and not debug_mode
     set_console_logging(debug_mode)
+    terminal_ui.set_mode(verbose=verbose_mode, debug=debug_mode)
+    configure_ui_log_bridge(
+        callback=terminal_ui.show_notice,
+        enabled=not debug_mode,
+        verbose=verbose_mode,
+    )
 
     register_shutdown_handlers()
     render_banner(state="BOOTING", clear=True)
@@ -1142,17 +1157,23 @@ def run_jarvis():
         try:
             start_proactive_agent(memory, is_jarvis_busy)
         except Exception as e:
-            logger.error(f"Failed to start proactive agent: {e}")
+            logger.error(f"Failed to start proactive agent: {e}", extra={"ui_shown": True})
+            terminal_ui.set_service_status("proactive", "failed", "start error")
 
     threading.Thread(target=start_proactive_background, daemon=True).start()
 
-    if not no_wake and mic_available:
-        try:
-            stt.start_background_wake_word_listener()
-        except Exception as e:
-            logger.error(f"Failed to start wake word listener: {e}")
+    if no_wake:
+        terminal_ui.set_service_status("voice", "skipped", "no_wake mode")
     elif not mic_available:
         logger.warning("Skipping wake word listener — microphone not available.")
+        terminal_ui.set_service_status("voice", "skipped", "no mic (text-only)")
+    else:
+        try:
+            stt.start_background_wake_word_listener()
+            terminal_ui.set_service_status("voice", "ready", "wake word active")
+        except Exception as e:
+            logger.error(f"Failed to start wake word listener: {e}", extra={"ui_shown": True})
+            terminal_ui.set_service_status("voice", "failed", "wake word error")
 
     lock_console_window()
 

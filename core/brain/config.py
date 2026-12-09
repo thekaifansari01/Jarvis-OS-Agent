@@ -5,6 +5,8 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "Data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR = DATA_DIR / "logs"
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 
@@ -116,7 +118,7 @@ CONFIG = {
     "AGENT_TIMEOUT":              _env_int("AGENT_TIMEOUT", 14400),
     "AGENT_RETRY_LIMIT":          _env_int("AGENT_RETRY_LIMIT", 4),
     "AGENT_SCRATCHPAD_MAX_CHARS": _env_int("AGENT_SCRATCHPAD_MAX_CHARS", 1000000),
-    "LOG_FILE":                   str(DATA_DIR / "jarvis.log"),
+    "LOG_FILE":                   str(LOGS_DIR / "jarvis.log"),
 }
 
 
@@ -143,7 +145,7 @@ def validate_config() -> list:
 
 
 __all__ = [
-    "PROJECT_ROOT", "DATA_DIR",
+    "PROJECT_ROOT", "DATA_DIR", "LOGS_DIR",
     "GEMINI_API_KEY",
     "TOGETHER_API_KEY", "TAVILY_API_KEY",
     "PRIMARY_API_KEY", "PRIMARY_BASE_URL", "PRIMARY_MODEL", "PRIMARY_THINKING_ENABLED",

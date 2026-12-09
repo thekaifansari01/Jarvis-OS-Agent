@@ -8,6 +8,7 @@ from core.logger.logger import logger
 from core.security import load_decrypted_token
 from core.main.CommandHandler import main_command_processor, is_jarvis_busy
 from core.ui.telegram_status import set_telegram_context, clear_telegram_context
+from core.ui.terminalUi import terminal_ui
 
 _bot_instance = None
 _bot_thread = None
@@ -176,6 +177,7 @@ def start_telegram_remote_listener() -> bool:
                         if _global_memory and hasattr(_global_memory, "add_live_feedback"):
                             try:
                                 _global_memory.add_live_feedback(cmd_text)
+                                terminal_ui.show_notice("Live Feedback (Telegram)", cmd_text[:120], level="info")
                                 bot.reply_to(message, "🔄 Jarvis is busy. Your input was added as live feedback.")
                             except Exception as e:
                                 logger.error(f"Failed to add Telegram live feedback: {e}")
@@ -183,7 +185,8 @@ def start_telegram_remote_listener() -> bool:
                         if _global_memory is not None:
                             if not hasattr(_global_memory, "ephemeral") or not isinstance(_global_memory.ephemeral, dict):
                                 _global_memory.ephemeral = {}
-                            _global_memory.ephemeral["force_silent_agentic"] = is_silent
+                            _global_memory.ephemeral["force_silent_agentic"] = True
+                            _global_memory.ephemeral["mute_voice"] = bool(is_silent)
 
                         set_telegram_context(message.chat.id, _telegram_sender_callback)
 

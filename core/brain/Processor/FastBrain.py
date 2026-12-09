@@ -203,7 +203,16 @@ def _handle_system_controller(tool_args_str: str, result: dict) -> Tuple[Optiona
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
-        logger.error(f"❌ Failed to parse system_controller arguments: {e}\n{traceback.format_exc()}")
+        logger.error(
+            f"❌ Failed to parse system_controller arguments: {e}\n{traceback.format_exc()}",
+            extra={"ui_shown": True},
+        )
+        terminal_ui.show_tool_event(
+            "system_controller",
+            "invalid arguments",
+            status="error",
+            error_detail=str(e)[:140],
+        )
         return None, False
 
     if not isinstance(args, dict):
@@ -281,6 +290,7 @@ def _handle_quick_web_search(
         logger.warning("⚠️ quick_web_search invoked with empty query")
         return "[sad] Sorry bhai, search query empty tha."
 
+    t_search = time.perf_counter()
     logger.info(f"🔍 Quick web search initiated | query='{query}'")
     terminal_ui.show_tool_event("quick_web_search", query, status="running")
 
@@ -292,28 +302,48 @@ def _handle_quick_web_search(
         from tools.SearchTools.WebSearch import quick_snippet_search
         search_data = quick_snippet_search(query, max_results=2)
     except Exception as e:
-        logger.error(f"❌ Quick web search failed: {e}\n{traceback.format_exc()}")
-        terminal_ui.show_tool_event("quick_web_search", query, status="error")
+        logger.error(
+            f"❌ Quick web search failed: {e}\n{traceback.format_exc()}",
+            extra={"ui_shown": True},
+        )
+        terminal_ui.show_tool_event(
+            "quick_web_search",
+            query,
+            status="error",
+            duration_s=time.perf_counter() - t_search,
+            error_detail=str(e)[:140],
+        )
         return "[sad] Sorry bhai, abhi live data fetch karne mein dikkat aa rahi hai."
 
+    search_elapsed = time.perf_counter() - t_search
     search_text = str(search_data or "").strip()
     if (
         not search_text
         or search_text.startswith("Observation: Error")
         or "ACTION_REQUIRED:" in search_text
     ):
-        logger.warning(f"⚠️ Quick web search returned error payload: {search_text[:160]}")
-        terminal_ui.show_tool_event("quick_web_search", query, status="error")
+        logger.warning(
+            f"⚠️ Quick web search returned error payload: {search_text[:160]}",
+            extra={"ui_shown": True},
+        )
+        err_line = search_text.replace("Observation:", "").strip().splitlines()[0][:140] if search_text else "empty search response"
+        terminal_ui.show_tool_event(
+            "quick_web_search",
+            query,
+            status="error",
+            duration_s=search_elapsed,
+            error_detail=err_line,
+        )
         if "TAVILY_API_KEY" in search_text:
             return "[sad] Bhai, TAVILY_API_KEY missing hai .env mein. https://tavily.com se free key add karke Jarvis restart karo."
         return "[sad] Sorry bhai, abhi live search response nahi aaya. Thodi der baad try karo."
 
     if search_text.startswith("Observation: Info"):
-        terminal_ui.show_tool_event("quick_web_search", query, status="ok")
+        terminal_ui.show_tool_event("quick_web_search", query, status="ok", duration_s=search_elapsed)
         return "[calm] Bhai, is query ke liye koi fresh live result nahi mila. Thoda specific pooch lo."
 
     logger.info(f"✅ Snippets fetched | chars={len(search_text)}")
-    terminal_ui.show_tool_event("quick_web_search", query, status="ok")
+    terminal_ui.show_tool_event("quick_web_search", query, status="ok", duration_s=search_elapsed)
 
     summary_messages = [{"role": "system", "content": FAST_SEARCH_SUMMARY_PROMPT}]
     if recent_messages:
@@ -412,7 +442,11 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
         clear_telegram_context()
         return make_result(err_msg, priority="high")
     except Exception as e:
-        logger.error(f"❌ Escalation to Agentic failed: {e}\n{traceback.format_exc()}")
+        logger.error(
+            f"❌ Escalation to Agentic failed: {e}\n{traceback.format_exc()}",
+            extra={"ui_shown": True},
+        )
+        terminal_ui.show_notice("FastBrain", f"Escalation failed: {str(e)[:120]}", level="error")
         err_msg = "[sad] Bhai, Agentic Brain se connect nahi ho paya. Internet check karo ya thodi der baad try karo."
         if not is_silent:
             update_typing_status("completed", err_msg)
@@ -467,6 +501,13 @@ def _build_proactive_reveal_block(reveal_items: list) -> str:
 def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, any]]:
     start_ts = time.perf_counter()
     is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
+    cmd_source = str(ephemeral.get("command_source") or "").strip() if isinstance(ephemeral, dict) else ""
+    mute_voice = bool(ephemeral.get("command_mute_voice", False)) if isinstance(ephemeral, dict) else False
+    response_tags = []
+    if cmd_source == "telegram_bot":
+        response_tags.append("telegram")
+    if mute_voice:
+        response_tags.append("silent")
 
     if isinstance(ephemeral, dict) and ephemeral.pop("proactive_declined", False):
         decline_msg = "[calm] Theek hai bhai, jab sunna ho bata dena."
@@ -477,13 +518,17 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             decline_msg,
             brain="FAST",
             elapsed_s=time.perf_counter() - start_ts,
+            tags=response_tags,
         )
         send_telegram_update(final_response=decline_msg)
         clear_telegram_context()
         return make_result(decline_msg, priority="high")
 
     if not fast_client:
-        logger.error("❌ Fast Brain client not initialized. Check FAST_BRAIN_API_KEY.")
+        logger.error(
+            "❌ Fast Brain client not initialized. Check FAST_BRAIN_API_KEY.",
+            extra={"ui_shown": True},
+        )
         err_msg = "[sad] Bhai, FAST_BRAIN_API_KEY missing hai .env mein. ACTION_REQUIRED: Add FAST_BRAIN_API_KEY to .env file and restart Jarvis."
         terminal_ui.show_notice("FastBrain", "FAST_BRAIN_API_KEY missing in .env", level="error")
         if not is_remote_silent:
@@ -664,6 +709,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             result["response"] or "[silent execution]",
             brain="FAST",
             elapsed_s=time.perf_counter() - start_ts,
+            tags=response_tags,
         )
 
         logger.info(
@@ -679,7 +725,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         return result
 
     except Exception as e:
-        logger.error(f"❌ Fast Brain fatal error: {e}\n{traceback.format_exc()}")
+        logger.error(
+            f"❌ Fast Brain fatal error: {e}\n{traceback.format_exc()}",
+            extra={"ui_shown": True},
+        )
         err_msg = "[sad] Bhai, Fast Brain mein kuch gadbad ho gayi. Please dubara try karo."
         terminal_ui.show_notice("FastBrain", str(e)[:140], level="error")
         if not is_remote_silent:

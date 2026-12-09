@@ -115,6 +115,7 @@ class GenericSemanticRouter:
 
     def analyze_route_full(self, command: str, history_context: str = "") -> Optional[Dict[str, Any]]:
         if not self.api_key:
+            terminal_ui.show_verbose("Router", "ROUTER_API_KEY missing — using local regex router", level="warning")
             return None
 
         trimmed_history = history_context[-800:].strip() if history_context else "No recent history."
@@ -215,7 +216,7 @@ class GenericSemanticRouter:
                 )
                 return parsed
             else:
-                logger.warning(f"Router API non-200 status ({response.status_code}): {response.text[:100]}")
+                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:100]}")
 
         except Exception as e:
             logger.warning(f"Router API failed ({e}). Attempting Fast Brain (Tier 2) fallback...")

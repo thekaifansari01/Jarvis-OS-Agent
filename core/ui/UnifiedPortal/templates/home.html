@@ -520,7 +520,7 @@ h1, h2, h3, h4 {
 /* LAUNCH CARDS */
 .launch-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 16px;
   margin-bottom: 24px;
 }
@@ -609,6 +609,19 @@ h1, h2, h3, h4 {
   margin-top: 6px;
 }
 .launch-card.mobile-theme .launch-action { color: var(--accent-2); }
+.launch-card.logs-theme:hover {
+  border-color: rgba(16,185,129,0.35);
+  box-shadow: 0 16px 48px rgba(0,0,0,0.4), 0 0 40px rgba(16,185,129,0.1);
+}
+.launch-card.logs-theme::before {
+  background: radial-gradient(500px circle at var(--mx) var(--my), rgba(16,185,129,0.1), transparent 40%);
+}
+.launch-card.logs-theme .launch-icon {
+  background: linear-gradient(135deg, rgba(16,185,129,0.16), rgba(0,212,255,0.1));
+  border-color: rgba(16,185,129,0.3);
+  color: var(--success);
+}
+.launch-card.logs-theme .launch-action { color: var(--success); }
 .launch-action .material-symbols-outlined {
   font-size: 15px;
   transition: transform 0.2s;
@@ -1614,6 +1627,136 @@ textarea {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+.logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255,255,255,0.015);
+}
+.logs-select {
+  background: rgba(2,6,23,0.75);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11.5px;
+  min-width: 190px;
+  outline: none;
+}
+.logs-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0,212,255,0.14);
+}
+.level-pills {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(2,6,23,0.65);
+  border: 1px solid var(--border);
+}
+.level-pill {
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  transition: all 0.16s ease;
+}
+.level-pill:hover { color: var(--text); }
+.level-pill.active {
+  color: #fff;
+  background: rgba(0,212,255,0.18);
+}
+.level-pill.lvl-warn.active {
+  color: #fde68a;
+  background: rgba(245,158,11,0.22);
+}
+.level-pill.lvl-err.active {
+  color: #fecaca;
+  background: rgba(239,68,68,0.25);
+}
+.logs-search {
+  flex: 1;
+  width: auto;
+  min-width: 180px;
+}
+.logs-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.logs-console {
+  height: 540px;
+  overflow-y: auto;
+  padding: 12px 14px;
+  background: rgba(2,6,23,0.8);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.log-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border-left: 2px solid transparent;
+  word-break: break-word;
+}
+.log-row:hover { background: rgba(255,255,255,0.03); }
+.log-row.lvl-WARNING {
+  border-left-color: var(--warning);
+  background: rgba(245,158,11,0.04);
+}
+.log-row.lvl-ERROR, .log-row.lvl-CRITICAL {
+  border-left-color: var(--danger);
+  background: rgba(239,68,68,0.07);
+}
+.log-ts {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  min-width: 82px;
+}
+.log-lvl {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  min-width: 66px;
+  text-align: center;
+  letter-spacing: 0.04em;
+}
+.log-lvl.INFO { color: #38bdf8; background: rgba(56,189,248,0.12); }
+.log-lvl.DEBUG { color: #94a3b8; background: rgba(148,163,184,0.12); }
+.log-lvl.WARNING { color: #fbbf24; background: rgba(245,158,11,0.16); }
+.log-lvl.ERROR { color: #f87171; background: rgba(239,68,68,0.18); }
+.log-lvl.CRITICAL { color: #fff; background: rgba(220,38,38,0.75); }
+.log-mod {
+  color: #c084fc;
+  flex-shrink: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-msg {
+  color: var(--text-dim);
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+}
+.log-row.lvl-ERROR .log-msg, .log-row.lvl-CRITICAL .log-msg { color: #fecaca; }
+.log-row.lvl-WARNING .log-msg { color: #fde68a; }
 .toast {
   position: fixed;
   bottom: 24px;
@@ -1767,6 +1910,11 @@ textarea {
         <span>Mobile Bridge</span>
         <span class="nav-badge" id="mobile-nav-badge">0</span>
       </button>
+      <button class="nav-item" data-view="logs">
+        <span class="material-symbols-outlined">terminal</span>
+        <span>Live Logs</span>
+        <span class="nav-badge" id="logs-nav-badge">IDLE</span>
+      </button>
     </nav>
 
     <div class="sidebar-status">
@@ -1853,6 +2001,18 @@ textarea {
             <span class="material-symbols-outlined">arrow_forward</span>
           </div>
         </button>
+
+        <button class="launch-card logs-theme" onclick="switchView('logs')">
+          <div class="launch-icon">
+            <span class="material-symbols-outlined">terminal</span>
+          </div>
+          <h3>Live Logs</h3>
+          <p>Inspect real-time telemetry across Jarvis Core, Mobile Bridge, Baileys, Agent Panel, and Portal with instant level filters and search.</p>
+          <div class="launch-action">
+            Open Log Stream
+            <span class="material-symbols-outlined">arrow_forward</span>
+          </div>
+        </button>
       </div>
 
       <div class="section-title">
@@ -1927,7 +2087,7 @@ textarea {
         <p style="color: var(--text-dim); line-height: 1.7; font-size: 13px;">
           JARVIS is built by <strong style="color: var(--text);">Kaif Ansari</strong> — a solo developer who wanted an autonomous OS agent that respects hardware limits. It combines a fast stateless "FastBrain" for quick tasks with a stateful "AgenticBrain" for multi-step engineering — routed by a semantic router with 3-tier fallback.
           <br><br>
-          This portal is your control center. Use the sidebar to jump into <strong style="color: var(--accent);">Knowledge Indexer</strong> for RAG management, or <strong style="color: var(--accent-2);">Mobile Bridge</strong> to pair and control your Android. Every service is watchdoge-protected — if one crashes, it auto-restarts.
+          This portal is your control center. Use the sidebar to jump into <strong style="color: var(--accent);">Knowledge Indexer</strong> for RAG management, <strong style="color: var(--accent-2);">Mobile Bridge</strong> to pair and control your Android, or <strong style="color: var(--success);">Live Logs</strong> for real-time telemetry. Every service is watchdog-protected — if one crashes, it auto-restarts.
         </p>
       </div>
     </section>
@@ -2197,6 +2357,71 @@ textarea {
       </div>
     </section>
 
+    <section class="view" id="view-logs">
+      <div class="page-head">
+        <div class="page-eyebrow">Live Logs</div>
+        <h1>System <span class="gradient-text">telemetry</span>.</h1>
+        <p>Real-time filtered stream across Jarvis Core and all background service logs. Connects lazily only while this tab is open.</p>
+      </div>
+
+      <div class="stats-row">
+        <div class="stat-card"><div class="stat-value" id="log-stat-source">jarvis.log</div><div class="stat-label">Active Log</div></div>
+        <div class="stat-card"><div class="stat-value" id="log-stat-lines">0</div><div class="stat-label">Visible Lines</div></div>
+        <div class="stat-card"><div class="stat-value" id="log-stat-errors">0</div><div class="stat-label">Total Errors</div></div>
+        <div class="stat-card"><div class="stat-value" id="log-stat-stream">Idle</div><div class="stat-label">Stream Status</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="logs-toolbar">
+          <select class="logs-select" id="log-source-select" aria-label="Log source">
+            <option value="jarvis">Jarvis Core (jarvis.log)</option>
+            <option value="mobile">Mobile Bridge (mobile_bridge.log)</option>
+            <option value="portal">Unified Portal (portal.log)</option>
+            <option value="baileys">WhatsApp Baileys (baileys.log)</option>
+            <option value="panel">Agent Panel (agent_panel.log)</option>
+            <option value="stt">STT Popup (stt_popup.log)</option>
+            <option value="fault">Faulthandler (faulthandler.log)</option>
+          </select>
+
+          <div class="level-pills" id="log-level-pills">
+            <button class="level-pill active" type="button" data-level="ALL">ALL</button>
+            <button class="level-pill" type="button" data-level="INFO">INFO+</button>
+            <button class="level-pill lvl-warn" type="button" data-level="WARNING">WARN+</button>
+            <button class="level-pill lvl-err" type="button" data-level="ERROR">ERROR+</button>
+          </div>
+
+          <input class="logs-search" type="text" id="log-search-input" placeholder="Search keyword or module…">
+
+          <div class="logs-actions">
+            <label class="otp-toggle">
+              <input type="checkbox" id="log-autoscroll-toggle" checked>
+              Auto-Scroll
+            </label>
+            <button class="btn sm" id="log-pause-btn" type="button" onclick="toggleLogsPause()">
+              <span class="material-symbols-outlined">pause</span>
+              <span>Pause</span>
+            </button>
+            <button class="btn sm" type="button" onclick="loadLogs()">
+              <span class="material-symbols-outlined">refresh</span>
+            </button>
+            <button class="btn sm" type="button" onclick="copyVisibleLogs()">
+              <span class="material-symbols-outlined">content_copy</span>
+            </button>
+            <button class="btn sm" type="button" onclick="clearLogsView()">
+              <span class="material-symbols-outlined">delete_sweep</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="logs-console" id="logs-console">
+          <div class="empty-state">
+            <div class="empty-title">Loading log stream…</div>
+            <div class="empty-sub">Select a log source above to inspect telemetry</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 </div>
 
@@ -2251,6 +2476,11 @@ function switchView(name) {
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
   if (window.innerWidth <= 900) closeSidebar();
   if (name === "mobile" && !socket) connectWS();
+  if (name === "logs") {
+    loadLogs();
+  } else {
+    stopLogsStream();
+  }
 }
 
 document.querySelectorAll(".nav-item").forEach(btn => {
@@ -3088,6 +3318,246 @@ document.querySelectorAll(".bento-card, .launch-card").forEach(card => {
     card.style.setProperty("--my", y + "%");
   });
 });
+
+let logsSource = "jarvis";
+let logsLevel = "ALL";
+let logsQuery = "";
+let logsPaused = false;
+let logsAutoScroll = true;
+let logsEntries = [];
+let logsEventSource = null;
+let logsReconnectTimer = null;
+let logsSearchTimer = null;
+let logsRequestId = 0;
+let logsTotalErrors = 0;
+const LOGS_MAX_ROWS = 800;
+
+function setLogsStreamState(stateText, badgeText) {
+  const statEl = document.getElementById("log-stat-stream");
+  const badgeEl = document.getElementById("logs-nav-badge");
+  if (statEl) statEl.textContent = stateText;
+  if (badgeEl) badgeEl.textContent = badgeText;
+}
+
+function updateLogsStats(fileLabel) {
+  const srcEl = document.getElementById("log-stat-source");
+  const linesEl = document.getElementById("log-stat-lines");
+  const errEl = document.getElementById("log-stat-errors");
+  if (srcEl && fileLabel) srcEl.textContent = fileLabel;
+  if (linesEl) linesEl.textContent = String(logsEntries.length);
+  if (errEl) errEl.textContent = String(logsTotalErrors);
+}
+
+function buildLogRowEl(entry) {
+  const row = document.createElement("div");
+  const lvl = entry.level || "INFO";
+  row.className = `log-row lvl-${lvl}`;
+  const tsPart = entry.ts ? `<span class="log-ts">${escapeHtml(entry.ts)}</span>` : '<span class="log-ts"></span>';
+  const lvlPart = `<span class="log-lvl ${escapeHtml(lvl)}">${escapeHtml(lvl)}</span>`;
+  const modPart = entry.module ? `<span class="log-mod" title="${escapeHtml(entry.module)}">[${escapeHtml(entry.module)}]</span>` : "";
+  const msgPart = `<span class="log-msg">${escapeHtml(entry.message || entry.raw || "")}</span>`;
+  row.innerHTML = `${tsPart}${lvlPart}${modPart}${msgPart}`;
+  return row;
+}
+
+function renderAllLogRows() {
+  const box = document.getElementById("logs-console");
+  if (!box) return;
+  if (!logsEntries.length) {
+    box.innerHTML = '<div class="empty-state"><div class="empty-title">No matching log lines</div><div class="empty-sub">Adjust filters or wait for new log events</div></div>';
+    updateLogsStats();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const entry of logsEntries) {
+    frag.appendChild(buildLogRowEl(entry));
+  }
+  box.innerHTML = "";
+  box.appendChild(frag);
+  updateLogsStats();
+  if (logsAutoScroll) box.scrollTop = box.scrollHeight;
+}
+
+function appendLogEntry(entry) {
+  const box = document.getElementById("logs-console");
+  if (!box) return;
+  if (!logsEntries.length) box.innerHTML = "";
+  logsEntries.push(entry);
+  if (entry.level === "ERROR" || entry.level === "CRITICAL") {
+    logsTotalErrors += 1;
+  }
+  box.appendChild(buildLogRowEl(entry));
+  while (logsEntries.length > LOGS_MAX_ROWS) {
+    logsEntries.shift();
+    if (box.firstElementChild) box.firstElementChild.remove();
+  }
+  updateLogsStats();
+  if (logsAutoScroll) box.scrollTop = box.scrollHeight;
+}
+
+function stopLogsStream() {
+  clearTimeout(logsReconnectTimer);
+  logsReconnectTimer = null;
+  if (logsEventSource) {
+    try { logsEventSource.close(); } catch (e) {}
+    logsEventSource = null;
+  }
+  setLogsStreamState(logsPaused ? "Paused" : "Idle", logsPaused ? "PAUSED" : "IDLE");
+}
+
+function connectLogsStream(offset) {
+  stopLogsStream();
+  if (activeView !== "logs" || logsPaused) return;
+  const params = new URLSearchParams({
+    source: logsSource,
+    level: logsLevel,
+    q: logsQuery,
+    offset: String(typeof offset === "number" ? offset : -1),
+  });
+  const es = new EventSource(`/api/logs/stream?${params.toString()}`);
+  logsEventSource = es;
+  setLogsStreamState("Connecting", "SYNC");
+
+  es.addEventListener("ready", () => {
+    if (logsEventSource !== es) return;
+    setLogsStreamState("Live", "LIVE");
+  });
+
+  es.addEventListener("rotated", () => {
+    if (logsEventSource !== es) return;
+    showToast("Log file rotated — continuing stream");
+  });
+
+  es.onmessage = (ev) => {
+    if (logsEventSource !== es || logsPaused) return;
+    try {
+      const entry = JSON.parse(ev.data);
+      appendLogEntry(entry);
+    } catch (e) {}
+  };
+
+  es.onerror = () => {
+    if (logsEventSource !== es) return;
+    try { es.close(); } catch (e) {}
+    logsEventSource = null;
+    if (activeView === "logs" && !logsPaused) {
+      setLogsStreamState("Reconnecting", "RETRY");
+      logsReconnectTimer = setTimeout(() => loadLogs(), 2500);
+    } else {
+      setLogsStreamState(logsPaused ? "Paused" : "Idle", logsPaused ? "PAUSED" : "IDLE");
+    }
+  };
+}
+
+function formatBytesShort(n) {
+  if (!n || n <= 0) return "empty";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function loadLogs() {
+  const reqId = ++logsRequestId;
+  stopLogsStream();
+  try {
+    const params = new URLSearchParams({
+      source: logsSource,
+      level: logsLevel,
+      q: logsQuery,
+      lines: "250",
+    });
+    const r = await fetch(`/api/logs?${params.toString()}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    if (reqId !== logsRequestId) return;
+
+    if (Array.isArray(data.sources) && data.sources.length) {
+      const sel = document.getElementById("log-source-select");
+      if (sel) {
+        sel.innerHTML = data.sources.map((s) => {
+          const sizeTxt = s.exists ? formatBytesShort(s.size_bytes) : "not created";
+          return `<option value="${escapeHtml(s.id)}"${s.id === logsSource ? " selected" : ""}>${escapeHtml(s.label)} (${escapeHtml(sizeTxt)})</option>`;
+        }).join("");
+      }
+    }
+
+    logsEntries = Array.isArray(data.entries) ? data.entries.slice(-LOGS_MAX_ROWS) : [];
+    logsTotalErrors = typeof data.error_count === "number" ? data.error_count : 0;
+    updateLogsStats(data.file || `${logsSource}.log`);
+    renderAllLogRows();
+
+    if (activeView === "logs" && !logsPaused) {
+      connectLogsStream(data.offset);
+    }
+  } catch (e) {
+    if (reqId !== logsRequestId) return;
+    setLogsStreamState("Error", "ERR");
+    showToast(`Failed to load logs: ${e.message}`, true);
+  }
+}
+
+function toggleLogsPause() {
+  logsPaused = !logsPaused;
+  const btn = document.getElementById("log-pause-btn");
+  if (btn) {
+    btn.innerHTML = logsPaused
+      ? '<span class="material-symbols-outlined">play_arrow</span><span>Resume</span>'
+      : '<span class="material-symbols-outlined">pause</span><span>Pause</span>';
+  }
+  if (logsPaused) {
+    stopLogsStream();
+  } else if (activeView === "logs") {
+    loadLogs();
+  }
+}
+
+function clearLogsView() {
+  logsEntries = [];
+  renderAllLogRows();
+}
+
+function copyVisibleLogs() {
+  if (!logsEntries.length) {
+    showToast("No visible logs to copy", true);
+    return;
+  }
+  const text = logsEntries.map(e => e.raw || e.message || "").join("\n");
+  const done = () => showToast(`Copied ${logsEntries.length} log line(s)`);
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+document.getElementById("log-source-select").addEventListener("change", (e) => {
+  logsSource = e.target.value || "jarvis";
+  loadLogs();
+});
+
+document.querySelectorAll("#log-level-pills .level-pill").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    logsLevel = btn.dataset.level || "ALL";
+    document.querySelectorAll("#log-level-pills .level-pill").forEach(b => b.classList.toggle("active", b === btn));
+    loadLogs();
+  });
+});
+
+document.getElementById("log-search-input").addEventListener("input", (e) => {
+  logsQuery = e.target.value.trim();
+  clearTimeout(logsSearchTimer);
+  logsSearchTimer = setTimeout(() => loadLogs(), 260);
+});
+
+document.getElementById("log-autoscroll-toggle").addEventListener("change", (e) => {
+  logsAutoScroll = !!e.target.checked;
+  if (logsAutoScroll) {
+    const box = document.getElementById("logs-console");
+    if (box) box.scrollTop = box.scrollHeight;
+  }
+});
+
+window.addEventListener("beforeunload", stopLogsStream);
 
 checkHealth();
 refreshRagStatus();

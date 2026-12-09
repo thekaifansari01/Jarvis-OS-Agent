@@ -233,6 +233,22 @@ def update_confirmed_facts(
         facts_ledger[f"MCP ({action_key[:40]})"] = clean_mcp[:300]
 
 
+def _extract_error_summary(obs: object, max_len: int = 140) -> str:
+    text = str(obs or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[") and " Result]:" in text[:80]:
+        _, _, rest = text.partition("]:")
+        text = rest.strip()
+    if text.startswith("Observation:"):
+        text = text[len("Observation:"):].strip()
+    for line in text.splitlines():
+        ln = line.strip()
+        if ln:
+            return mask_secrets_in_text(ln)[:max_len]
+    return mask_secrets_in_text(text)[:max_len]
+
+
 def run_agentic_loop(
     raw_command: str, context: str, memory_instance=None, silent: bool = False
 ) -> Dict[str, any]:
@@ -248,13 +264,12 @@ def run_agentic_loop(
             current_provider = get_fallback_provider()
             logger.info(f"🔄 Using fallback provider: {current_provider.__class__.__name__}")
         except Exception as e2:
-            logger.error(f"❌ All providers failed to initialize: {e2}")
+            logger.error(f"❌ All providers failed to initialize: {e2}", extra={"ui_shown": True})
             msg = "Bhai, AI provider start nahi ho pa raha. Check API keys."
-            if not silent:
-                terminal_ui.show_notice("Agentic", msg, level="error")
+            terminal_ui.show_notice("Agentic", msg, level="error")
             send_telegram_update(final_response=msg)
             clear_telegram_context()
-            return make_result(msg, priority="high")
+            return make_result(msg, priority="high", is_agentic=True, agent_executed=True)
 
     recent_context_xml = (
         memory_instance.get_agentic_fast_context()
@@ -330,6 +345,16 @@ User Command: "{raw_command}"
         memory_instance.ephemeral = {}
     ephemeral = memory_instance.ephemeral if memory_instance else {}
 
+    cmd_source = str(ephemeral.get("command_source") or "").strip() if isinstance(ephemeral, dict) else ""
+    mute_voice = bool(ephemeral.get("command_mute_voice", False)) if isinstance(ephemeral, dict) else False
+    response_tags = []
+    if cmd_source == "telegram_bot":
+        response_tags.append("telegram")
+    elif silent:
+        response_tags.append("silent")
+    if mute_voice and "silent" not in response_tags:
+        response_tags.append("silent")
+
     native_tools = get_all_tools()
 
     panic_step = max_steps - 2
@@ -358,7 +383,9 @@ User Command: "{raw_command}"
     while step < max_steps:
         elapsed = time.time() - start_time
         if elapsed > timeout_seconds:
-            logger.warning(f"⏰ Agent loop timeout after {elapsed:.1f} seconds")
+            logger.warning(f"⏰ Agent loop timeout after {elapsed:.1f} seconds", extra={"ui_shown": True})
+            timeout_msg = mask_secrets_in_text("Task was taking too long and timed out. Please try again or provide a simpler command.")
+            terminal_ui.show_notice("Agentic", f"Task timed out after {elapsed:.0f}s", level="error")
             if not silent:
                 update_agent_status(
                     step=0,
@@ -368,18 +395,14 @@ User Command: "{raw_command}"
                     action_detail="",
                     tokens=total_loop_tokens,
                 )
-                timeout_msg = mask_secrets_in_text("Task was taking too long and timed out. Please try again or provide a simpler command.")
-                terminal_ui.show_notice("Agentic", f"Task timed out after {elapsed:.0f}s", level="error")
                 launch_popup()
                 update_typing_status("completed", timeout_msg)
-                send_telegram_update(final_response=timeout_msg)
-                clear_telegram_context()
-            else:
-                timeout_msg = "Background task timeout."
-            return make_result(timeout_msg, priority="high", agent_executed=True)
+            send_telegram_update(final_response=timeout_msg)
+            clear_telegram_context()
+            return make_result(timeout_msg, priority="high", is_agentic=True, agent_executed=True)
 
         if is_shutdown():
-            logger.warning("🛑 Shutdown signal detected. Aborting Agentic Loop immediately.")
+            logger.warning("🛑 Shutdown signal detected. Aborting Agentic Loop immediately.", extra={"ui_shown": True})
             msg = "Shutdown signal received. Task aborted."
             if not silent:
                 update_agent_status(
@@ -390,9 +413,9 @@ User Command: "{raw_command}"
                     action_detail="",
                     tokens=total_loop_tokens,
                 )
-                send_telegram_update(final_response=msg)
-                clear_telegram_context()
-            return make_result(msg, priority="high", agent_executed=True)
+            send_telegram_update(final_response=msg)
+            clear_telegram_context()
+            return make_result(msg, priority="high", is_agentic=True, agent_executed=True)
 
         logger.info(
             f"🔄 Agent Loop Step {step + 1}/{max_steps} (Provider: {current_provider.__class__.__name__})"
@@ -406,9 +429,8 @@ User Command: "{raw_command}"
 
         if live_feedback:
             had_live_override = True
-            logger.warning(f"🚨 User injected live feedback: {live_feedback}")
-            if not silent:
-                terminal_ui.show_notice("Live Override", live_feedback[:120], level="info")
+            logger.warning(f"🚨 User injected live feedback: {live_feedback}", extra={"ui_shown": True})
+            terminal_ui.show_notice("Live Override", live_feedback[:120], level="info")
             override_block = (
                 f"[⚡ LIVE OVERRIDES]\n🛑 CRITICAL USER UPDATE: {live_feedback}"
             )
@@ -751,7 +773,8 @@ If the <Mission> is fully complete, call 'complete_task'.
                     if should_switch_provider:
                         switch_reason = "quota limit" if is_quota_error else ("permanent failure" if is_permanent_failure else "repeated transient failures")
                         logger.warning(
-                            f"Provider {current_provider.__class__.__name__} hit {switch_reason}. Switching to fallback..."
+                            f"Provider {current_provider.__class__.__name__} hit {switch_reason}. Switching to fallback...",
+                            extra={"ui_shown": True},
                         )
                         try:
                             current_provider = fallback_provider
@@ -759,12 +782,11 @@ If the <Mission> is fully complete, call 'complete_task'.
                             logger.info(
                                 f"Switched to fallback provider: {current_provider.__class__.__name__}"
                             )
-                            if not silent:
-                                terminal_ui.show_notice(
-                                    "Provider",
-                                    f"Switched to {current_provider.__class__.__name__} ({switch_reason})",
-                                    level="warning",
-                                )
+                            terminal_ui.show_notice(
+                                "Provider",
+                                f"Switched to {current_provider.__class__.__name__} ({switch_reason})",
+                                level="warning",
+                            )
                             continue
                         except Exception as switch_err:
                             logger.error(f"Failed to switch to fallback: {switch_err}")
@@ -789,9 +811,9 @@ If the <Mission> is fully complete, call 'complete_task'.
 
             consecutive_provider_failures = 0
 
-            logger.info(
-                f"🧠 Agent Thought: {mask_secrets_in_text(ai_response.get('thought', 'Thinking...'))}"
-            )
+            masked_thought = mask_secrets_in_text(ai_response.get("thought", "Thinking..."))
+            logger.info(f"🧠 Agent Thought: {masked_thought}")
+            terminal_ui.show_thought(masked_thought, step=step + 1, total_steps=max_steps)
 
             if ai_response.get("_truncation_detected"):
                 reasons_list = ai_response.get("_truncation_reasons", ["unknown"])
@@ -822,7 +844,10 @@ If the <Mission> is fully complete, call 'complete_task'.
   <Result>{truncation_observation}</Result>
 </Step>
 """
-                logger.warning("🚨 Truncation observation injected. Forcing agent to reduce output size on next attempt.")
+                logger.warning(
+                    "🚨 Truncation observation injected. Forcing agent to reduce output size on next attempt.",
+                    extra={"ui_shown": True},
+                )
                 if not silent:
                     update_agent_status(
                         step=step + 1,
@@ -833,7 +858,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                         observation="Provider truncated output — retrying smaller payload",
                         tokens=total_loop_tokens,
                     )
-                    terminal_ui.show_notice("Agentic", "Provider truncated output — retrying smaller payload", level="warning")
+                terminal_ui.show_notice("Agentic", "Provider truncated output — retrying smaller payload", level="warning")
                 step += 1
                 time.sleep(1.0)
                 continue
@@ -841,6 +866,7 @@ If the <Mission> is fully complete, call 'complete_task'.
             ignore_keys = ["thought", "is_task_complete", "response", "_truncation_detected", "_truncation_reasons"]
             executed_tools = []
             action_details_list = []
+            tool_details_map = {}
 
             if ai_response:
                 for key, value in ai_response.items():
@@ -949,6 +975,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                             else:
                                 current_detail = f"MCP: {key}"
                         
+                        tool_details_map[key] = current_detail
                         action_details_list.append(current_detail)
 
             action_key = " | ".join(executed_tools) if executed_tools else ""
@@ -963,11 +990,11 @@ If the <Mission> is fully complete, call 'complete_task'.
                     action_detail=mask_secrets_in_text(action_detail),
                     tokens=total_loop_tokens,
                 )
-                send_telegram_update(
-                    step=f"{step + 1}/{max_steps}",
-                    thought=mask_secrets_in_text(ai_response.get("thought", "")),
-                    action=mask_secrets_in_text(f"{action_key} ({action_detail})") if action_key else "Thinking..."
-                )
+            send_telegram_update(
+                step=f"{step + 1}/{max_steps}",
+                thought=mask_secrets_in_text(ai_response.get("thought", "")),
+                action=mask_secrets_in_text(f"{action_key} ({action_detail})") if action_key else "Thinking..."
+            )
 
             if ai_response.get("is_task_complete"):
                 logger.info("✅ Agent declared task complete!")
@@ -983,17 +1010,19 @@ If the <Mission> is fully complete, call 'complete_task'.
                         action_detail="",
                         tokens=total_loop_tokens,
                     )
-                    terminal_ui.show_response(
-                        final_text,
-                        brain="AGENTIC",
-                        steps=step + 1,
-                        tokens=total_loop_tokens,
-                        elapsed_s=time.time() - start_time,
-                    )
                     launch_popup()
                     update_typing_status("completed", final_text)
-                    send_telegram_update(final_response=final_text)
-                    clear_telegram_context()
+
+                terminal_ui.show_response(
+                    final_text,
+                    brain="AGENTIC",
+                    steps=step + 1,
+                    tokens=total_loop_tokens,
+                    elapsed_s=time.time() - start_time,
+                    tags=response_tags,
+                )
+                send_telegram_update(final_response=final_text)
+                clear_telegram_context()
 
                 return make_result(
                     final_text,
@@ -1005,10 +1034,16 @@ If the <Mission> is fully complete, call 'complete_task'.
 
             observation = None
             for attempt in range(retry_limit):
+                per_tool_reported = False
+                mem_duration = None
                 try:
                     if not executed_tools:
                         consecutive_no_tool_steps += 1
                         logger.info(f"Step {step+1}: No tool call issued. Agent is reasoning. (consecutive={consecutive_no_tool_steps})")
+                        terminal_ui.show_verbose(
+                            "Agentic",
+                            f"Step {step + 1}/{max_steps}: reasoning only (no tool call)",
+                        )
                         if consecutive_no_tool_steps >= 2:
                             observation = (
                                 "Observation: [CRITICAL — NO ACTION TAKEN]\n"
@@ -1026,6 +1061,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                             )
                         break
                     if "memory_actions" in executed_tools:
+                        t_mem_start = time.perf_counter()
+                        terminal_ui.show_tool_event(
+                            "memory_actions",
+                            mask_secrets_in_text(tool_details_map.get("memory_actions", "")),
+                            status="running",
+                            step=step + 1,
+                            total_steps=max_steps,
+                        )
                         mem_data = ai_response.get("memory_actions", {})
 
                         if mem_data.get("recent_logs"):
@@ -1058,22 +1101,85 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 )
                             except Exception as e:
                                 logger.error(
-                                    f"❌ LTM Recall tool crashed: {e}"
+                                    f"❌ LTM Recall tool crashed: {e}",
+                                    extra={"ui_shown": True},
                                 )
                                 observation = (
                                     f"Observation: LTM Recall error -> {e}"
                                 )
                         else:
                             observation = "Observation: No valid memory target provided. Use 'recent_logs' or 'lifetime_recall'."
+                        mem_duration = time.perf_counter() - t_mem_start
 
                     elif "ask_user" in executed_tools and silent:
                         observation = (
                             "Observation: [SILENT/REMOTE MODE ACTIVE] Desktop input popup cannot be shown while running in background/remote mode. "
                             "Call 'complete_task' to ask the user your question directly."
                         )
+                        terminal_ui.show_tool_event(
+                            "ask_user",
+                            "remote mode — asking directly in reply",
+                            status="cancelled",
+                            step=step + 1,
+                            total_steps=max_steps,
+                        )
+                        per_tool_reported = True
                     elif executed_tools:
                         from core.brain.executor import execute_tools_parallel, consume_confirmation_wait_time
-                        observation = execute_tools_parallel(ai_response)
+
+                        def _on_tool_start(t_name):
+                            if t_name == "ask_user":
+                                return
+                            terminal_ui.show_tool_event(
+                                t_name,
+                                mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                                status="running",
+                                step=step + 1,
+                                total_steps=max_steps,
+                            )
+
+                        def _on_tool_done(t_name, t_res, t_dur):
+                            if isinstance(t_res, dict) and t_res.get("type") == "image_payload":
+                                terminal_ui.show_tool_event(
+                                    t_name,
+                                    mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                                    status="ok",
+                                    step=step + 1,
+                                    total_steps=max_steps,
+                                    duration_s=t_dur,
+                                )
+                                return
+                            res_str = str(t_res or "")
+                            if "[USER_CANCELLED]" in res_str:
+                                if t_name != "ask_user":
+                                    terminal_ui.show_tool_event(
+                                        t_name,
+                                        mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                                        status="cancelled",
+                                        step=step + 1,
+                                        total_steps=max_steps,
+                                        duration_s=t_dur,
+                                    )
+                                return
+                            failed = _is_failure_prefix(res_str)
+                            if t_name == "ask_user" and not failed:
+                                return
+                            terminal_ui.show_tool_event(
+                                t_name,
+                                mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                                status="error" if failed else "ok",
+                                step=step + 1,
+                                total_steps=max_steps,
+                                duration_s=t_dur,
+                                error_detail=_extract_error_summary(res_str) if failed else "",
+                            )
+
+                        observation = execute_tools_parallel(
+                            ai_response,
+                            on_tool_start=_on_tool_start,
+                            on_tool_done=_on_tool_done,
+                        )
+                        per_tool_reported = True
                         start_time += consume_confirmation_wait_time()
 
                     if observation:
@@ -1214,14 +1320,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 except Exception as meta_err:
                                     logger.error(f"⚠️ Error tracking metadata: {meta_err}")
 
+                            clean_ui_obs = re.sub(
+                                r"\s*\[NOTE: User explicitly edited.*?\]",
+                                " (Edited by User)",
+                                str(observation),
+                                flags=re.DOTALL,
+                            ).strip()[:200]
+                            clean_ui_obs = mask_secrets_in_text(clean_ui_obs)
                             if not silent:
-                                clean_ui_obs = re.sub(
-                                    r"\s*\[NOTE: User explicitly edited.*?\]",
-                                    " (Edited by User)",
-                                    str(observation),
-                                    flags=re.DOTALL,
-                                ).strip()[:200]
-                                clean_ui_obs = mask_secrets_in_text(clean_ui_obs)
                                 update_agent_status(
                                     step=step + 1,
                                     total_steps=max_steps,
@@ -1231,25 +1337,28 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     observation=clean_ui_obs,
                                     tokens=total_loop_tokens,
                                 )
+                            if not per_tool_reported:
                                 terminal_ui.show_tool_event(
                                     action_key,
                                     mask_secrets_in_text(action_detail),
-                                    status="ok",
+                                    status="cancelled" if is_user_cancelled else "ok",
                                     step=step + 1,
                                     total_steps=max_steps,
+                                    duration_s=mem_duration,
                                 )
-                                send_telegram_update(observation=clean_ui_obs)
+                            send_telegram_update(observation=clean_ui_obs)
                             break
                         else:
                             had_system_failure = True
                             obs_str = str(observation).strip()
                             obs_preview = obs_str.replace("\n", " ")[:200]
                             logger.warning(
-                                f"⚠️ Tool execution error detected | prefix-based | preview: {obs_preview}"
+                                f"⚠️ Tool execution error detected | prefix-based | preview: {obs_preview}",
+                                extra={"ui_shown": True},
                             )
                             logger.debug(f"Full observation for self-correction:\n{obs_str[:2000]}")
+                            clean_err_obs = mask_secrets_in_text(obs_preview)
                             if not silent:
-                                clean_err_obs = mask_secrets_in_text(obs_preview)
                                 update_agent_status(
                                     step=step + 1,
                                     total_steps=max_steps,
@@ -1259,12 +1368,15 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     observation=clean_err_obs,
                                     tokens=total_loop_tokens,
                                 )
+                            if not per_tool_reported:
                                 terminal_ui.show_tool_event(
                                     action_key,
                                     mask_secrets_in_text(action_detail),
                                     status="error",
                                     step=step + 1,
                                     total_steps=max_steps,
+                                    duration_s=mem_duration,
+                                    error_detail=_extract_error_summary(obs_str),
                                 )
                             break
                     elif attempt < retry_limit - 1:
@@ -1277,8 +1389,8 @@ If the <Mission> is fully complete, call 'complete_task'.
                     observation = (
                         f"Observation: Tool execution error - {tool_err}"
                     )
+                    clean_err_obs = mask_secrets_in_text(str(observation).replace("\n", " ")[:200])
                     if not silent:
-                        clean_err_obs = mask_secrets_in_text(str(observation).replace("\n", " ")[:200])
                         update_agent_status(
                             step=step + 1,
                             total_steps=max_steps,
@@ -1288,12 +1400,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                             observation=clean_err_obs,
                             tokens=total_loop_tokens,
                         )
+                    if not per_tool_reported:
                         terminal_ui.show_tool_event(
                             action_key or "tool",
-                            str(tool_err)[:84],
+                            mask_secrets_in_text(action_detail),
                             status="error",
                             step=step + 1,
                             total_steps=max_steps,
+                            error_detail=str(tool_err)[:140],
                         )
                     break
             else:
@@ -1360,7 +1474,8 @@ If the <Mission> is fully complete, call 'complete_task'.
                 else:
                     fail_msg = f"Bhai, provider baar baar fail ho raha hai. Last error: {error_msg[:150]}"
 
-                logger.error(f"Agent loop aborting: {fail_msg}")
+                logger.error(f"Agent loop aborting: {fail_msg}", extra={"ui_shown": True})
+                terminal_ui.show_notice("Agentic", fail_msg, level="error")
                 if not silent:
                     update_agent_status(
                         step=0,
@@ -1370,13 +1485,12 @@ If the <Mission> is fully complete, call 'complete_task'.
                         action_detail="",
                         tokens=total_loop_tokens,
                     )
-                    terminal_ui.show_notice("Agentic", fail_msg, level="error")
                     launch_popup()
                     update_typing_status("completed", fail_msg)
-                    send_telegram_update(final_response=fail_msg)
-                    clear_telegram_context()
+                send_telegram_update(final_response=fail_msg)
+                clear_telegram_context()
 
-                return make_result(fail_msg, priority="high", agent_executed=True)
+                return make_result(fail_msg, priority="high", is_agentic=True, agent_executed=True)
 
             logger.error(f"Agent Loop Error (recoverable): {e}")
             time.sleep(2)
@@ -1390,6 +1504,7 @@ If the <Mission> is fully complete, call 'complete_task'.
 """
             step += 1
 
+    limit_msg = mask_secrets_in_text(f"I have reached the maximum steps ({max_steps}). The task has hit the loop limit. Please provide a simpler command.")
     if not silent:
         update_agent_status(
             step=0,
@@ -1399,24 +1514,23 @@ If the <Mission> is fully complete, call 'complete_task'.
             action_detail="",
             tokens=total_loop_tokens,
         )
-        limit_msg = mask_secrets_in_text(f"I have reached the maximum steps ({max_steps}). The task has hit the loop limit. Please provide a simpler command.")
-        terminal_ui.show_response(
-            limit_msg,
-            brain="AGENTIC",
-            steps=max_steps,
-            tokens=total_loop_tokens,
-            elapsed_s=time.time() - start_time,
-        )
         launch_popup()
         update_typing_status("completed", limit_msg)
-        send_telegram_update(final_response=limit_msg)
-        clear_telegram_context()
-    else:
-        limit_msg = f"Max steps ({max_steps}) reached."
-    
+    terminal_ui.show_response(
+        limit_msg,
+        brain="AGENTIC",
+        steps=max_steps,
+        tokens=total_loop_tokens,
+        elapsed_s=time.time() - start_time,
+        tags=response_tags,
+    )
+    send_telegram_update(final_response=limit_msg)
+    clear_telegram_context()
+
     return make_result(
         limit_msg,
         priority="high",
+        is_agentic=True,
         agent_executed=True,
         metadata=metadata_tracker,
     )

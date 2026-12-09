@@ -1,6 +1,5 @@
 import ctypes
 from ctypes import wintypes
-import os
 import platform
 import re
 import sys
@@ -43,9 +42,11 @@ _LOGO_GRADIENT = [
 _SERVICE_LABELS: Dict[str, str] = {
     "agent_panel": "Agent Panel",
     "stt_popup": "STT Popup",
+    "voice": "Voice / Mic",
     "baileys": "WhatsApp",
     "mobile_bridge": "Mobile Bridge",
     "mcp": "MCP Manager",
+    "proactive": "Proactive",
     "telegram": "Telegram Bot",
     "rag_engine": "RAG Engine",
     "indexer": "Indexer",
@@ -116,7 +117,20 @@ class TerminalUI:
         self._boot_header_printed = False
         self._core_boot_done = False
         self._boot_fully_done = False
+        self._verbose = False
+        self._debug = False
         _ensure_console_nonblocking()
+
+    def set_mode(self, verbose: bool = False, debug: bool = False) -> None:
+        with self._lock:
+            self._debug = bool(debug)
+            self._verbose = bool(verbose) and not self._debug
+
+    def is_verbose(self) -> bool:
+        return self._verbose
+
+    def is_debug(self) -> bool:
+        return self._debug
 
     @staticmethod
     def _clean_response_text(text: str) -> str:
@@ -132,6 +146,14 @@ class TerminalUI:
         if max_len > 3 and len(cleaned) > max_len:
             return cleaned[: max_len - 3] + "..."
         return cleaned
+
+    @staticmethod
+    def _format_duration(seconds: Optional[float]) -> str:
+        if seconds is None or seconds < 0:
+            return ""
+        if seconds < 1.0:
+            return f"{seconds * 1000:.0f}ms"
+        return f"{seconds:.1f}s"
 
     @staticmethod
     def _timestamp() -> str:
@@ -175,8 +197,13 @@ class TerminalUI:
         except Exception:
             term_width = 100
 
+        mode_label = "DEBUG" if self._debug else ("VERBOSE" if self._verbose else "")
+        mode_style = "bold #F87171" if self._debug else "bold #FBBF24"
+
         if term_width < 82:
             title = Text("J A R V I S", style="bold #38BDF8")
+            if mode_label:
+                title.append(f"  [{mode_label}]", style=mode_style)
             meta = Text()
             meta.append("Hotkey ", style="#94A3B8")
             meta.append("Ctrl+Shift+J", style="bold #F8FAFC")
@@ -209,6 +236,10 @@ class TerminalUI:
         meta.append("   ·   ", style="#475569")
         meta.append("Exit ", style="#94A3B8")
         meta.append("Ctrl+C", style="#E2E8F0")
+        if mode_label:
+            meta.append("   ·   ", style="#475569")
+            meta.append("Mode ", style="#94A3B8")
+            meta.append(mode_label, style=mode_style)
 
         body = Group(
             Padding(logo_text, (0, 1, 1, 1)),
@@ -406,6 +437,29 @@ class TerminalUI:
             except Exception:
                 pass
 
+    def show_thought(
+        self,
+        thought: str,
+        step: Optional[int] = None,
+        total_steps: Optional[int] = None,
+    ) -> None:
+        if not self._verbose or self._debug:
+            return
+        with self._lock:
+            try:
+                clean = self._sanitize_inline(thought, max_len=116)
+                if not clean:
+                    return
+                line = Text()
+                line.append("  │  ", style="#475569")
+                line.append("◇ ", style="#A78BFA")
+                if step is not None and total_steps is not None:
+                    line.append(f"[{step}/{total_steps}] ", style="#64748B")
+                line.append(clean, style="italic #94A3B8")
+                self._emit(line)
+            except Exception:
+                pass
+
     def show_tool_event(
         self,
         tool_name: str,
@@ -413,7 +467,11 @@ class TerminalUI:
         status: str = "ok",
         step: Optional[int] = None,
         total_steps: Optional[int] = None,
+        duration_s: Optional[float] = None,
+        error_detail: str = "",
     ) -> None:
+        if status == "running" and not self._verbose:
+            return
         with self._lock:
             try:
                 line = Text()
@@ -422,6 +480,8 @@ class TerminalUI:
                     line.append("✓ ", style="bold #34D399")
                 elif status == "error":
                     line.append("✖ ", style="bold #F87171")
+                elif status == "cancelled":
+                    line.append("⊘ ", style="bold #FBBF24")
                 elif status == "escalate":
                     line.append("↳ ", style="bold #A78BFA")
                 else:
@@ -431,8 +491,54 @@ class TerminalUI:
                 clipped = self._sanitize_inline(detail, max_len=84)
                 if clipped:
                     line.append(f" · {clipped}", style="#94A3B8")
+                dur_str = self._format_duration(duration_s)
+                if dur_str:
+                    line.append(f" · {dur_str}", style="#64748B")
                 if step is not None and total_steps is not None:
                     line.append(f"  ({step}/{total_steps})", style="#64748B")
+                self._emit(line)
+
+                if status == "error" and error_detail:
+                    clean_err = self._sanitize_inline(error_detail, max_len=140)
+                    if clean_err:
+                        err_line = Text()
+                        err_line.append("  │    ↳ ", style="#475569")
+                        err_line.append(clean_err, style="#FCA5A5")
+                        self._emit(err_line)
+            except Exception:
+                pass
+
+    def show_confirmation(
+        self,
+        platform_name: str,
+        recipient: str,
+        state: str = "waiting",
+        detail: str = "",
+    ) -> None:
+        with self._lock:
+            try:
+                plat = self._sanitize_inline(platform_name or "action").upper()
+                target = self._sanitize_inline(recipient or "", max_len=64)
+                extra = self._sanitize_inline(detail or "", max_len=80)
+                line = Text()
+                line.append("  ├─ ", style="#475569")
+                if state == "waiting":
+                    line.append("⏸ ", style="bold #FBBF24")
+                    line.append("Waiting approval", style="#FDE68A")
+                elif state == "approved":
+                    line.append("✓ ", style="bold #34D399")
+                    line.append("Approved", style="#A7F3D0")
+                elif state == "timeout":
+                    line.append("✖ ", style="bold #F87171")
+                    line.append("Approval timed out", style="#FCA5A5")
+                else:
+                    line.append("⊘ ", style="bold #F87171")
+                    line.append("Cancelled", style="#FCA5A5")
+
+                target_part = f" -> {target}" if target else ""
+                line.append(f" · {plat}{target_part}", style="#94A3B8")
+                if extra:
+                    line.append(f" ({extra})", style="#64748B")
                 self._emit(line)
             except Exception:
                 pass
@@ -467,6 +573,7 @@ class TerminalUI:
         steps: Optional[int] = None,
         tokens: Optional[int] = None,
         elapsed_s: Optional[float] = None,
+        tags: Optional[List[str]] = None,
     ) -> None:
         with self._lock:
             try:
@@ -481,6 +588,11 @@ class TerminalUI:
                 header.append("Jarvis", style="bold #F8FAFC")
 
                 meta_parts = [clean_brain.lower()]
+                if tags:
+                    for tag in tags:
+                        t_clean = self._sanitize_inline(tag)
+                        if t_clean and t_clean not in meta_parts:
+                            meta_parts.append(t_clean)
                 if steps is not None:
                     meta_parts.append(f"{steps} step" if steps == 1 else f"{steps} steps")
                 if tokens is not None and tokens > 0:
@@ -496,6 +608,27 @@ class TerminalUI:
                 self._flush_output()
             except Exception:
                 pass
+
+    def show_proactive(self, category: str, message: str) -> None:
+        with self._lock:
+            try:
+                clean_cat = self._sanitize_inline(category or "Alert", max_len=36)
+                clean_msg = self._sanitize_inline(self._clean_response_text(message), max_len=140)
+                if not clean_msg:
+                    return
+                line = Text()
+                line.append("  ◈ ", style="bold #C084FC")
+                line.append(f"Proactive · {clean_cat}", style="bold #E9D5FF")
+                line.append(f" · {clean_msg}", style="#CBD5E1")
+                line.append(f"  [{self._timestamp()}]", style="#64748B")
+                self._emit(line)
+            except Exception:
+                pass
+
+    def show_verbose(self, title: str, message: str, level: str = "info") -> None:
+        if not self._verbose or self._debug:
+            return
+        self.show_notice(title, message, level=level)
 
     def show_notice(self, title: str, message: str, level: str = "info") -> None:
         with self._lock:
@@ -514,6 +647,10 @@ class TerminalUI:
                 elif level == "success":
                     line.append("  ● ", style="bold #34D399")
                     line.append(clean_title, style="bold #A7F3D0")
+                    line.append(f" · {clean_msg}", style="#CBD5E1")
+                elif level == "proactive":
+                    line.append("  ◈ ", style="bold #C084FC")
+                    line.append(clean_title, style="bold #E9D5FF")
                     line.append(f" · {clean_msg}", style="#CBD5E1")
                 else:
                     line.append("  · ", style="bold #38BDF8")

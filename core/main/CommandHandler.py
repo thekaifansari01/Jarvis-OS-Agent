@@ -28,6 +28,8 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
     with _busy_lock:
         _active_commands += 1
 
+    mute_voice = False
+
     try:
         if command is None:
             logging.warning("Command dropped: None received (source=%s)", source)
@@ -48,18 +50,26 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             logging.debug("Command dropped: interrupt flag set (source=%s)", source)
             return
 
+        if not hasattr(memory, "ephemeral") or not isinstance(memory.ephemeral, dict):
+            memory.ephemeral = {}
+
+        if source == "telegram_bot":
+            mute_voice = bool(memory.ephemeral.pop("mute_voice", False))
+            memory.ephemeral["force_silent_agentic"] = True
+        else:
+            mute_voice = bool(memory.ephemeral.pop("mute_voice", False))
+
+        memory.ephemeral["command_source"] = source
+        memory.ephemeral["command_mute_voice"] = mute_voice
+
+        display_source = "telegram · silent" if (source == "telegram_bot" and mute_voice) else source
         line_count = raw.count("\n") + 1
         preview = raw[:150].replace("\n", " ⏎ ")
         logging.info(
-            "[%s] Processing command (%d chars, %d lines): %s",
-            source, len(raw), line_count, preview,
+            "[%s] Processing command (%d chars, %d lines, mute_voice=%s): %s",
+            source, len(raw), line_count, mute_voice, preview,
         )
-        terminal_ui.show_user_command(raw, source=source)
-
-        if source == "telegram_bot":
-            if not hasattr(memory, "ephemeral") or not isinstance(memory.ephemeral, dict):
-                memory.ephemeral = {}
-            memory.ephemeral["force_silent_agentic"] = True
+        terminal_ui.show_user_command(raw, source=display_source)
 
         try:
             memory.add_message("USER", raw)
@@ -73,6 +83,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                 logging.warning(
                     "Extraction failed for USER message: '%s'",
                     str(extraction_warning)[:80],
+                    extra={"ui_shown": True},
                 )
 
         result = process_command(raw, memory_instance=memory)
@@ -90,12 +101,12 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                 "error": "invalid_result",
             }
 
+        if mute_voice:
+            result["mute_voice"] = True
+
         logging.info("[%s] process_command returned keys: %s", source, sorted(result.keys()))
 
         execute_actions(result, executor)
-
-        if source == "telegram_bot" and hasattr(memory, "ephemeral"):
-            memory.ephemeral.pop("force_silent_agentic", None)
 
         if "response" not in result:
             result["response"] = "Action executed."
@@ -144,12 +155,6 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                     "files_touched": [],
                 }
 
-        if source == "telegram_bot" and result.get("is_agentic"):
-            terminal_ui.show_response(
-                result.get("response", ""),
-                brain="AGENTIC · telegram",
-            )
-
         try:
             memory.add_message(
                 "JARVIS",
@@ -163,10 +168,21 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             time.sleep(0.1)
 
     except Exception as exc:
-        logging.error("[%s] Command processor crash: %s", source, exc, exc_info=True)
+        logging.error(
+            "[%s] Command processor crash: %s",
+            source,
+            exc,
+            exc_info=True,
+            extra={"ui_shown": True},
+        )
         terminal_ui.show_notice("CommandHandler", f"Command error: {exc}", level="error")
 
     finally:
+        if memory and hasattr(memory, "ephemeral") and isinstance(memory.ephemeral, dict):
+            memory.ephemeral.pop("force_silent_agentic", None)
+            memory.ephemeral.pop("mute_voice", None)
+            memory.ephemeral.pop("command_source", None)
+            memory.ephemeral.pop("command_mute_voice", None)
         with _busy_lock:
             _active_commands = max(0, _active_commands - 1)
             still_busy = _active_commands > 0

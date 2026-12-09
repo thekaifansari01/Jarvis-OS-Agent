@@ -73,6 +73,8 @@ def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_
     child_env["PYTHONIOENCODING"] = "utf-8"
     child_env["PYTHONUTF8"] = "1"
     child_env["PYTHONUNBUFFERED"] = "1"
+    child_env["JARVIS_DISABLE_FILE_LOG"] = "1"
+    child_env["JARVIS_PLAIN_CONSOLE"] = "1"
 
     if question:
         child_env["JARVIS_ASK_QUESTION"] = question
@@ -208,5 +210,5 @@ def setup_hotkeys(executor: ThreadPoolExecutor, memory: ContextMemory):
         )
         logging.info("✅ Hotkey Ctrl+Shift+J registered for text input.")
     except Exception as exc:
-        logging.error("Hotkey binding failed: %s", exc)
+        logging.error("Hotkey binding failed: %s", exc, extra={"ui_shown": True})
         terminal_ui.show_notice("Hotkey", f"Ctrl+Shift+J registration failed: {exc}", level="warning")

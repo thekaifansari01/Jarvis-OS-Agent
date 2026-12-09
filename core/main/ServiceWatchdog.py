@@ -151,7 +151,10 @@ class ServiceWatchdog:
                     is_active = service_data["is_running_check"]()
                     if not is_active:
                         if service_data["retries"] >= self.max_retries:
-                            logging.warning(f"Watchdog: {service_name} failed {self.max_retries} times. Backing off for 120 seconds.")
+                            logging.warning(
+                                f"Watchdog: {service_name} failed {self.max_retries} times. Backing off for 120 seconds.",
+                                extra={"ui_shown": True},
+                            )
                             terminal_ui.show_notice(
                                 "Watchdog",
                                 f"{service_name} failed {self.max_retries}x — backing off 120s",
@@ -160,7 +163,10 @@ class ServiceWatchdog:
                             service_data["next_retry_time"] = current_time + 120
                             service_data["retries"] = 0
                             continue
-                        logging.warning(f"Watchdog: {service_name} is down. Restarting ({service_data['retries'] + 1}/{self.max_retries}).")
+                        logging.warning(
+                            f"Watchdog: {service_name} is down. Restarting ({service_data['retries'] + 1}/{self.max_retries}).",
+                            extra={"ui_shown": True},
+                        )
                         terminal_ui.show_notice(
                             "Watchdog",
                             f"{service_name} is down — restarting ({service_data['retries'] + 1}/{self.max_retries})",

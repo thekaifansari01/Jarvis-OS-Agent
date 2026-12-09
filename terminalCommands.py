@@ -491,7 +491,19 @@ def show_help_menu() -> None:
 
 USAGE:
     jarvis                     Start Jarvis AI Voice Assistant
+    jarvis --verbose | -v      Start with curated telemetry (thoughts, timings, retries)
+    jarvis --debug             Start with full raw logger output in console
+    jarvis no_wake             Start in text-only / hotkey mode without wake word
     jarvis --help              Show this help menu
+
+LIVE LOG VIEWER (Works While Jarvis Is Running):
+    jarvis logs                                          Show last 80 lines of jarvis.log
+    jarvis logs --follow | -f                            Live stream logs in real time
+    jarvis logs --errors | -e                            Show only ERROR & CRITICAL lines
+    jarvis logs --warnings | -w                          Show WARNING, ERROR & CRITICAL lines
+    jarvis logs --level <debug|info|warn|error|critical> Filter by minimum log level
+    jarvis logs --source <jarvis|mobile|portal|baileys|panel|stt|fault>
+    jarvis logs --grep <keyword> -n <lines>              Search logs with custom tail count
 
 UPDATE & SYSTEM MAINTENANCE:
     jarvis update                                        Check and apply updates
@@ -1094,13 +1106,297 @@ def _handle_uninstall_command(raw_args: list[str]) -> None:
         os._exit(1)
 
 
+def _handle_logs_command(raw_args: list[str]) -> None:
+    import re
+    from collections import deque
+    from rich.text import Text
+    from core.logger.logger import console as rich_console
+
+    source_map = {
+        "jarvis": "jarvis.log",
+        "main": "jarvis.log",
+        "mobile": "mobile_bridge.log",
+        "mobile_bridge": "mobile_bridge.log",
+        "portal": "portal.log",
+        "unified_portal": "portal.log",
+        "baileys": "baileys.log",
+        "whatsapp": "baileys.log",
+        "panel": "agent_panel.log",
+        "agent_panel": "agent_panel.log",
+        "stt": "stt_popup.log",
+        "stt_popup": "stt_popup.log",
+        "fault": "faulthandler.log",
+        "faulthandler": "faulthandler.log",
+    }
+    level_rank = {
+        "DEBUG": 10,
+        "INFO": 20,
+        "WARN": 30,
+        "WARNING": 30,
+        "ERROR": 40,
+        "CRITICAL": 50,
+    }
+    level_styles = {
+        "DEBUG": "#64748B",
+        "INFO": "#38BDF8",
+        "WARN": "bold #FBBF24",
+        "WARNING": "bold #FBBF24",
+        "ERROR": "bold #F87171",
+        "CRITICAL": "bold #FFFFFF on #DC2626",
+    }
+    line_re = re.compile(
+        r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:,\d+)?)\s+"
+        r"\[(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\]\s+"
+        r"(?:\[([^\]]+)\]\s+)?(.*)$"
+    )
+    ts_start_re = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}")
+
+    logs_idx = -1
+    for i, token in enumerate(raw_args):
+        if token.lower() == "logs":
+            logs_idx = i
+            break
+    tokens = raw_args[logs_idx + 1 :] if logs_idx >= 0 else []
+
+    source_key = "jarvis"
+    min_level = 0
+    grep_term = ""
+    tail_lines = 80
+    follow = False
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        low = tok.lower()
+        if low in ("-h", "--help", "help"):
+            show_help_menu()
+            return
+        if low in ("-f", "--follow", "follow"):
+            follow = True
+            idx += 1
+            continue
+        if low in ("-e", "--errors", "--error", "errors"):
+            min_level = max(min_level, 40)
+            idx += 1
+            continue
+        if low in ("-w", "--warnings", "--warn", "warnings"):
+            min_level = max(min_level, 30)
+            idx += 1
+            continue
+        if low in ("-s", "--source") and idx + 1 < len(tokens):
+            source_key = tokens[idx + 1].strip().lower()
+            idx += 2
+            continue
+        if low.startswith("--source="):
+            source_key = low.split("=", 1)[1].strip()
+            idx += 1
+            continue
+        if low in ("-l", "--level") and idx + 1 < len(tokens):
+            lvl_val = tokens[idx + 1].strip().upper()
+            if lvl_val not in level_rank:
+                rich_console.print(f"[bold red]Invalid level '{lvl_val}'. Use: debug, info, warn, error, critical.[/bold red]")
+                return
+            min_level = level_rank[lvl_val]
+            idx += 2
+            continue
+        if low.startswith("--level="):
+            lvl_val = low.split("=", 1)[1].strip().upper()
+            if lvl_val not in level_rank:
+                rich_console.print(f"[bold red]Invalid level '{lvl_val}'. Use: debug, info, warn, error, critical.[/bold red]")
+                return
+            min_level = level_rank[lvl_val]
+            idx += 1
+            continue
+        if low in ("-g", "--grep", "--search") and idx + 1 < len(tokens):
+            grep_term = tokens[idx + 1].strip()
+            idx += 2
+            continue
+        if low.startswith("--grep="):
+            grep_term = tok.split("=", 1)[1].strip()
+            idx += 1
+            continue
+        if low in ("-n", "--lines", "--tail") and idx + 1 < len(tokens):
+            try:
+                tail_lines = max(1, min(int(tokens[idx + 1]), 5000))
+            except ValueError:
+                rich_console.print("[bold red]Line count must be an integer.[/bold red]")
+                return
+            idx += 2
+            continue
+        if low.startswith("--lines="):
+            try:
+                tail_lines = max(1, min(int(tok.split("=", 1)[1].strip()), 5000))
+            except ValueError:
+                rich_console.print("[bold red]Line count must be an integer.[/bold red]")
+                return
+            idx += 1
+            continue
+        if low in source_map:
+            source_key = low
+            idx += 1
+            continue
+        rich_console.print(f"[bold red]Unknown option for logs: {tok}[/bold red]")
+        rich_console.print("Usage: jarvis logs [-f|--follow] [-e|--errors] [-w|--warnings] [--level LEVEL] [--source SOURCE] [--grep KEYWORD] [-n LINES]")
+        return
+
+    if source_key not in source_map:
+        valid_keys = "jarvis, mobile, portal, baileys, panel, stt, fault"
+        rich_console.print(f"[bold red]Unknown log source '{source_key}'. Valid sources: {valid_keys}[/bold red]")
+        return
+
+    logs_dir = os.path.join(PROJECT_ROOT, "Data", "logs")
+    log_file = os.path.join(logs_dir, source_map[source_key])
+    legacy_log = os.path.join(PROJECT_ROOT, "Data", "jarvis.log")
+    if source_key in ("jarvis", "main") and not os.path.exists(log_file) and not follow and os.path.exists(legacy_log):
+        log_file = legacy_log
+
+    grep_lower = grep_term.lower()
+
+    def _classify_line(raw_line: str, prev_level: str) -> tuple[str, re.Match | None]:
+        m = line_re.match(raw_line)
+        if m:
+            lvl = "WARNING" if m.group(2) == "WARN" else m.group(2)
+            return lvl, m
+        if ts_start_re.match(raw_line):
+            upper = raw_line.upper()
+            if "CRITICAL" in upper:
+                return "CRITICAL", None
+            if "ERROR" in upper:
+                return "ERROR", None
+            if "WARN" in upper:
+                return "WARNING", None
+            if "DEBUG" in upper:
+                return "DEBUG", None
+            return "INFO", None
+        upper = raw_line.upper()
+        if "TRACEBACK (MOST RECENT CALL LAST)" in upper or upper.startswith(("ERROR:", "[ERROR]", "CRITICAL:")):
+            return "ERROR", None
+        if upper.startswith(("WARNING:", "WARN:", "[WARN")):
+            return "WARNING", None
+        return prev_level or "INFO", None
+
+    def _matches(raw_line: str, lvl: str) -> bool:
+        if min_level and level_rank.get(lvl, 20) < min_level:
+            return False
+        if grep_lower and grep_lower not in raw_line.lower():
+            return False
+        return True
+
+    def _render_line(raw_line: str, lvl: str, match_obj: re.Match | None) -> None:
+        text = Text()
+        if match_obj:
+            ts, raw_lvl, mod, msg = match_obj.groups()
+            norm_lvl = "WARNING" if raw_lvl == "WARN" else raw_lvl
+            text.append(ts.split(" ", 1)[-1] + " ", style="#64748B")
+            text.append(f"[{norm_lvl:<8}] ", style=level_styles.get(norm_lvl, "#94A3B8"))
+            if mod:
+                text.append(f"[{mod}] ", style="#A78BFA")
+            msg_style = "#FCA5A5" if norm_lvl in ("ERROR", "CRITICAL") else ("#FDE68A" if norm_lvl == "WARNING" else "#E2E8F0")
+            text.append(msg, style=msg_style)
+        else:
+            fallback_style = "#FCA5A5" if lvl in ("ERROR", "CRITICAL") else ("#FDE68A" if lvl == "WARNING" else "#CBD5E1")
+            text.append(raw_line, style=fallback_style)
+        rich_console.print(text)
+
+    header = Text()
+    header.append("JARVIS LOGS ", style="bold #38BDF8")
+    header.append(f"· {os.path.basename(log_file)}", style="#E2E8F0")
+    if min_level:
+        lbl = next((k for k, v in level_rank.items() if v == min_level and k != "WARN"), str(min_level))
+        header.append(f" · >= {lbl}", style="#FBBF24")
+    if grep_term:
+        header.append(f" · grep='{grep_term}'", style="#A78BFA")
+    if follow:
+        header.append(" · LIVE (Ctrl+C to stop)", style="bold #34D399")
+    rich_console.print(header)
+
+    if not os.path.exists(log_file):
+        if not follow:
+            rich_console.print(f"[yellow]Log file not found yet: {log_file}[/yellow]")
+            return
+        rich_console.print(f"[dim]Waiting for {log_file} to be created...[/dim]")
+
+    pos = 0
+    last_level = "INFO"
+    matched_buf = deque(maxlen=tail_lines)
+
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "rb") as f:
+                raw_bytes = f.read()
+                pos = f.tell()
+            for raw_ln in raw_bytes.decode("utf-8", errors="replace").splitlines():
+                lvl, m_obj = _classify_line(raw_ln, last_level)
+                last_level = lvl
+                if _matches(raw_ln, lvl):
+                    matched_buf.append((raw_ln, lvl, m_obj))
+        except Exception as exc:
+            rich_console.print(f"[bold red]Failed to read log file: {exc}[/bold red]")
+            return
+
+        if matched_buf:
+            for raw_ln, lvl, m_obj in matched_buf:
+                _render_line(raw_ln, lvl, m_obj)
+        elif not follow:
+            rich_console.print("[dim]No matching log entries found.[/dim]")
+
+    if not follow:
+        return
+
+    pending = b""
+    try:
+        while True:
+            time.sleep(0.35)
+            if not os.path.exists(log_file):
+                pos = 0
+                pending = b""
+                continue
+            try:
+                size = os.path.getsize(log_file)
+            except OSError:
+                continue
+            if size < pos:
+                pos = 0
+                pending = b""
+                rich_console.print("[dim]--- log file rotated ---[/dim]")
+            if size > pos:
+                try:
+                    with open(log_file, "rb") as f:
+                        f.seek(pos)
+                        chunk = f.read()
+                        pos = f.tell()
+                except OSError:
+                    continue
+                if not chunk:
+                    continue
+                data = pending + chunk
+                parts = data.split(b"\n")
+                pending = parts.pop()
+                for b_line in parts:
+                    raw_ln = b_line.rstrip(b"\r").decode("utf-8", errors="replace")
+                    lvl, m_obj = _classify_line(raw_ln, last_level)
+                    last_level = lvl
+                    if _matches(raw_ln, lvl):
+                        _render_line(raw_ln, lvl, m_obj)
+    except KeyboardInterrupt:
+        rich_console.print("\n[dim]Stopped log stream.[/dim]")
+
+
 def handle_cli_commands() -> bool:
     raw_args = [arg.strip() for arg in sys.argv[1:] if arg.strip()]
     args = [arg.lower() for arg in raw_args]
     if not args:
         return False
 
-    dev_flags = {"test_jarvis", "no_wake"}
+    if args[0] == "logs":
+        _handle_logs_command(raw_args)
+        return True
+
+    if args[0] == "mcp":
+        _handle_mcp_command(raw_args)
+        return True
+
+    dev_flags = {"test_jarvis", "no_wake", "--debug", "debug", "--verbose", "-v"}
     non_dev_raw = [
         a for a in raw_args if a.lower() not in dev_flags and not a.lower().startswith("voice=")
     ]
@@ -1113,11 +1409,15 @@ def handle_cli_commands() -> bool:
         _handle_mcp_command(non_dev_raw)
         return True
 
+    if non_dev_args[0] == "logs":
+        _handle_logs_command(non_dev_raw)
+        return True
+
     if any(h in non_dev_args for h in ("help", "--help", "-h")):
         show_help_menu()
         return True
 
-    subcommands = {"login", "logout", "memory", "reset", "bot", "mcp", "update", "uninstall"}
+    subcommands = {"login", "logout", "memory", "reset", "bot", "mcp", "update", "uninstall", "logs"}
     matched_subcommands = [cmd for cmd in non_dev_args if cmd in subcommands]
 
     if not matched_subcommands:
@@ -1127,7 +1427,9 @@ def handle_cli_commands() -> bool:
             "clear": "jarvis memory --clear",
             "mem": "jarvis memory --clear",
             "lgout": "jarvis logout --all",
-            "log": "jarvis logout --all",
+            "log": "jarvis logs",
+            "--logs": "jarvis logs",
+            "tail": "jarvis logs --follow",
             "signout": "jarvis logout --all",
             "purge": "jarvis reset --hard",
             "factory": "jarvis reset --hard",
@@ -1167,6 +1469,10 @@ def handle_cli_commands() -> bool:
 
     if primary_cmd == "uninstall":
         _handle_uninstall_command(non_dev_raw)
+        return True
+
+    if primary_cmd == "logs":
+        _handle_logs_command(non_dev_raw)
         return True
 
     if is_jarvis_running():

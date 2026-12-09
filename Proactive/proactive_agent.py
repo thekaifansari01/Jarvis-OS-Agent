@@ -8,6 +8,7 @@ import queue
 from typing import Dict, Any, List
 import openai
 from core.logger.logger import logger
+from core.ui.terminalUi import terminal_ui
 from core.brain.config import (
     PROACTIVE_API_KEY,
     PROACTIVE_MODEL,
@@ -346,6 +347,7 @@ def _handle_reminder_events(reminder_events: List[Any], recent_history: str, mem
         spoken_text = _build_reminder_fallback_text(reminder_events)
 
     logger.info(f"Proactive Reminder Announcement queued: {spoken_text}")
+    terminal_ui.show_proactive("Reminder", spoken_text)
 
     def _after_reminder_spoken():
         _memory_add_message(
@@ -378,6 +380,7 @@ def _handle_system_alert_events(system_events: List[Any], memory_instance):
     joined = " ".join(parts[:2])
     spoken_text = _normalize_spoken_text(f"Bhai, {joined}", default_tag="[calm]")
     logger.info(f"Proactive System Alert queued: {spoken_text}")
+    terminal_ui.show_proactive("Alert", spoken_text)
 
     def _after_system_spoken():
         _memory_add_message(
@@ -409,11 +412,14 @@ def _handle_message_events(message_events: List[Any], recent_history: str, memor
             if ev.source in ("WhatsApp", "Telegram", "Phone Call", "Phone SMS")
         ]
         if not direct_msgs:
+            terminal_ui.show_verbose("Proactive", "Scout API failed — non-direct events deferred", level="warning")
             return
+        terminal_ui.show_verbose("Proactive", "Scout API failed — using fallback teaser", level="warning")
         decision = "TEASE_AND_ASK"
         spoken_text = _build_teaser_fallback_text(direct_msgs)
         kept_events = direct_msgs
     elif decision == "IGNORE":
+        terminal_ui.show_verbose("Proactive", f"Ignored {len(message_events)} low-priority event(s)")
         for ev in message_events:
             mark_event_as_processed(ev)
         return
@@ -432,6 +438,7 @@ def _handle_message_events(message_events: List[Any], recent_history: str, memor
 
     serialized_items = [_serialize_event_for_inbox(ev) for ev in kept_events]
     logger.info(f"Proactive Teaser queued ({len(serialized_items)} item(s)): {spoken_text}")
+    terminal_ui.show_proactive(f"Inbox ({len(serialized_items)})", spoken_text)
 
     def _before_teaser_spoken():
         if memory_instance and hasattr(memory_instance, "add_pending_proactive_items"):
@@ -493,6 +500,7 @@ def proactive_loop(memory_instance, is_jarvis_busy_callback):
                         is_system_alert = ev_type == "system_alert"
                         if not is_reminder and not is_system_alert:
                             if is_instant_spam(ev.data, source=ev.source, subject=getattr(ev, "subject", "")):
+                                terminal_ui.show_verbose("Proactive", f"Filtered promotional event from {ev.source}")
                                 mark_event_as_processed(ev)
                                 continue
                         if is_event_already_processed(ev):
@@ -581,11 +589,13 @@ def start_proactive_agent(memory_instance, is_jarvis_busy_callback=None):
         ("Calendar Reminder", listen_for_reminders, calendar_token),
     ]
 
+    active_listeners = []
     for name, listener_func, cred_path in listener_checks:
         try:
             if cred_path and os.path.exists(cred_path):
                 t = threading.Thread(target=listener_func, daemon=True)
                 t.start()
+                active_listeners.append(name)
                 logger.info(f"Started Proactive Listener: {name}")
             else:
                 logger.info(f"Skipping {name} listener (not logged in)")
@@ -595,8 +605,14 @@ def start_proactive_agent(memory_instance, is_jarvis_busy_callback=None):
     try:
         mob_t = threading.Thread(target=listen_for_mobile_events, daemon=True)
         mob_t.start()
+        active_listeners.append("Mobile")
         logger.info("Started Proactive Listener: Mobile Bridge")
     except Exception as e:
         logger.error(f"Failed to start listener Mobile Bridge: {e}")
+
+    if active_listeners:
+        terminal_ui.set_service_status("proactive", "ready", f"{len(active_listeners)} listener(s)")
+    else:
+        terminal_ui.set_service_status("proactive", "skipped", "no listeners")
 
     return brain_thread
