@@ -422,15 +422,21 @@ function Invoke-GitCommand {
     }
 }
 
+$script:LastFetchError = ""
+
 function Update-RemoteMetadata {
     param([string]$TargetDir)
+    $script:LastFetchError = ""
     $shallowR = Invoke-GitCommand -WorkingDir $TargetDir -Arguments @("rev-parse", "--is-shallow-repository")
     if ($shallowR.ExitCode -eq 0 -and "$($shallowR.Output)".Trim() -eq "true") {
         [void](Invoke-GitCommand -WorkingDir $TargetDir -Arguments @("remote", "set-branches", "origin", "*"))
-        $unshallowR = Invoke-GitCommand -WorkingDir $TargetDir -Arguments @("fetch", "--unshallow", "--tags", "--prune", "origin")
+        $unshallowR = Invoke-GitCommand -WorkingDir $TargetDir -Arguments @("fetch", "--unshallow", "--tags", "--prune", "--force", "origin")
         if ($unshallowR.ExitCode -eq 0) { return $true }
     }
-    $fetchR = Invoke-GitCommand -WorkingDir $TargetDir -Arguments @("fetch", "--tags", "--prune", "origin")
+    $fetchR = Invoke-GitCommand -WorkingDir $TargetDir -Arguments @("fetch", "--tags", "--prune", "--force", "origin")
+    if ($fetchR.ExitCode -ne 0) {
+        $script:LastFetchError = (($fetchR.Output | ForEach-Object { "$_".Trim() }) -join " | ").Trim()
+    }
     return ($fetchR.ExitCode -eq 0)
 }
 
@@ -1132,8 +1138,13 @@ function Update-Jarvis {
         }
 
         Write-Step "1/7" "Fetching latest repository metadata..."
-        if (-not (Update-RemoteMetadata -TargetDir $installPath)) {
-            Write-Fail "Failed to reach the remote repository. Check your internet connection."
+        if (-not (Update-RemoteMetadata -TargetDir $InstallPath)) {
+            Write-Fail "Failed to fetch latest repository metadata."
+            if ($script:LastFetchError) {
+                Write-Warn "Git error: $($script:LastFetchError)"
+            } else {
+                Write-Warn "Check your internet connection or remote repository access."
+            }
             $script:ExitCode = 1
             return
         }
