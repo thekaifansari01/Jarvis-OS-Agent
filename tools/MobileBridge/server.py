@@ -3345,4 +3345,11 @@ async def execute_command(request: Request, req: CommandRequest):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host=BIND_HOST, port=PORT, log_level="info")
+    uvicorn.run(
+        app,
+        host=BIND_HOST,
+        port=PORT,
+        log_level="warning",
+        access_log=False,
+        lifespan="on",
+    )
