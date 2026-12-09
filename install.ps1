@@ -1136,7 +1136,7 @@ function Install-Jarvis {
             if (-not $initTag) {
                 $initTag = (& git describe --tags --abbrev=0 2>$null | Out-String).Trim()
             }
-            $initVersion = if ($initTag) { $initTag } elseif ($initCommit) { $initCommit.Substring(0, [Math]::Min(8, $initCommit.Length)) } else { "v1.0.0" }
+            $initVersion = if ($initTag) { $initTag } elseif ($initCommit) { $initCommit.Substring(0, [Math]::Min(8, $initCommit.Length)) } else { "v2.0.0" }
             $reqFile = Join-Path $installPath "requirements.txt"
             $depsHash = if (Test-Path $reqFile) { (Get-FileHash -Path $reqFile -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
             $npmCombined = ""
