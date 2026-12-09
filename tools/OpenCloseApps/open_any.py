@@ -106,7 +106,8 @@ def _file_uri_to_path(raw: str) -> Optional[Path]:
             return None
         path_str = unquote(parsed.path or "")
         if parsed.netloc and parsed.netloc.lower() != "localhost":
-            unc = f"\\\\{parsed.netloc}{path_str.replace('/', '\\')}"
+            win_path = path_str.replace("/", "\\")
+            unc = f"\\\\{parsed.netloc}{win_path}"
             return Path(unc)
         if len(path_str) > 2 and path_str[0] == "/" and path_str[2] == ":":
             path_str = path_str[1:]
