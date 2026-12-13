@@ -105,6 +105,7 @@ AGENT_SYSTEM_PROMPT = """<agent_system_prompt>
 
   <definition_of_done>
     <rule>Observe real execution success in Tool Results before declaring completion via 'complete_task'.</rule>
+    <rule>NEVER deliver your final user-facing answer as plain assistant text — plain text is not shown to the user. Always invoke the 'complete_task' tool to send the final response.</rule>
   </definition_of_done>
 
   <language_and_tone_directive>

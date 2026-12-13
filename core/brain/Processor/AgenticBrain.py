@@ -50,6 +50,81 @@ def mask_secrets_in_text(text: str) -> str:
     return masked
 
 
+_FINAL_EMOTION_TAGS = frozenset({
+    "cheerful", "calm", "focused", "sad", "happy", "excited", "serious",
+    "curious", "confident", "friendly", "warm", "helpful", "neutral",
+    "thoughtful", "apologetic", "playful", "proud", "empathetic",
+    "reassuring", "enthusiastic", "concerned", "witty", "direct",
+    "analytical", "sharp", "polite", "professional", "relieved",
+    "grateful", "encouraging", "gentle", "firm", "alert",
+})
+
+_EMOTION_PREFIX_RE = re.compile(r"^\s*\[([a-zA-Z_-]{2,24})\]\s*(.+)", re.DOTALL)
+
+_RAW_TOOL_MARKUP_RE = re.compile(
+    r"(?:<\s*/?\s*(?:tool_call|function_call|invoke|thought|think)\b|\"tool_calls\"\s*:|\"function\"\s*:\s*\{)",
+    re.IGNORECASE,
+)
+
+_STALLING_OR_PLANNING_RE = re.compile(
+    r"(?:\b(?:let\s+me\s+(?!know\b)|now\s+let\s+me|i['’]ll\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try)|"
+    r"i\s+will\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try)|"
+    r"i\s+need\s+to\s+(?:check|find|run|fetch|search|read|open|call|use|inspect|verify)|"
+    r"ek\s+second|ek\s+minute|thoda\s+ruko|check\s+kar\s+raha|dekh\s+raha|"
+    r"dhoond\s+raha|nikal\s+raha|khol\s+raha|padh\s+raha|bhej\s+raha|"
+    r"checking\s+now|searching\s+now|fetching\s+now|running\s+the|please\s+wait|one\s+moment|hold\s+on)\b)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_planning_or_stalling(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if stripped.startswith(("{", "[", "<")) or _RAW_TOOL_MARKUP_RE.search(stripped):
+        return True
+    if len(stripped) < 140:
+        if stripped.endswith("..."):
+            return True
+        if _STALLING_OR_PLANNING_RE.search(stripped):
+            return True
+    else:
+        head = stripped[:160]
+        if re.match(r"^(?:i\s+need\s+to|first,\s+i\s+(?:need|will|'ll)|my\s+plan\s+is|step\s+1\s*:)", head, re.IGNORECASE):
+            return True
+    return False
+
+
+def _is_implicit_final_reply(raw_content: str) -> bool:
+    stripped = (raw_content or "").strip()
+    if not stripped:
+        return False
+    match = _EMOTION_PREFIX_RE.match(stripped)
+    if not match:
+        return False
+    tag = match.group(1).strip().lower()
+    body = match.group(2).strip()
+    if tag not in _FINAL_EMOTION_TAGS or len(body) < 4:
+        return False
+    if _looks_like_planning_or_stalling(body):
+        return False
+    return True
+
+
+def _is_persistent_plain_reply(raw_content: str, prev_no_tool_content: str, has_executed_tools: bool) -> bool:
+    stripped = (raw_content or "").strip()
+    if not stripped or _looks_like_planning_or_stalling(stripped):
+        return False
+    if prev_no_tool_content:
+        cur_norm = re.sub(r"\s+", " ", stripped).lower()
+        prev_norm = re.sub(r"\s+", " ", prev_no_tool_content).lower()
+        if cur_norm == prev_norm and len(stripped) >= 4:
+            return True
+    if len(stripped) >= 60 and (has_executed_tools or "\n" in stripped):
+        return True
+    return False
+
+
 def count_tokens(text: str) -> int:
     if not text:
         return 0
@@ -379,6 +454,7 @@ User Command: "{raw_command}"
 
     consecutive_provider_failures = 0
     consecutive_no_tool_steps = 0
+    last_no_tool_content = ""
 
     while step < max_steps:
         elapsed = time.time() - start_time
@@ -512,6 +588,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                 )
 
             ai_response = {}
+            step_raw_content = ""
             max_api_retries = 10
             provider_switched = False
             for attempt in range(max_api_retries):
@@ -694,6 +771,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                     ai_response["thought"] = thought_text
 
                     raw_content = response.get("content", "") or ""
+                    step_raw_content = raw_content
                     raw_finish_reason = str(response.get("finish_reason", "") or "").lower()
                     raw_tool_calls = response.get("tool_calls", []) or []
                     
@@ -1007,6 +1085,18 @@ If the <Mission> is fully complete, call 'complete_task'.
                         tool_details_map[key] = current_detail
                         action_details_list.append(current_detail)
 
+            if not executed_tools and not ai_response.get("is_task_complete") and step_raw_content.strip():
+                if _is_implicit_final_reply(step_raw_content):
+                    ai_response["is_task_complete"] = True
+                    ai_response["response"] = step_raw_content.strip()
+                    logger.info("ℹ️ Implicit final response detected (emotion-tagged content); completing task.")
+                elif consecutive_no_tool_steps >= 1 and _is_persistent_plain_reply(
+                    step_raw_content, last_no_tool_content, bool(all_executed_tools)
+                ):
+                    ai_response["is_task_complete"] = True
+                    ai_response["response"] = step_raw_content.strip()
+                    logger.info("ℹ️ Implicit final response detected (persistent plain-text reply); completing task.")
+
             action_key = " | ".join(executed_tools) if executed_tools else ""
             action_detail = " | ".join(action_details_list) if action_details_list else ""
 
@@ -1068,6 +1158,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                 try:
                     if not executed_tools:
                         consecutive_no_tool_steps += 1
+                        last_no_tool_content = step_raw_content.strip()
                         logger.info(f"Step {step+1}: No tool call issued. Agent is reasoning. (consecutive={consecutive_no_tool_steps})")
                         terminal_ui.show_verbose(
                             "Agentic",
@@ -1077,16 +1168,17 @@ If the <Mission> is fully complete, call 'complete_task'.
                             observation = (
                                 "Observation: [CRITICAL — NO ACTION TAKEN]\n"
                                 f"You have spent {consecutive_no_tool_steps} consecutive steps thinking without calling any tool. "
-                                "This is UNACCEPTABLE. You have enough information to act.\n\n"
+                                "Plain text is NOT visible to the user.\n\n"
                                 "MANDATORY NEXT ACTION:\n"
                                 "1. If you have your answer or a partial answer — call 'complete_task' IMMEDIATELY with your best response.\n"
                                 "2. If you truly need more data — call exactly ONE tool (e.g., 'search_actions' or 'file_operations') this step.\n"
-                                "3. Do NOT think out loud anymore. Act now."
+                                "3. Do NOT write plain text replies or think out loud anymore. Act now."
                             )
                         else:
                             observation = (
-                                "Observation: Reasoning step detected. No tool was called. "
-                                "You must either call a tool or call 'complete_task' on next step."
+                                "Observation: No tool call was issued. Plain text is NOT shown to the user. "
+                                "If you need more data or an action, call the required tool now; "
+                                "if your final answer is ready, call 'complete_task' immediately with your response."
                             )
                         break
                     if "memory_actions" in executed_tools:
@@ -1240,6 +1332,7 @@ If the <Mission> is fully complete, call 'complete_task'.
 
                         if not is_failure:
                             consecutive_no_tool_steps = 0
+                            last_no_tool_content = ""
                             obs_text = str(observation)
                             is_user_cancelled = "[USER_CANCELLED]" in obs_text
                             is_user_edited = "[NOTE: User explicitly edited" in obs_text
