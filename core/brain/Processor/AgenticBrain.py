@@ -529,16 +529,18 @@ If the <Mission> is fully complete, call 'complete_task'.
                             {"role": "user", "content": prompt}
                         ]
 
-                    if any(name in current_provider.__class__.__name__.lower() for name in ["primary", "fallback"]):
+                    if hasattr(current_provider, "generate_stream"):
                         raw_thought_text = ""
                         content_text = ""
                         tool_delta_text = ""
+                        rc_pending = ""
+                        ct_pending = ""
+                        tcd_pending = ""
                         thought_tokens = 0
                         content_tokens = 0
                         tool_delta_tokens = 0
-                        rc_dirty = False
-                        ct_dirty = False
-                        tcd_dirty = False
+                        streaming_tool_names = []
+                        ui_dirty = False
                         tool_calls = []
                         last_finish_reason = ""
                         last_ui_update = 0.0
@@ -558,59 +560,70 @@ If the <Mission> is fully complete, call 'complete_task'.
                             rc = chunk.get("reasoning_content", "")
                             if rc:
                                 raw_thought_text += rc
-                                rc_dirty = True
+                                rc_pending += rc
+                                ui_dirty = True
 
                             ct = chunk.get("content", "")
                             if ct:
                                 content_text += ct
-                                ct_dirty = True
+                                ct_pending += ct
+                                ui_dirty = True
 
                             tcd = chunk.get("tool_call_delta", "")
                             if tcd:
                                 tool_delta_text += tcd
-                                tcd_dirty = True
+                                tcd_pending += tcd
+                                ui_dirty = True
 
-                            if (rc_dirty or ct_dirty or tcd_dirty) and not silent:
+                            active_tools = chunk.get("active_tools")
+                            if active_tools:
+                                streaming_tool_names = active_tools
+                                ui_dirty = True
+
+                            if ui_dirty and not silent:
                                 now = time.monotonic()
                                 if (now - last_ui_update) >= 0.08:
-                                    if rc_dirty:
-                                        thought_tokens = count_tokens(raw_thought_text)
-                                        rc_dirty = False
-                                    if ct_dirty:
-                                        content_tokens = count_tokens(content_text)
-                                        ct_dirty = False
-                                    if tcd_dirty:
-                                        tool_delta_tokens = count_tokens(tool_delta_text)
-                                        tcd_dirty = False
+                                    if rc_pending:
+                                        thought_tokens += count_tokens(rc_pending)
+                                        rc_pending = ""
+                                    if ct_pending:
+                                        content_tokens += count_tokens(ct_pending)
+                                        ct_pending = ""
+                                    if tcd_pending:
+                                        tool_delta_tokens += count_tokens(tcd_pending)
+                                        tcd_pending = ""
                                     live_tokens = (
                                         total_loop_tokens
                                         + thought_tokens
                                         + content_tokens
                                         + tool_delta_tokens
                                     )
+                                    live_thought = raw_thought_text.strip() or content_text.strip()
+                                    if live_thought:
+                                        display_thought = mask_secrets_in_text(live_thought)
+                                    elif streaming_tool_names:
+                                        display_thought = f"Preparing tool: {', '.join(streaming_tool_names)}..."
+                                    else:
+                                        display_thought = "Thinking..."
                                     update_agent_status(
                                         step=step + 1,
                                         total_steps=max_steps,
-                                        thought=mask_secrets_in_text(raw_thought_text.strip()) or "Thinking...",
+                                        thought=display_thought,
                                         action="THINKING",
-                                        action_detail="",
+                                        action_detail=", ".join(streaming_tool_names) if streaming_tool_names else "",
                                         tokens=live_tokens,
                                     )
                                     last_ui_update = now
+                                    ui_dirty = False
 
                             tc = chunk.get("tool_calls", [])
                             if tc:
                                 tool_calls = tc
 
-                        if rc_dirty:
-                            thought_tokens = count_tokens(raw_thought_text)
-                        if ct_dirty:
-                            content_tokens = count_tokens(content_text)
-                        if tcd_dirty:
-                            tool_delta_tokens = count_tokens(tool_delta_text)
-
+                        thought_tokens = count_tokens(raw_thought_text)
+                        content_tokens = count_tokens(content_text)
                         tool_tokens = (
-                            tool_delta_tokens
+                            count_tokens(tool_delta_text)
                             if tool_delta_text
                             else (count_tokens(json.dumps(tool_calls)) if tool_calls else 0)
                         )
@@ -618,6 +631,22 @@ If the <Mission> is fully complete, call 'complete_task'.
                         total_loop_tokens += output_tokens
 
                         thought_text = raw_thought_text.strip() or content_text.strip() or "Analyzing context..."
+
+                        if not silent and ui_dirty:
+                            if raw_thought_text.strip() or content_text.strip():
+                                final_display_thought = mask_secrets_in_text(thought_text)
+                            elif streaming_tool_names:
+                                final_display_thought = f"Preparing tool: {', '.join(streaming_tool_names)}..."
+                            else:
+                                final_display_thought = "Thinking..."
+                            update_agent_status(
+                                step=step + 1,
+                                total_steps=max_steps,
+                                thought=final_display_thought,
+                                action="THINKING",
+                                action_detail=", ".join(streaming_tool_names) if streaming_tool_names else "",
+                                tokens=total_loop_tokens,
+                            )
 
                         response = {
                             "content": content_text,
