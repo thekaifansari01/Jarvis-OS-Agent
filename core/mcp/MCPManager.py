@@ -19,11 +19,13 @@ class MCPManager:
         self._servers_config = {}
         self._enabled = False
         self._started = False
+        self._syncing = False
+        self._package_available = False
         self._init_thread = None
         self._watcher_thread = None
         self._stop_event = threading.Event()
         self._init_done_event = threading.Event()
-        self._last_mtime = None
+        self._last_sig = None
 
     @staticmethod
     def get_config_path():
@@ -33,18 +35,34 @@ class MCPManager:
         return os.path.join(base_dir, "Data", "mcp_servers.json")
 
     @classmethod
-    def _get_config_mtime(cls):
+    def _get_config_signature(cls):
         path = cls.get_config_path()
         try:
             if os.path.exists(path):
-                return os.path.getmtime(path)
+                st = os.stat(path)
+                return (st.st_mtime_ns, st.st_size)
         except Exception:
             pass
         return None
 
     @classmethod
+    def ensure_config_file(cls):
+        path = cls.get_config_path()
+        if os.path.exists(path):
+            return False
+        try:
+            cls.save_raw_config({"mcpServers": {}})
+            logger.info(f"MCP: created default config file at {path}")
+            return True
+        except Exception as e:
+            logger.warning(f"MCP: could not create default config file at {path}: {e}")
+            return False
+
+    @classmethod
     def load_raw_config(cls):
         path = cls.get_config_path()
+        if not os.path.exists(path):
+            cls.ensure_config_file()
         if not os.path.exists(path):
             return {"mcpServers": {}}
         try:
@@ -62,7 +80,7 @@ class MCPManager:
     def save_raw_config(cls, data):
         path = cls.get_config_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        temp_path = f"{path}.{os.getpid()}.tmp"
+        temp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
@@ -93,6 +111,50 @@ class MCPManager:
         except ImportError:
             return False
 
+    @staticmethod
+    def _update_ui_status(status, detail=""):
+        try:
+            from core.ui.terminalUi import terminal_ui
+            terminal_ui.set_service_status("mcp", status, detail)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _format_ready_detail(client_count, total_configured, total_decls):
+        tool_word = "tool" if total_decls == 1 else "tools"
+        if total_configured > client_count:
+            return f"{client_count}/{total_configured} servers · {total_decls} {tool_word}"
+        srv_word = "server" if client_count == 1 else "servers"
+        return f"{client_count} {srv_word} · {total_decls} {tool_word}"
+
+    def _publish_runtime_ui_status(self):
+        with self._lock:
+            total_configured = len(self._servers_config)
+            client_count = sum(1 for c in self._clients.values() if c.is_connected())
+            total_decls = len(self._tool_declarations)
+        if total_configured == 0:
+            self._update_ui_status("skipped", "standby")
+        elif client_count > 0:
+            self._update_ui_status(
+                "ready",
+                self._format_ready_detail(client_count, total_configured, total_decls),
+            )
+        else:
+            self._update_ui_status("failed", f"0/{total_configured} servers connected")
+
+    def _ensure_watcher_running(self):
+        with self._lock:
+            if not self._started or self._stop_event.is_set():
+                return
+            if self._watcher_thread is not None and self._watcher_thread.is_alive():
+                return
+            self._watcher_thread = threading.Thread(
+                target=self._watch_loop,
+                daemon=True,
+                name="MCPWatcher",
+            )
+            self._watcher_thread.start()
+
     def start(self):
         with self._lock:
             if self._started:
@@ -104,30 +166,40 @@ class MCPManager:
         if not self._is_mcp_package_available():
             logger.warning("MCP: 'mcp' package not installed. Run 'pip install mcp'.")
             with self._lock:
+                self._package_available = False
                 self._started = False
                 self._enabled = False
+                self._syncing = False
                 self._init_done_event.set()
+            self._update_ui_status("skipped", "mcp not installed")
             return
 
-        self._last_mtime = self._get_config_mtime()
-        has_active = self._load_config_and_validate()
+        with self._lock:
+            self._package_available = True
 
-        if has_active:
+        self.ensure_config_file()
+        self._last_sig = self._get_config_signature()
+        load_state = self._load_config_and_validate()
+
+        if load_state == "active":
+            with self._lock:
+                srv_count = len(self._servers_config)
+                self._syncing = True
+            self._update_ui_status("starting", f"connecting {srv_count} server(s)")
             self._init_thread = threading.Thread(
                 target=self._init_servers,
                 daemon=True,
                 name="MCPInit",
             )
             self._init_thread.start()
+        elif load_state == "invalid":
+            self._init_done_event.set()
+            self._update_ui_status("failed", "invalid config")
         else:
             self._init_done_event.set()
+            self._update_ui_status("skipped", "standby")
 
-        self._watcher_thread = threading.Thread(
-            target=self._watch_loop,
-            daemon=True,
-            name="MCPWatcher",
-        )
-        self._watcher_thread.start()
+        self._ensure_watcher_running()
 
     def _load_config_and_validate(self):
         config_path = self.get_config_path()
@@ -137,7 +209,7 @@ class MCPManager:
             with self._lock:
                 self._servers_config = {}
                 self._enabled = False
-            return False
+            return "empty"
 
         try:
             with open(config_path, "r", encoding="utf-8") as f:
@@ -147,7 +219,7 @@ class MCPManager:
             with self._lock:
                 self._servers_config = {}
                 self._enabled = False
-            return False
+            return "invalid"
 
         active_servers = self._extract_active_servers(config)
         if not active_servers:
@@ -155,12 +227,12 @@ class MCPManager:
             with self._lock:
                 self._servers_config = {}
                 self._enabled = False
-            return False
+            return "empty"
 
         with self._lock:
             self._servers_config = active_servers
             self._enabled = True
-        return True
+        return "active"
 
     def _ensure_bridge(self):
         with self._lock:
@@ -233,6 +305,8 @@ class MCPManager:
 
     def _init_servers(self, servers_config=None):
         with self._sync_lock:
+            with self._lock:
+                self._syncing = True
             try:
                 if servers_config is None:
                     with self._lock:
@@ -240,6 +314,7 @@ class MCPManager:
                 if not servers_config:
                     with self._lock:
                         self._enabled = False
+                    self._update_ui_status("skipped", "standby")
                     return
 
                 try:
@@ -249,6 +324,7 @@ class MCPManager:
                     logger.error(f"MCP: ToolBridge import failed: {e}")
                     with self._lock:
                         self._enabled = False
+                    self._update_ui_status("failed", "tool bridge error")
                     return
 
                 try:
@@ -257,6 +333,7 @@ class MCPManager:
                     logger.error(f"MCP: bridge start failed: {e}")
                     with self._lock:
                         self._enabled = False
+                    self._update_ui_status("failed", "bridge error")
                     return
 
                 max_workers = min(max(len(servers_config), 1), 6)
@@ -273,8 +350,9 @@ class MCPManager:
                             logger.error(f"MCP: server '{srv_name}' connect failed: {e}")
 
                 with self._lock:
-                    client_count = len(self._clients)
+                    client_count = sum(1 for c in self._clients.values() if c.is_connected())
                     total_decls = len(self._tool_declarations)
+                    self._enabled = client_count > 0
 
                 if client_count > 0:
                     logger.info(
@@ -282,9 +360,11 @@ class MCPManager:
                     )
                 else:
                     logger.warning("MCP: no servers connected successfully.")
-                    with self._lock:
-                        self._enabled = False
+
+                self._publish_runtime_ui_status()
             finally:
+                with self._lock:
+                    self._syncing = False
                 self._init_done_event.set()
 
     def _watch_loop(self):
@@ -292,14 +372,24 @@ class MCPManager:
         while not self._stop_event.wait(timeout=2.0):
             if not self._started:
                 break
-            current_mtime = self._get_config_mtime()
-            if current_mtime != self._last_mtime:
-                time.sleep(0.15)
-                self._last_mtime = self._get_config_mtime()
-                try:
+            try:
+                config_path = self.get_config_path()
+                if not os.path.exists(config_path):
+                    time.sleep(0.15)
+                    if not os.path.exists(config_path):
+                        logger.warning("MCP: Data/mcp_servers.json missing — recreating default config.")
+                        self.ensure_config_file()
+                        self._last_sig = self._get_config_signature()
+                        self._sync_servers_from_disk()
+                        continue
+
+                current_sig = self._get_config_signature()
+                if current_sig != self._last_sig:
+                    time.sleep(0.15)
+                    self._last_sig = self._get_config_signature()
                     self._sync_servers_from_disk()
-                except Exception as e:
-                    logger.error(f"MCP hot-reload error: {e}")
+            except Exception as e:
+                logger.error(f"MCP hot-reload error: {e}")
 
     def _sync_servers_from_disk(self):
         with self._sync_lock:
@@ -308,6 +398,7 @@ class MCPManager:
 
             config_path = self.get_config_path()
             if not os.path.exists(config_path):
+                self.ensure_config_file()
                 new_active = {}
             else:
                 try:
@@ -320,9 +411,9 @@ class MCPManager:
 
             with self._lock:
                 old_active = copy.deepcopy(self._servers_config)
-                current_clients = set(self._clients.keys())
+                current_clients = dict(self._clients)
 
-            all_known = set(old_active.keys()) | current_clients
+            all_known = set(old_active.keys()) | set(current_clients.keys())
             to_remove = [name for name in all_known if name not in new_active]
             to_add = [name for name in new_active if name not in all_known]
             to_restart = [
@@ -330,73 +421,188 @@ class MCPManager:
                 for name in new_active
                 if name in all_known and old_active.get(name) != new_active.get(name)
             ]
+            to_retry = [
+                name
+                for name in new_active
+                if name not in to_add
+                and name not in to_restart
+                and (name not in current_clients or not current_clients[name].is_connected())
+            ]
 
-            if not to_remove and not to_add and not to_restart:
+            if not to_remove and not to_add and not to_restart and not to_retry:
+                with self._lock:
+                    self._servers_config = copy.deepcopy(new_active)
                 return
 
-            logger.info(
-                f"MCP (Hot-Reload): change detected | add={to_add} | remove={to_remove} | update={to_restart}"
-            )
+            with self._lock:
+                self._syncing = True
+            try:
+                logger.info(
+                    f"MCP (Hot-Reload): change detected | add={to_add} | remove={to_remove} | update={to_restart} | retry={to_retry}"
+                )
 
-            for name in to_remove + to_restart:
+                for name in to_remove + to_restart + to_retry:
+                    self._disconnect_single_server(name)
+
+                with self._lock:
+                    self._servers_config = copy.deepcopy(new_active)
+
+                connect_targets = to_add + to_restart + to_retry
+                if connect_targets:
+                    try:
+                        bridge = self._ensure_bridge()
+                    except Exception as e:
+                        logger.error(f"MCP (Hot-Reload): bridge start failed: {e}")
+                        self._publish_runtime_ui_status()
+                        return
+
+                    max_workers = min(max(len(connect_targets), 1), 6)
+                    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="MCPHotReload") as pool:
+                        future_map = {
+                            pool.submit(
+                                self._connect_single_server,
+                                name,
+                                new_active[name],
+                                bridge,
+                            ): name
+                            for name in connect_targets
+                        }
+                        for fut in as_completed(future_map):
+                            srv_name = future_map[fut]
+                            try:
+                                fut.result()
+                            except Exception as e:
+                                logger.error(f"MCP (Hot-Reload): server '{srv_name}' failed: {e}")
+
+                with self._lock:
+                    client_count = sum(1 for c in self._clients.values() if c.is_connected())
+                    total_decls = len(self._tool_declarations)
+                    self._enabled = client_count > 0
+
+                self._publish_runtime_ui_status()
+                logger.info(
+                    f"MCP (Hot-Reload): sync complete ({total_decls} tools active across {client_count} servers)."
+                )
+            finally:
+                with self._lock:
+                    self._syncing = False
+
+    def recover(self):
+        with self._lock:
+            started = self._started
+            pkg_ok = self._package_available
+
+        if not started:
+            self.start()
+            return
+
+        if not pkg_ok:
+            return
+
+        self._ensure_watcher_running()
+
+        if not self._sync_lock.acquire(blocking=False):
+            return
+
+        try:
+            with self._lock:
+                self._syncing = True
+                servers_config = copy.deepcopy(self._servers_config)
+                bridge_alive = self._bridge is not None and self._bridge.is_started()
+                current_clients = dict(self._clients)
+
+            if not servers_config:
+                return
+
+            if not bridge_alive:
+                down_servers = list(servers_config.keys())
+            else:
+                down_servers = [
+                    name
+                    for name in servers_config
+                    if name not in current_clients or not current_clients[name].is_connected()
+                ]
+
+            if not down_servers:
+                return
+
+            logger.info(f"MCP (Recovery): reconnecting down server(s): {down_servers}")
+
+            for name in down_servers:
                 self._disconnect_single_server(name)
 
-            with self._lock:
-                self._servers_config = copy.deepcopy(new_active)
+            try:
+                bridge = self._ensure_bridge()
+            except Exception as e:
+                logger.error(f"MCP (Recovery): bridge restart failed: {e}")
+                self._publish_runtime_ui_status()
+                return
 
-            connect_targets = to_add + to_restart
-            if connect_targets:
-                try:
-                    bridge = self._ensure_bridge()
-                except Exception as e:
-                    logger.error(f"MCP (Hot-Reload): bridge start failed: {e}")
-                    return
-
-                max_workers = min(max(len(connect_targets), 1), 6)
-                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="MCPHotReload") as pool:
-                    future_map = {
-                        pool.submit(
-                            self._connect_single_server,
-                            name,
-                            new_active[name],
-                            bridge,
-                        ): name
-                        for name in connect_targets
-                    }
-                    for fut in as_completed(future_map):
-                        srv_name = future_map[fut]
-                        try:
-                            fut.result()
-                        except Exception as e:
-                            logger.error(f"MCP (Hot-Reload): server '{srv_name}' failed: {e}")
+            max_workers = min(max(len(down_servers), 1), 6)
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="MCPRecover") as pool:
+                future_map = {
+                    pool.submit(
+                        self._connect_single_server,
+                        name,
+                        servers_config[name],
+                        bridge,
+                    ): name
+                    for name in down_servers
+                }
+                for fut in as_completed(future_map):
+                    srv_name = future_map[fut]
+                    try:
+                        fut.result()
+                    except Exception as e:
+                        logger.error(f"MCP (Recovery): server '{srv_name}' failed: {e}")
 
             with self._lock:
-                client_count = len(self._clients)
-                total_decls = len(self._tool_declarations)
+                client_count = sum(1 for c in self._clients.values() if c.is_connected())
                 self._enabled = client_count > 0
 
-            logger.info(
-                f"MCP (Hot-Reload): sync complete ({total_decls} tools active across {client_count} servers)."
-            )
+            self._publish_runtime_ui_status()
+        finally:
+            with self._lock:
+                self._syncing = False
+            self._sync_lock.release()
+
+    def has_configured_servers(self):
+        with self._lock:
+            return bool(self._package_available and self._started and self._servers_config)
 
     def is_enabled(self):
         with self._lock:
-            return self._enabled
+            return bool(self._enabled)
 
     def is_alive(self):
         with self._lock:
-            if not self._enabled:
+            if not self._started or not self._package_available:
+                return True
+            if self._syncing:
                 return True
             if self._init_thread is not None and self._init_thread.is_alive():
                 return True
-            if self._clients:
+            if self._watcher_thread is None or not self._watcher_thread.is_alive():
+                return False
+            if not self._servers_config:
                 return True
-        return False
+            if self._bridge is None or not self._bridge.is_started():
+                return False
+            configured_names = list(self._servers_config.keys())
+            clients_snapshot = dict(self._clients)
+
+        for name in configured_names:
+            client = clients_snapshot.get(name)
+            if client is None or not client.is_connected():
+                return False
+        return True
 
     def is_ready(self):
         with self._lock:
-            if not self._enabled:
+            if not self._started or not self._package_available:
                 return True
+            if self._syncing:
+                return False
             thread = self._init_thread
         if thread is not None and thread.is_alive():
             return False
@@ -404,10 +610,10 @@ class MCPManager:
 
     def get_tool_declarations(self):
         with self._lock:
-            enabled = self._enabled
+            has_cfg = bool(self._servers_config)
             has_decls = bool(self._tool_declarations)
-        if enabled and not has_decls and not self._init_done_event.is_set():
-            self._init_done_event.wait(timeout=4.0)
+        if has_cfg and not has_decls and not self._init_done_event.is_set():
+            self._init_done_event.wait(timeout=8.0)
         with self._lock:
             return list(self._tool_declarations)
 
@@ -430,13 +636,20 @@ class MCPManager:
     def get_router_hint(self):
         with self._lock:
             server_names = list(self._clients.keys())
+            configured_names = list(self._servers_config.keys())
             decls = list(self._tool_declarations)
-        if not server_names and not decls:
+        all_names = list(dict.fromkeys(server_names + configured_names))
+        if not all_names and not decls:
             return ""
         tool_names = [getattr(d, "name", "") for d in decls[:40] if getattr(d, "name", "")]
+        if tool_names:
+            return (
+                f"Connected external MCP servers: {', '.join(all_names)}. "
+                f"Available MCP tools: {', '.join(tool_names)}. "
+                "If the user command asks to use MCP or any of these external servers/tools, ALWAYS route to 'AGENTIC'."
+            )
         return (
-            f"Connected external MCP servers: {', '.join(server_names)}. "
-            f"Available MCP tools: {', '.join(tool_names)}. "
+            f"Configured external MCP servers (initializing): {', '.join(all_names)}. "
             "If the user command asks to use MCP or any of these external servers/tools, ALWAYS route to 'AGENTIC'."
         )
 
@@ -447,7 +660,7 @@ class MCPManager:
         if re.search(r"\bmcp\b", cmd_lower):
             return True
         with self._lock:
-            server_names = list(self._clients.keys())
+            server_names = list(dict.fromkeys(list(self._clients.keys()) + list(self._servers_config.keys())))
             clients = list(self._clients.values())
         for s_name in server_names:
             clean_s = s_name.lower().strip()
@@ -476,7 +689,12 @@ class MCPManager:
     def call_tool(self, server_name, tool_name, arguments):
         with self._lock:
             client = self._clients.get(server_name)
-            cfg = self._servers_config.get(server_name)
+            cfg = copy.deepcopy(self._servers_config.get(server_name))
+
+        if client is None and cfg is not None and not self._init_done_event.is_set():
+            self._init_done_event.wait(timeout=15.0)
+            with self._lock:
+                client = self._clients.get(server_name)
 
         if client is None and cfg is not None:
             try:
@@ -484,6 +702,7 @@ class MCPManager:
                 self._connect_single_server(server_name, cfg, bridge)
                 with self._lock:
                     client = self._clients.get(server_name)
+                self._publish_runtime_ui_status()
             except Exception as e:
                 return f"Observation: [ERROR] [MCP:{server_name}] Server reconnect failed: {e}"
 
@@ -516,9 +735,11 @@ class MCPManager:
                 return
             self._started = False
             self._enabled = False
+            self._syncing = False
             clients = list(self._clients.values())
             self._clients = {}
             self._tool_declarations = []
+            self._servers_config = {}
             bridge = self._bridge
             self._bridge = None
             self._init_thread = None

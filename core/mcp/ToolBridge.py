@@ -280,7 +280,9 @@ def format_tool_result(result, server_name):
     except Exception:
         content_items = []
 
-    is_error = bool(getattr(result, "isError", False))
+    is_error = bool(
+        getattr(result, "isError", False) or getattr(result, "is_error", False)
+    )
 
     parts = []
     for item in content_items:
@@ -315,6 +317,20 @@ def format_tool_result(result, server_name):
             parts.append(str(structured))
 
     body = "\n".join(parts).strip() if parts else "Tool executed successfully (no text output)."
+
+    if not is_error:
+        body_head = body.lstrip().lower()
+        if re.match(r"^#{1,6}\s*error\b", body_head) or body_head.startswith(
+            (
+                "error:",
+                "error ->",
+                "[error]",
+                "[failed]",
+                "<error>",
+                "traceback (most recent call last):",
+            )
+        ):
+            is_error = True
 
     if is_error:
         return f"Observation: [ERROR] [MCP:{server_name}] {body}"

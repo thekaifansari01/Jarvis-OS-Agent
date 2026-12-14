@@ -224,6 +224,25 @@ def _is_failure_prefix(text: str) -> bool:
     if not payload:
         return True
 
+    mcp_tag_match = re.match(r"^\[MCP(?::[^\]]+)?\]\s*", payload, re.IGNORECASE)
+    if mcp_tag_match:
+        mcp_inner = payload[mcp_tag_match.end():].strip()
+        if not mcp_inner:
+            return True
+        inner_head = mcp_inner[:200].lower()
+        if re.match(r"^#{1,6}\s*error\b", inner_head) or inner_head.startswith(
+            (
+                "[error]",
+                "[failed]",
+                "error:",
+                "error ->",
+                "<error>",
+                "traceback (most recent call last):",
+            )
+        ):
+            return True
+        return False
+
     lower_payload = payload.lower()
     head_lower = lower_payload[:200]
 
@@ -317,11 +336,14 @@ def _extract_error_summary(obs: object, max_len: int = 140) -> str:
         text = rest.strip()
     if text.startswith("Observation:"):
         text = text[len("Observation:"):].strip()
-    for line in text.splitlines():
-        ln = line.strip()
-        if ln:
-            return mask_secrets_in_text(ln)[:max_len]
-    return mask_secrets_in_text(text)[:max_len]
+    non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+    if not non_empty:
+        return mask_secrets_in_text(text)[:max_len]
+    first = non_empty[0]
+    if len(non_empty) > 1 and re.search(r"#{1,6}\s*error\s*$", first, re.IGNORECASE):
+        combined = f"{first} {non_empty[1]}"
+        return mask_secrets_in_text(combined)[:max_len]
+    return mask_secrets_in_text(first)[:max_len]
 
 
 def run_agentic_loop(
