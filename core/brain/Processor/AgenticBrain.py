@@ -431,6 +431,15 @@ User Command: "{raw_command}"
         response_tags.append("silent")
 
     native_tools = get_all_tools()
+    zero_arg_tools = set()
+    for _tool_wrapper in native_tools:
+        for _fn_decl in getattr(_tool_wrapper, "function_declarations", None) or []:
+            _fn_name = getattr(_fn_decl, "name", "")
+            _fn_params = getattr(_fn_decl, "parameters", None)
+            _fn_req = getattr(_fn_params, "required", None) if _fn_params is not None else None
+            _fn_props = getattr(_fn_params, "properties", None) if _fn_params is not None else None
+            if _fn_name and not _fn_req and (_fn_name.startswith("mcp__") or not _fn_props):
+                zero_arg_tools.add(_fn_name)
 
     panic_step = max_steps - 2
     active_domains = ephemeral.get("active_domains") or [
@@ -788,11 +797,15 @@ If the <Mission> is fully complete, call 'complete_task'.
                             continue
                         tc_name = func_block.get("name", "?")
                         tc_args = func_block.get("arguments", "")
+                        is_zero_arg = tc_name in zero_arg_tools
                         if isinstance(tc_args, dict):
-                            if not tc_args:
+                            if not tc_args and not is_zero_arg:
                                 truncation_reasons.append(
                                     f"tool_call '{tc_name}' has EMPTY dict args — server returned unparsed args"
                                 )
+                            continue
+                        if tc_args is None and is_zero_arg:
+                            ai_response[tc_name] = {}
                             continue
                         if not isinstance(tc_args, str):
                             truncation_reasons.append(
@@ -801,6 +814,9 @@ If the <Mission> is fully complete, call 'complete_task'.
                             continue
                         stripped_args = tc_args.strip()
                         if stripped_args in ("", "{}", "null", "None"):
+                            if is_zero_arg:
+                                ai_response[tc_name] = {}
+                                continue
                             truncation_reasons.append(
                                 f"tool_call '{tc_name}' has EMPTY/void args (len={len(tc_args)}) — likely truncated upstream"
                             )

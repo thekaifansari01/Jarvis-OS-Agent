@@ -762,6 +762,8 @@ def _handle_mcp_command(raw_args: list[str]) -> None:
         headers = {}
         cwd_val = None
         timeout_val = None
+        call_timeout_val = None
+        max_timeout_val = None
         cmd_tokens = []
         after_double_dash = False
 
@@ -808,10 +810,45 @@ def _handle_mcp_command(raw_args: list[str]) -> None:
                     continue
                 if tok == "--timeout" and idx + 1 < len(raw_tail):
                     try:
-                        timeout_val = int(raw_tail[idx + 1])
+                        timeout_val = max(5, int(raw_tail[idx + 1]))
                     except ValueError:
                         pass
                     idx += 2
+                    continue
+                if tok.startswith("--timeout="):
+                    try:
+                        timeout_val = max(5, int(tok.split("=", 1)[1].strip()))
+                    except ValueError:
+                        pass
+                    idx += 1
+                    continue
+                if tok == "--call-timeout" and idx + 1 < len(raw_tail):
+                    try:
+                        call_timeout_val = max(5, int(raw_tail[idx + 1]))
+                    except ValueError:
+                        pass
+                    idx += 2
+                    continue
+                if tok.startswith("--call-timeout="):
+                    try:
+                        call_timeout_val = max(5, int(tok.split("=", 1)[1].strip()))
+                    except ValueError:
+                        pass
+                    idx += 1
+                    continue
+                if tok == "--max-timeout" and idx + 1 < len(raw_tail):
+                    try:
+                        max_timeout_val = max(5, int(raw_tail[idx + 1]))
+                    except ValueError:
+                        pass
+                    idx += 2
+                    continue
+                if tok.startswith("--max-timeout="):
+                    try:
+                        max_timeout_val = max(5, int(tok.split("=", 1)[1].strip()))
+                    except ValueError:
+                        pass
+                    idx += 1
                     continue
 
             cmd_tokens.append(tok)
@@ -838,6 +875,10 @@ def _handle_mcp_command(raw_args: list[str]) -> None:
 
         if timeout_val is not None:
             entry["timeout"] = timeout_val
+        if call_timeout_val is not None:
+            entry["call_timeout"] = call_timeout_val
+        if max_timeout_val is not None:
+            entry["max_timeout"] = max_timeout_val
 
         try:
             data = MCPManager.load_raw_config()
@@ -846,6 +887,18 @@ def _handle_mcp_command(raw_args: list[str]) -> None:
             MCPManager.save_raw_config(data)
             verb = "Updated" if existed else "Added"
             logger.info(f"MCP: {verb} server '{server_name}' in Data/mcp_servers.json.")
+            target_stem = os.path.splitext(os.path.basename(first_target))[0].lower()
+            if target_stem in ("npx", "uvx", "npm", "pnpm", "bunx", "yarn", "uv"):
+                logger.info(
+                    "Note: First launch may download packages/binaries (activity-aware startup timeout up to 300s is active). Run 'jarvis mcp test "
+                    + server_name
+                    + "' to verify."
+                )
+            joined_lower = " ".join(cmd_tokens).lower()
+            if "playwright" in joined_lower and "--browser" not in joined_lower:
+                logger.info(
+                    "Tip: To reuse Edge/Chrome instead of downloading Chromium, pass '--browser msedge' or '--browser chrome'."
+                )
             if is_jarvis_running():
                 logger.info("Jarvis is running — hot-reloading server automatically in the background.")
         except Exception as e:
@@ -901,10 +954,32 @@ def _handle_mcp_command(raw_args: list[str]) -> None:
         return
 
     if action == "test":
-        if not rest:
-            logger.warning("Usage: jarvis mcp test <name>")
+        server_name = ""
+        timeout_override = None
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--timeout" and idx + 1 < len(rest):
+                try:
+                    timeout_override = max(5, int(rest[idx + 1]))
+                except ValueError:
+                    pass
+                idx += 2
+                continue
+            if tok.startswith("--timeout="):
+                try:
+                    timeout_override = max(5, int(tok.split("=", 1)[1].strip()))
+                except ValueError:
+                    pass
+                idx += 1
+                continue
+            if not server_name and not tok.startswith("-"):
+                server_name = tok.strip()
+            idx += 1
+
+        if not server_name:
+            logger.warning("Usage: jarvis mcp test <name> [--timeout SECONDS]")
             return
-        server_name = rest[0].strip()
         try:
             data = MCPManager.load_raw_config()
         except Exception as e:
@@ -920,13 +995,28 @@ def _handle_mcp_command(raw_args: list[str]) -> None:
         from core.mcp.AsyncBridge import AsyncBridge
         from core.mcp.MCPClient import MCPClient
 
+        progress_state = {"line": "", "ts": 0.0}
+
+        def _on_progress(elapsed, latest_line):
+            if latest_line and latest_line != progress_state["line"]:
+                progress_state["line"] = latest_line
+                progress_state["ts"] = elapsed
+                print(f"  [{int(elapsed):>3d}s] {latest_line}", flush=True)
+            elif (elapsed - progress_state["ts"]) >= 5.0:
+                progress_state["ts"] = elapsed
+                print(f"  [{int(elapsed):>3d}s] Waiting for server initialization...", flush=True)
+
         bridge = AsyncBridge()
         client = None
         start_ts = time.perf_counter()
         try:
             bridge.start()
             client = MCPClient(server_name, srv_cfg, bridge)
-            client.connect()
+            client.connect(
+                timeout_override=timeout_override,
+                max_timeout_override=timeout_override,
+                on_progress=_on_progress,
+            )
             elapsed = time.perf_counter() - start_ts
             tools = client.tools or []
             logger.info(

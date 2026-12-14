@@ -521,15 +521,21 @@ def is_telegram_remote_service_running() -> bool:
 def start_mcp_service():
     try:
         from core.mcp.MCPManager import mcp_manager
-        if not mcp_manager.is_enabled():
-            terminal_ui.set_service_status("mcp", "skipped", "disabled")
-            return
-        terminal_ui.set_service_status("mcp", "starting", "loading")
         mcp_manager.start()
-        terminal_ui.set_service_status("mcp", "ready", "active")
     except Exception as e:
         logging.error(f"MCP service start failed: {e}", extra={"ui_shown": True})
         terminal_ui.set_service_status("mcp", "failed", "start error")
+
+
+def recover_mcp_service():
+    def _run_recovery():
+        try:
+            from core.mcp.MCPManager import mcp_manager
+            mcp_manager.recover()
+        except Exception as e:
+            logging.error(f"MCP service recovery failed: {e}", extra={"ui_shown": True})
+
+    threading.Thread(target=_run_recovery, daemon=True, name="MCPRecovery").start()
 
 
 def stop_mcp_service():
@@ -538,6 +544,14 @@ def stop_mcp_service():
         mcp_manager.stop()
     except Exception as e:
         logging.error(f"MCP service stop failed: {e}")
+
+
+def has_mcp_servers() -> bool:
+    try:
+        from core.mcp.MCPManager import mcp_manager
+        return mcp_manager.has_configured_servers()
+    except Exception:
+        return False
 
 
 def is_mcp_enabled() -> bool:

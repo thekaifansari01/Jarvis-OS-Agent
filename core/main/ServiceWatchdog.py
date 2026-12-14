@@ -11,7 +11,7 @@ from core.main.BackgroundServices import (
     start_telegram_remote_service,
     start_indexer_dashboard,
     start_mobile_bridge,
-    start_mcp_service,
+    recover_mcp_service,
     start_unified_portal,
     is_agent_panel_running,
     is_baileys_running,
@@ -25,7 +25,7 @@ from core.main.BackgroundServices import (
     is_stt_mic_available,
     is_mcp_running,
     is_mcp_ready,
-    is_mcp_enabled
+    has_mcp_servers
 )
 
 class ServiceWatchdog:
@@ -93,11 +93,11 @@ class ServiceWatchdog:
             },
             "mcp_manager": {
                 "is_running_check": is_mcp_running,
-                "start_func": start_mcp_service,
+                "start_func": recover_mcp_service,
                 "retries": 0,
                 "last_restart": 0,
                 "next_retry_time": 0,
-                "has_creds": is_mcp_enabled,
+                "has_creds": has_mcp_servers,
                 "ready_check": is_mcp_ready
             },
             "unified_portal": {
