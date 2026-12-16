@@ -655,7 +655,8 @@ def get_native_tools():
                         "4. Prefer 'click_by_id' with 'element_id' + 'expected_text' whenever the target is in the numbered list (both UIA roles and clickable OCR [text] elements).\n"
                         "5. Use 'type' with 'clear_first=true' and 'press_enter=true' to replace field text and submit in one call; long and Unicode text are handled automatically.\n"
                         "6. Use 'list_windows' / 'focus_window' to switch windows or pull a window from a secondary monitor, 'wait' for slow page loads/installers, and 'zoom_region' to inspect small or dense UI regions.\n"
-                        "7. Scope control: default 'scope=\"auto\"' focuses fast perception on the active app/dialog; pass 'scope=\"full\"' whenever you need taskbar, system tray, desktop icons, or another visible window."
+                        "7. Scope control: default 'scope=\"auto\"' focuses fast perception on the active app/dialog; pass 'scope=\"full\"' whenever you need taskbar, system tray, desktop icons, or another visible window.\n"
+                        "8. Fast UIA-first OCR gate: default 'ocr=\"auto\"' skips heavy OCR whenever Windows UIA detects controls; pass 'ocr=\"on\"' (or use 'zoom_region') if a visible target lacks a numbered box."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -733,6 +734,10 @@ def get_native_tools():
                             "scope": types.Schema(
                                 type=types.Type.STRING,
                                 description="Optional perception scope: 'auto' (default, focuses on active app/dialog for speed and clarity), 'window' (strict active window), or 'full' (entire desktop including taskbar and other windows)."
+                            ),
+                            "ocr": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optional OCR mode: 'auto' (default fast UIA-first, runs OCR only when UIA controls are sparse), 'on' (force OCR scan for custom/unboxed labels), or 'off' (UIA only)."
                             ),
                             "auto_observe": types.Schema(
                                 type=types.Type.BOOLEAN,

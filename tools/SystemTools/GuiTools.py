@@ -8,7 +8,6 @@ import platform
 import threading
 import difflib
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from ctypes import wintypes
 import pyautogui
@@ -41,7 +40,6 @@ _RESAMPLE_BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
 _ocr_engine = None
 _ocr_lock = threading.Lock()
-_PERCEPTION_POOL = ThreadPoolExecutor(max_workers=2)
 _CACHE_LOCK = threading.Lock()
 _LAST_ELEMENTS = []
 _LAST_SCREEN_HASH = None
@@ -50,7 +48,7 @@ _LAST_IMAGE_B64 = None
 _VISION_ENABLED = GUI_VISION_MODE != "off"
 
 _MAX_ELEMENTS = 140
-_MAX_OCR_WIDTH = 1280
+_MAX_OCR_WIDTH = 960
 _MAX_OUTPUT_WIDTH = 1280
 _JPEG_QUALITY = 80
 _DEFAULT_MOVE_DURATION = 0.05
@@ -60,6 +58,16 @@ _INTERACTIVE_UIA_ROLES = {
     "ComboBoxControl", "CheckBoxControl", "RadioButtonControl", "ListItemControl",
     "TabItemControl", "TreeItemControl", "DataItemControl", "SpinnerControl",
     "SliderControl", "SplitButtonControl", "DocumentControl",
+}
+
+_CHILD_LABEL_UIA_ROLES = {
+    "ButtonControl", "HyperlinkControl", "ListItemControl",
+    "MenuItemControl", "TabItemControl", "TreeItemControl", "SplitButtonControl",
+}
+
+_LEAF_UIA_ROLES = {
+    "ButtonControl", "HyperlinkControl", "CheckBoxControl",
+    "RadioButtonControl", "EditControl",
 }
 
 _CONTAINER_UIA_ROLES = {
@@ -174,7 +182,7 @@ def warmup_gui_system():
     except Exception:
         pass
     try:
-        logger.info("Loading GUI Grounding System (RapidOCR + UIA)...")
+        logger.info("Loading GUI Grounding System (UIA-First + RapidOCR)...")
 
         ocr = _get_ocr()
         if ocr:
@@ -839,7 +847,7 @@ def _detect_text_elements(img, crop_rect=None, upscale=1.0, exclude_rects=None):
     return elements
 
 
-def _extract_uia_label_and_value(ctrl, role):
+def _extract_uia_label_and_value(ctrl, role, deadline=None):
     val_text = ""
     if role in ("EditControl", "ComboBoxControl"):
         try:
@@ -877,6 +885,19 @@ def _extract_uia_label_and_value(ctrl, role):
                 label = help_text[:70]
         except Exception:
             pass
+
+    if not label and role in _CHILD_LABEL_UIA_ROLES:
+        if deadline is None or time.perf_counter() < deadline:
+            try:
+                parts = []
+                for ch in (ctrl.GetChildren() or [])[:4]:
+                    ch_name = (getattr(ch, "Name", "") or "").strip()
+                    if ch_name and ch_name not in parts:
+                        parts.append(ch_name)
+                if parts:
+                    label = " ".join(parts)[:75]
+            except Exception:
+                pass
 
     if not label:
         try:
@@ -934,7 +955,7 @@ def _extract_uia_states(ctrl, role):
     return states
 
 
-def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
+def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True, is_browser=False):
     try:
         import uiautomation as auto
     except ImportError:
@@ -957,7 +978,8 @@ def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
     screen_area = max(1, screen_w * screen_h)
     elements = []
     seen_keys = set()
-    deadline = time.perf_counter() + 1.25
+    walk_depth = 24 if is_browser else 18
+    deadline = time.perf_counter() + (1.50 if is_browser else 1.25)
 
     def bfs_walk(root_ctrl, max_depth=18, max_count=180):
         queue = deque([(root_ctrl, 0)])
@@ -970,8 +992,8 @@ def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
             except Exception:
                 continue
 
-            if len(children) > 65:
-                children = children[:65]
+            if len(children) > 70:
+                children = children[:70]
 
             for child in children:
                 if time.perf_counter() > deadline or len(elements) >= max_count:
@@ -1014,7 +1036,7 @@ def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
                         continue
 
                     if role in _INTERACTIVE_UIA_ROLES:
-                        label, val_text = _extract_uia_label_and_value(child, role)
+                        label, val_text = _extract_uia_label_and_value(child, role, deadline=deadline)
                         if label:
                             clean_role = role.replace("Control", "").lower() or "control"
                             dedup_key = (x1 // 4, y1 // 4, x2 // 4, y2 // 4, label.lower())
@@ -1030,7 +1052,7 @@ def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
                                     "value": val_text,
                                 })
 
-                    if depth + 1 <= max_depth and role not in ("ButtonControl", "CheckBoxControl", "RadioButtonControl", "EditControl"):
+                    if depth + 1 <= max_depth and role not in _LEAF_UIA_ROLES:
                         queue.append((child, depth + 1))
                 except Exception:
                     continue
@@ -1044,7 +1066,7 @@ def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
             except Exception:
                 pass
             if not _is_jarvis_overlay_title(fg_name):
-                bfs_walk(fg, max_depth=18, max_count=170)
+                bfs_walk(fg, max_depth=walk_depth, max_count=170)
 
         if time.perf_counter() <= deadline:
             root = auto.GetRootControl()
@@ -1276,7 +1298,7 @@ def _format_elements_listing(elements):
     return "\n".join(lines)
 
 
-def _format_window_header(fg_info, screen_size, scope_label="full", zoom_box=None):
+def _format_window_header(fg_info, screen_size, scope_label="full", ocr_used=False, zoom_box=None):
     w, h = screen_size
     title = (fg_info or {}).get("title", "Unknown")[:80]
     proc = (fg_info or {}).get("process", "")
@@ -1289,13 +1311,18 @@ def _format_window_header(fg_info, screen_size, scope_label="full", zoom_box=Non
         flags.append("ON_SECONDARY_MONITOR")
     flag_str = f" [{', '.join(flags)}]" if flags else ""
     proc_str = f" ({proc})" if proc else ""
-    scope_str = f" | Scope: {scope_label}"
+    mode_tag = "UIA+OCR" if ocr_used else "UIA-fast"
     zoom_str = f" | ZOOM_REGION={zoom_box}" if zoom_box else ""
-    return f"Active Window: \"{title}\"{proc_str}{flag_str} | Screen: {w}x{h}{scope_str}{zoom_str}"
+    return f"Active Window: \"{title}\"{proc_str}{flag_str} | Screen: {w}x{h} | Scope: {scope_label} | Scan: {mode_tag}{zoom_str}"
 
 
-def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache=True, scope="auto"):
+def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache=True, scope="auto", ocr_mode="auto"):
     global _LAST_ELEMENTS, _LAST_SCREEN_HASH, _LAST_WINDOW_KEY, _LAST_IMAGE_B64
+
+    t_start = time.perf_counter()
+    ocr_req = str(ocr_mode or "auto").strip().lower()
+    if ocr_req not in ("auto", "on", "off"):
+        ocr_req = "auto"
 
     screenshot = pre_captured_img if pre_captured_img is not None else _capture_rgb()
     if screenshot is None:
@@ -1311,11 +1338,13 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
         fg_info.get("is_dialog", False),
         scope_label,
         crop_rect,
+        ocr_req,
     )
     vision_on = is_gui_vision_enabled()
 
     elements = None
     img_b64 = None
+    ocr_used = False
 
     if use_cache:
         with _CACHE_LOCK:
@@ -1325,24 +1354,76 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
                 and _LAST_ELEMENTS
             ):
                 elements = list(_LAST_ELEMENTS)
+                ocr_used = any(e.get("source") == "ocr" for e in elements)
                 if vision_on and _LAST_IMAGE_B64:
                     img_b64 = _LAST_IMAGE_B64
                 logger.info(f"Screen unchanged - reusing {len(elements)} cached elements.")
 
     if elements is None:
-        unexcluded_overlay_rects = [
-            ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
-        ]
-        uia_future = _PERCEPTION_POOL.submit(_detect_uia_elements, screen_size, crop_rect, include_taskbar)
-        ocr_future = _PERCEPTION_POOL.submit(
-            _detect_text_elements, screenshot, crop_rect, 1.0, unexcluded_overlay_rects
+        proc_lower = str(fg_info.get("process") or "").strip().lower()
+        is_browser = proc_lower in _BROWSER_PROCESSES
+        uia_els = _detect_uia_elements(screen_size, crop_rect, include_taskbar, is_browser=is_browser)
+
+        if (
+            not uia_els
+            and fg_info.get("hwnd")
+            and not fg_info.get("is_overlay")
+            and fg_info.get("class_name") not in _SHELL_DESKTOP_CLASSES
+        ):
+            time.sleep(0.25)
+            retry_img = _capture_rgb()
+            if retry_img is not None:
+                screenshot = retry_img
+                screen_size = screenshot.size
+                fg_info = _get_foreground_window_info(screen_size)
+                scope_label, crop_rect, include_taskbar = _resolve_capture_scope(scope, fg_info, screen_size)
+                curr_hash = _compute_screen_hash(screenshot)
+                proc_lower = str(fg_info.get("process") or "").strip().lower()
+                is_browser = proc_lower in _BROWSER_PROCESSES
+                win_key = (
+                    fg_info.get("hwnd", 0),
+                    fg_info.get("title", ""),
+                    fg_info.get("is_dialog", False),
+                    scope_label,
+                    crop_rect,
+                    ocr_req,
+                )
+            uia_els = _detect_uia_elements(screen_size, crop_rect, include_taskbar, is_browser=is_browser)
+
+        main_uia_count = sum(
+            1 for el in uia_els if _element_center(el)[1] > int(screen_size[1] * 0.14)
         )
-        uia_els = uia_future.result()
-        text_els = ocr_future.result()
+        if ocr_req == "on":
+            run_ocr = True
+        elif ocr_req == "off":
+            run_ocr = False
+        else:
+            run_ocr = (len(uia_els) < 4) or (not vision_on and is_browser and main_uia_count < 8)
+
+        text_els = []
+        if run_ocr:
+            ocr_used = True
+            ocr_crop = crop_rect
+            if ocr_req == "auto" and is_browser and len(uia_els) >= 5:
+                top_cut = int(screen_size[1] * 0.11)
+                if ocr_crop is None:
+                    ocr_crop = (0, top_cut, screen_size[0], screen_size[1])
+                else:
+                    cx1, cy1, cx2, cy2 = ocr_crop
+                    ny1 = max(cy1, top_cut)
+                    if (cy2 - ny1) >= 120:
+                        ocr_crop = (cx1, ny1, cx2, cy2)
+            unexcluded_overlay_rects = [
+                ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
+            ]
+            text_els = _detect_text_elements(screenshot, ocr_crop, 1.0, unexcluded_overlay_rects)
+
         elements = _merge_elements(text_els, uia_els, screen_size, fg_info)
+        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
 
         logger.info(
-            f"Parallel UIA+OCR: {len(uia_els)} UIA + {len(text_els)} OCR = {len(elements)} elements | "
+            f"GUI Grounding ({'UIA+OCR' if ocr_used else 'UIA-only'} | {elapsed_ms}ms): "
+            f"{len(uia_els)} UIA + {len(text_els)} OCR = {len(elements)} elements | "
             f"Window='{fg_info.get('title', '')[:40]}' scope={scope_label} dialog={fg_info.get('is_dialog', False)}"
         )
 
@@ -1359,21 +1440,22 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
         with _CACHE_LOCK:
             _LAST_IMAGE_B64 = img_b64
 
-    header = _format_window_header(fg_info, screen_size, scope_label=scope_label)
+    header = _format_window_header(fg_info, screen_size, scope_label=scope_label, ocr_used=ocr_used)
     listing = _format_elements_listing(elements)
     prefix_block = f"{prefix_summary.strip()}\n" if prefix_summary else ""
 
     if not vision_on:
         obs_text = (
             f"Observation: {prefix_block}{header}\n"
-            f"Mode: TEXT_ONLY_GUI (no image attached — rely strictly on element IDs, states, zones, and keyboard shortcuts; avoid guessing raw x,y on unlabeled canvases).\n"
+            f"Mode: TEXT_ONLY_GUI (no image attached — rely strictly on element IDs, states, zones, and keyboard shortcuts; if a needed label is missing, call observe with ocr='on' or zoom_region).\n"
             f"Detected Elements ({len(elements)}):\n{listing}"
         )
         return obs_text
 
+    ocr_hint = "" if ocr_used else " If a visible target has no numbered box, use raw click(x,y), zoom_region, or observe(ocr='on')."
     obs_text = (
         f"Observation: {prefix_block}{header}\n"
-        f"Detected Elements ({len(elements)} — updated screen attached; act directly without calling 'observe' again):\n"
+        f"Detected Elements ({len(elements)} — updated screen attached; act directly without calling 'observe' again.{ocr_hint}):\n"
         f"{listing}"
     )
 
@@ -1443,7 +1525,7 @@ def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_w
             else:
                 stable_count = 0
         else:
-            no_change_limit = 0.90 if browser_nav else 0.45
+            no_change_limit = 1.10 if browser_nav else 0.85
             if explicit_wait <= 0 and (time.perf_counter() - t_start) >= no_change_limit:
                 prev_img = curr_img
                 break
@@ -1810,6 +1892,7 @@ def _resolve_zoom_box(gui_cmd, screen_size, fg_info):
 def _handle_zoom_region(gui_cmd):
     global _LAST_ELEMENTS, _LAST_SCREEN_HASH, _LAST_WINDOW_KEY, _LAST_IMAGE_B64
 
+    t_start = time.perf_counter()
     screenshot = _capture_rgb()
     if screenshot is None:
         return "Observation: Error -> Could not capture screen for zoom_region."
@@ -1824,16 +1907,19 @@ def _handle_zoom_region(gui_cmd):
             "or integer box coordinates x1, y1, x2, y2."
         )
 
+    proc_lower = str(fg_info.get("process") or "").strip().lower()
+    is_browser = proc_lower in _BROWSER_PROCESSES
     unexcluded_overlay_rects = [
         ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
     ]
-    uia_future = _PERCEPTION_POOL.submit(_detect_uia_elements, screen_size, box, True)
-    ocr_future = _PERCEPTION_POOL.submit(
-        _detect_text_elements, screenshot, box, 2.0, unexcluded_overlay_rects
-    )
-    uia_els = uia_future.result()
-    text_els = ocr_future.result()
+    uia_els = _detect_uia_elements(screen_size, box, True, is_browser=is_browser)
+    text_els = _detect_text_elements(screenshot, box, 2.0, unexcluded_overlay_rects)
     elements = _merge_elements(text_els, uia_els, screen_size, fg_info)
+    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+
+    logger.info(
+        f"GUI Zoom ({elapsed_ms}ms): {len(uia_els)} UIA + {len(text_els)} OCR = {len(elements)} elements | box={box}"
+    )
 
     with _CACHE_LOCK:
         _LAST_ELEMENTS = list(elements)
@@ -1841,7 +1927,7 @@ def _handle_zoom_region(gui_cmd):
         _LAST_WINDOW_KEY = None
         _LAST_IMAGE_B64 = None
 
-    header = _format_window_header(fg_info, screen_size, scope_label="zoom", zoom_box=box)
+    header = _format_window_header(fg_info, screen_size, scope_label="zoom", ocr_used=True, zoom_box=box)
     listing = _format_elements_listing(elements)
 
     if not is_gui_vision_enabled():
@@ -1869,6 +1955,7 @@ def handle_gui_controller(gui_cmd: dict):
     try:
         action = str(gui_cmd.get("action") or "").strip()
         scope = str(gui_cmd.get("scope") or "auto").strip().lower()
+        ocr_mode = str(gui_cmd.get("ocr") or "auto").strip().lower()
         try:
             wait_time = float(gui_cmd.get("wait_after_action", 0.0) or 0.0)
         except (ValueError, TypeError):
@@ -1876,7 +1963,7 @@ def handle_gui_controller(gui_cmd: dict):
         auto_observe = bool(gui_cmd.get("auto_observe", True))
 
         if action == "observe":
-            return _build_grounded_response(use_cache=True, scope=scope)
+            return _build_grounded_response(use_cache=True, scope=scope, ocr_mode=ocr_mode)
 
         if action == "list_windows":
             windows = _list_visible_windows()
@@ -1908,7 +1995,7 @@ def handle_gui_controller(gui_cmd: dict):
             if not auto_observe:
                 return f"Observation: {msg}"
             return _build_grounded_response(
-                prefix_summary=msg, pre_captured_img=after_img, use_cache=False, scope=scope
+                prefix_summary=msg, pre_captured_img=after_img, use_cache=False, scope=scope, ocr_mode=ocr_mode
             )
 
         if action == "wait":
@@ -1930,7 +2017,7 @@ def handle_gui_controller(gui_cmd: dict):
             if not auto_observe:
                 return f"Observation: {status}"
             return _build_grounded_response(
-                prefix_summary=status, pre_captured_img=after_img, use_cache=False, scope=scope
+                prefix_summary=status, pre_captured_img=after_img, use_cache=False, scope=scope, ocr_mode=ocr_mode
             )
 
         if action == "zoom_region":
@@ -2007,7 +2094,7 @@ def handle_gui_controller(gui_cmd: dict):
             if not auto_observe:
                 return f"Observation: {summary}"
             return _build_grounded_response(
-                prefix_summary=summary, pre_captured_img=after_img, use_cache=False, scope=scope
+                prefix_summary=summary, pre_captured_img=after_img, use_cache=False, scope=scope, ocr_mode=ocr_mode
             )
 
         if action in (
@@ -2033,7 +2120,7 @@ def handle_gui_controller(gui_cmd: dict):
                 if not auto_observe:
                     return f"Observation: {msg}"
                 return _build_grounded_response(
-                    prefix_summary=msg, pre_captured_img=after_img, use_cache=False, scope=scope
+                    prefix_summary=msg, pre_captured_img=after_img, use_cache=False, scope=scope, ocr_mode=ocr_mode
                 )
 
             after_img, changed = _wait_for_screen_settle(
@@ -2057,7 +2144,7 @@ def handle_gui_controller(gui_cmd: dict):
             if not auto_observe:
                 return f"Observation: {full_summary}"
             return _build_grounded_response(
-                prefix_summary=full_summary, pre_captured_img=after_img, use_cache=False, scope=scope
+                prefix_summary=full_summary, pre_captured_img=after_img, use_cache=False, scope=scope, ocr_mode=ocr_mode
             )
 
         return f"Observation: Error -> Unknown GUI action '{action}' requested."

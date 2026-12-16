@@ -9,8 +9,8 @@ GUI_AUTOMATION_PROMPT = """<domain_module name="gui_interaction_protocol">
 
   <screen_format>
     Observations include:
-    - Header: Active Window title, process, flags ([MODAL/DIALOG], [MAXIMIZED], [ON_SECONDARY_MONITOR]), resolution, and active Scope (window/dialog/full).
-    - Scope Control: Default scope='auto' focuses on the active app/dialog to keep detection fast and clean. Pass scope='full' whenever you need to see or click the taskbar, system tray, desktop icons, or a side-by-side window, or scope='window' to isolate the active window strictly.
+    - Header: Active Window title, process, flags ([MODAL/DIALOG], [MAXIMIZED], [ON_SECONDARY_MONITOR]), resolution, Scope (window/dialog/full), and Scan mode (UIA-fast or UIA+OCR).
+    - Scope & OCR Control: Default scope='auto' + ocr='auto' uses fast UIA-first grounding so actions stay instant. Pass scope='full' for taskbar/tray/desktop/other windows, and pass ocr='on' (or zoom_region) only if a visible button/link is missing from the numbered list.
     - Zoned Elements: Grouped under [DIALOG], [TOP], [MAIN], [LEFT], [RIGHT], [TASKBAR] in format:
       #N [role|STATES] "label" val="current value" @(x,y)
     - States like FOCUSED, CHECKED, UNCHECKED, SELECTED, DISABLED tell you live UI status. Never click a DISABLED control.
