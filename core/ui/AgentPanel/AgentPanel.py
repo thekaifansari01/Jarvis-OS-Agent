@@ -2,6 +2,9 @@ import sys
 import os
 import re
 import math
+import ctypes
+import platform
+from ctypes import wintypes
 from collections import deque
 
 if __name__ == "__main__" and __package__ in (None, ""):
@@ -205,6 +208,7 @@ class AgentPanel(QWidget):
         self._interaction_origin = None
         self._override_cursor_active = False
         self._cleaned = False
+        self._capture_excluded_hwnd = 0
 
         self.DEFAULT_WIDTH = 580
         self.DEFAULT_HEIGHT = 196
@@ -385,7 +389,28 @@ class AgentPanel(QWidget):
         if hasattr(self, "thought_viewer"):
             self.thought_viewer.set_accent(list(tri[0]), tri)
 
+    def _apply_capture_exclusion(self):
+        if platform.system() != "Windows":
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd or hwnd == self._capture_excluded_hwnd:
+                return
+            user32 = ctypes.windll.user32
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(0x00000011))
+            self._capture_excluded_hwnd = hwnd
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_capture_exclusion()
+
     def initUI(self):
+        self.setWindowTitle("JarvisAgentPanel")
+        self.setObjectName("JarvisAgentPanel")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
@@ -1570,6 +1595,7 @@ class AgentPanel(QWidget):
                 start_geom = self.geometry()
 
             self.show()
+            self._apply_capture_exclusion()
             self.raise_()
 
             self._fade_in_anim.setStartValue(self.windowOpacity())

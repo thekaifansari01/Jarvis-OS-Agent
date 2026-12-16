@@ -654,7 +654,8 @@ def get_native_tools():
                         "3. Use 'sequence' (2-6 steps) for fluent micro-combos like focusing an address bar, clearing/typing a URL, and pressing Enter in a single turn.\n"
                         "4. Prefer 'click_by_id' with 'element_id' + 'expected_text' whenever the target is in the numbered list (both UIA roles and clickable OCR [text] elements).\n"
                         "5. Use 'type' with 'clear_first=true' and 'press_enter=true' to replace field text and submit in one call; long and Unicode text are handled automatically.\n"
-                        "6. Use 'list_windows' / 'focus_window' to switch windows or pull a window from a secondary monitor, 'wait' for slow page loads/installers, and 'zoom_region' to inspect small or dense UI regions."
+                        "6. Use 'list_windows' / 'focus_window' to switch windows or pull a window from a secondary monitor, 'wait' for slow page loads/installers, and 'zoom_region' to inspect small or dense UI regions.\n"
+                        "7. Scope control: default 'scope=\"auto\"' focuses fast perception on the active app/dialog; pass 'scope=\"full\"' whenever you need taskbar, system tray, desktop icons, or another visible window."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -728,6 +729,10 @@ def get_native_tools():
                             "wait_after_action": types.Schema(
                                 type=types.Type.NUMBER,
                                 description="Optional. Max settle wait in seconds after the action (e.g., 2.5-4.0 for heavy page loads or app launches)."
+                            ),
+                            "scope": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optional perception scope: 'auto' (default, focuses on active app/dialog for speed and clarity), 'window' (strict active window), or 'full' (entire desktop including taskbar and other windows)."
                             ),
                             "auto_observe": types.Schema(
                                 type=types.Type.BOOLEAN,

@@ -361,6 +361,58 @@ def _compress_stale_gui_observations(scratchpad: str) -> str:
     )
 
 
+_PROVIDER_COOLDOWN_UNTIL: Dict[tuple, float] = {}
+
+
+def _provider_cache_key(provider) -> tuple:
+    return (
+        provider.__class__.__name__,
+        str(getattr(provider, "base_url", "") or ""),
+        str(getattr(provider, "model", "") or ""),
+    )
+
+
+def _is_provider_in_cooldown(provider) -> bool:
+    if provider is None:
+        return False
+    key = _provider_cache_key(provider)
+    until = _PROVIDER_COOLDOWN_UNTIL.get(key)
+    if until is None:
+        return False
+    if time.monotonic() >= until:
+        _PROVIDER_COOLDOWN_UNTIL.pop(key, None)
+        return False
+    return True
+
+
+def _mark_provider_cooldown(provider, ttl_seconds: float, reason: str = "") -> None:
+    if provider is None:
+        return
+    key = _provider_cache_key(provider)
+    _PROVIDER_COOLDOWN_UNTIL[key] = time.monotonic() + max(30.0, float(ttl_seconds))
+    logger.warning(
+        f"Provider {provider.__class__.__name__} ({getattr(provider, 'model', '')}) "
+        f"placed in {int(ttl_seconds)}s cooldown ({reason or 'failure'})."
+    )
+
+
+def _is_billing_error_text(error_msg: str) -> bool:
+    lower = str(error_msg or "").lower()
+    return (
+        " 402" in error_msg
+        or "http 402" in lower
+        or '"code":"402"' in lower
+        or '"code": "402"' in lower
+        or "trial_expired" in lower
+        or "trial has expired" in lower
+        or "payment required" in lower
+        or "insufficient_quota" in lower
+        or "insufficient_balance" in lower
+        or "credit balance" in lower
+        or "billing" in lower
+    )
+
+
 def _sync_gui_vision_mode(provider) -> bool:
     if GUI_VISION_MODE == "off":
         enabled = False
@@ -398,6 +450,17 @@ def run_agentic_loop(
             send_telegram_update(final_response=msg)
             clear_telegram_context()
             return make_result(msg, priority="high", is_agentic=True, agent_executed=True)
+
+    if (
+        _is_provider_in_cooldown(current_provider)
+        and fallback_provider is not None
+        and fallback_provider is not current_provider
+        and not _is_provider_in_cooldown(fallback_provider)
+    ):
+        logger.info(
+            f"Skipping {current_provider.__class__.__name__} (cooldown active) -> starting on {fallback_provider.__class__.__name__}"
+        )
+        current_provider = fallback_provider
 
     _sync_gui_vision_mode(current_provider)
 
@@ -655,7 +718,7 @@ If the <Mission> is fully complete, call 'complete_task'.
             step_raw_content = ""
             step_images = list(pending_image_payloads)
             max_api_retries = 10
-            provider_switched = False
+            provider_switched = (current_provider is fallback_provider)
             for attempt in range(max_api_retries):
                 vision_allowed = _sync_gui_vision_mode(current_provider)
                 use_images = bool(step_images and vision_allowed)
@@ -969,15 +1032,21 @@ If the <Mission> is fully complete, call 'complete_task'.
                         )
                         continue
 
+                    is_billing_error = _is_billing_error_text(error_msg)
+
                     is_quota_error = (
-                        "429" in error_msg
-                        or "RESOURCE_EXHAUSTED" in error_msg
-                        or "quota" in error_lower
-                        or "rate limit" in error_lower
+                        not is_billing_error
+                        and (
+                            "429" in error_msg
+                            or "RESOURCE_EXHAUSTED" in error_msg
+                            or "quota" in error_lower
+                            or "rate limit" in error_lower
+                        )
                     )
 
                     is_permanent_failure = (
-                        "getaddrinfo failed" in error_lower
+                        is_billing_error
+                        or "getaddrinfo failed" in error_lower
                         or "name or service not known" in error_lower
                         or "nodename nor servname" in error_lower
                         or "temporary failure in name resolution" in error_lower
@@ -997,9 +1066,20 @@ If the <Mission> is fully complete, call 'complete_task'.
                     should_abort = provider_switched and (is_quota_error or is_permanent_failure)
 
                     if should_switch_provider:
-                        switch_reason = "quota limit" if is_quota_error else ("permanent failure" if is_permanent_failure else "repeated transient failures")
+                        failed_provider = current_provider
+                        if is_billing_error:
+                            switch_reason = "billing/trial expired"
+                            _mark_provider_cooldown(failed_provider, 600.0, switch_reason)
+                        elif is_quota_error:
+                            switch_reason = "quota limit"
+                            _mark_provider_cooldown(failed_provider, 120.0, switch_reason)
+                        elif is_permanent_failure:
+                            switch_reason = "permanent failure"
+                            _mark_provider_cooldown(failed_provider, 300.0, switch_reason)
+                        else:
+                            switch_reason = "repeated transient failures"
                         logger.warning(
-                            f"Provider {current_provider.__class__.__name__} hit {switch_reason}. Switching to fallback...",
+                            f"Provider {failed_provider.__class__.__name__} hit {switch_reason}. Switching to fallback...",
                             extra={"ui_shown": True},
                         )
                         try:
@@ -1725,7 +1805,8 @@ If the <Mission> is fully complete, call 'complete_task'.
             )
 
             is_permanent_failure = (
-                "getaddrinfo failed" in error_lower
+                _is_billing_error_text(error_msg)
+                or "getaddrinfo failed" in error_lower
                 or "name or service not known" in error_lower
                 or "nodename nor servname" in error_lower
                 or "temporary failure in name resolution" in error_lower

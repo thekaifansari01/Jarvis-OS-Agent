@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 import json
 import re
+import time
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 import requests
 
@@ -37,7 +38,7 @@ class BaseLLMProvider(ABC):
     def supports_vision(self) -> bool:
         return True
 
-    def mark_non_vision(self) -> None:
+    def mark_non_vision(self, ttl_seconds: Optional[float] = None) -> None:
         pass
 
     @classmethod
@@ -141,8 +142,9 @@ class _ReasoningTagSplitter:
 
 class OpenAICompatibleProvider(BaseLLMProvider):
     _plain_payload_cache: Set[Tuple[str, str]] = set()
-    _non_vision_cache: Set[Tuple[str, str]] = set()
-    _VISION_ERROR_MARKERS = (
+    _non_vision_cache: Dict[Tuple[str, str], float] = {}
+    _NON_VISION_TTL_SECONDS = 1800.0
+    _VISION_EXPLICIT_MARKERS = (
         "image_url",
         "image input",
         "images are not supported",
@@ -152,13 +154,16 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         "not a vision model",
         "vision is not supported",
         "multimodal",
+        "cannot read image",
+        "unsupported image",
+        "no endpoints found that support image",
+    )
+    _VISION_FORMAT_MARKERS = (
         "invalid content type",
         "expected a string",
         "must be a string",
         "content must be string",
         "unsupported content type",
-        "cannot read image",
-        "no endpoints found that support image",
     )
     _REASONING_KEYS = (
         "reasoning_content",
@@ -196,14 +201,24 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self._converted_tools_sig: Optional[Tuple[str, ...]] = None
 
     def supports_vision(self) -> bool:
-        return (self.base_url, self.model) not in self._non_vision_cache
-
-    def mark_non_vision(self) -> None:
         key = (self.base_url, self.model)
-        if key not in self._non_vision_cache:
-            self._non_vision_cache.add(key)
+        expires_at = self._non_vision_cache.get(key)
+        if expires_at is None:
+            return True
+        if time.monotonic() >= expires_at:
+            self._non_vision_cache.pop(key, None)
+            return True
+        return False
+
+    def mark_non_vision(self, ttl_seconds: Optional[float] = None) -> None:
+        key = (self.base_url, self.model)
+        ttl = self._NON_VISION_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
+        now = time.monotonic()
+        already_active = key in self._non_vision_cache and now < self._non_vision_cache[key]
+        self._non_vision_cache[key] = now + max(60.0, ttl)
+        if not already_active:
             logger.warning(
-                f"{self.__class__.__name__} marked model '{self.model}' as text-only (non-vision)."
+                f"{self.__class__.__name__} marked model '{self.model}' as text-only (non-vision) for {int(ttl // 60)}m."
             )
 
     @classmethod
@@ -211,6 +226,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         lower = str(error_msg or "").lower()
         if not lower:
             return False
+        if any(marker in lower for marker in cls._VISION_EXPLICIT_MARKERS):
+            return True
         has_status = any(
             code in lower
             for code in (
@@ -220,13 +237,15 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 " 422",
                 "bad request",
                 "unprocessable",
-                "no endpoints found that support image",
             )
         )
-        if any(marker in lower for marker in cls._VISION_ERROR_MARKERS):
-            if has_status or "image" in lower or "vision" in lower or "multimodal" in lower:
-                return True
-        if has_status and ("messages" in lower or "content" in lower) and (
+        if not has_status:
+            return False
+        if any(marker in lower for marker in cls._VISION_FORMAT_MARKERS) and (
+            "content" in lower or "messages" in lower or "image" in lower
+        ):
+            return True
+        if ("messages" in lower and "content" in lower) and (
             "string" in lower or "array" in lower or "list" in lower
         ):
             return True

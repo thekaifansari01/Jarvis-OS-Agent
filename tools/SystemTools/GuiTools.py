@@ -9,6 +9,7 @@ import threading
 import difflib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from ctypes import wintypes
 import pyautogui
 import numpy as np
@@ -49,7 +50,7 @@ _LAST_IMAGE_B64 = None
 _VISION_ENABLED = GUI_VISION_MODE != "off"
 
 _MAX_ELEMENTS = 140
-_MAX_OCR_WIDTH = 1440
+_MAX_OCR_WIDTH = 1280
 _MAX_OUTPUT_WIDTH = 1280
 _JPEG_QUALITY = 80
 _DEFAULT_MOVE_DURATION = 0.05
@@ -71,15 +72,37 @@ _SHELL_DESKTOP_CLASSES = {
     "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
 }
 
+_JARVIS_OVERLAY_TITLES = {
+    "jarvisagentpanel",
+    "jarvisresponsepopup",
+    "jarvisinputpopup",
+    "jarvissttpopup",
+}
+
+_BROWSER_PROCESSES = {
+    "brave.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+}
+
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _DWMWA_CLOAKED = 14
-_SW_RESTORE = 9
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_SW_HIDE = 0
 _SW_MAXIMIZE = 3
+_SW_SHOWNOACTIVATE = 4
 _SW_SHOW = 5
+_SW_RESTORE = 9
 _HWND_TOPMOST = -1
 _HWND_NOTOPMOST = -2
-_SWP_NOMOVE = 0x0002
 _SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
 _SWP_SHOWWINDOW = 0x0040
 
 
@@ -97,6 +120,17 @@ def is_gui_vision_enabled() -> bool:
     return _VISION_ENABLED
 
 
+def _detect_physical_cores() -> int:
+    try:
+        import psutil
+        cores = psutil.cpu_count(logical=False)
+        if cores and cores > 0:
+            return int(cores)
+    except Exception:
+        pass
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
 def _get_ocr():
     global _ocr_engine
     if _ocr_engine is not None:
@@ -108,8 +142,24 @@ def _get_ocr():
 
         try:
             from rapidocr_onnxruntime import RapidOCR
-            _ocr_engine = RapidOCR()
-            logger.info("RapidOCR initialized.")
+            phys_cores = max(1, min(4, _detect_physical_cores()))
+            init_attempts = [
+                {"use_cls": False, "intra_op_num_threads": phys_cores, "inter_op_num_threads": 1},
+                {"use_cls": False},
+                {},
+            ]
+            created = None
+            used_opts = {}
+            for opts in init_attempts:
+                try:
+                    created = RapidOCR(**opts)
+                    used_opts = opts
+                    break
+                except TypeError:
+                    continue
+            _ocr_engine = created if created is not None else False
+            if _ocr_engine:
+                logger.info(f"RapidOCR initialized (opts={used_opts}).")
         except Exception as e:
             logger.warning(f"RapidOCR init failed: {e}")
             _ocr_engine = False
@@ -130,7 +180,10 @@ def warmup_gui_system():
         if ocr:
             dummy = np.zeros((64, 64, 3), dtype=np.uint8)
             try:
-                ocr(dummy)
+                try:
+                    ocr(dummy, use_cls=False)
+                except TypeError:
+                    ocr(dummy)
                 logger.info("RapidOCR warmup complete.")
             except Exception as e:
                 logger.warning(f"OCR warmup inference failed: {e}")
@@ -253,6 +306,19 @@ def _is_window_cloaked(hwnd):
         return False
 
 
+def _is_hwnd_capture_excluded(hwnd):
+    if platform.system() != "Windows" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        affinity = wintypes.DWORD(0)
+        if user32.GetWindowDisplayAffinity(wintypes.HWND(hwnd), ctypes.byref(affinity)):
+            return int(affinity.value) == _WDA_EXCLUDEFROMCAPTURE
+    except Exception:
+        pass
+    return False
+
+
 def _get_hwnd_process_name(hwnd):
     try:
         import psutil
@@ -287,6 +353,136 @@ def _get_hwnd_class(hwnd):
         return ""
 
 
+def _is_jarvis_overlay_title(title: str) -> bool:
+    return str(title or "").strip().lower() in _JARVIS_OVERLAY_TITLES
+
+
+def _find_jarvis_overlay_windows():
+    if platform.system() != "Windows":
+        return []
+    user32 = ctypes.windll.user32
+    overlays = []
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, lparam):
+        try:
+            h_int = int(hwnd)
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if _is_window_cloaked(h_int):
+                return True
+            title = _get_hwnd_title(h_int)
+            if not _is_jarvis_overlay_title(title):
+                return True
+            x1, y1, x2, y2 = _get_window_rect_win32(h_int)
+            if (x2 - x1) < 20 or (y2 - y1) < 20:
+                return True
+            overlays.append({
+                "hwnd": h_int,
+                "title": title,
+                "rect": (x1, y1, x2, y2),
+                "capture_excluded": _is_hwnd_capture_excluded(h_int),
+            })
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(wnd_enum_proc(_cb), 0)
+    except Exception:
+        pass
+    return overlays
+
+
+@contextmanager
+def _dodge_overlays_for_points(points):
+    moved = []
+    if platform.system() == "Windows" and points:
+        valid_pts = [(int(px), int(py)) for px, py in points if px is not None and py is not None]
+        if valid_pts:
+            overlays = _find_jarvis_overlay_windows()
+            sw, sh = _get_primary_screen_size()
+            user32 = ctypes.windll.user32
+            for ov in overlays:
+                ox1, oy1, ox2, oy2 = ov["rect"]
+                if not any((ox1 - 6) <= px <= (ox2 + 6) and (oy1 - 6) <= py <= (oy2 + 6) for px, py in valid_pts):
+                    continue
+                hwnd = ov["hwnd"]
+                ow = max(1, ox2 - ox1)
+                oh = max(1, oy2 - oy1)
+                ny = max(0, sh - oh - 56) if (oy1 + oh // 2) < (sh // 2) else 12
+                nx = ox1
+                still_blocks = any((nx - 6) <= px <= (nx + ow + 6) and (ny - 6) <= py <= (ny + oh + 6) for px, py in valid_pts)
+                if still_blocks:
+                    alt_nx = 12 if (ox1 + ow // 2) >= (sw // 2) else max(0, sw - ow - 12)
+                    if not any((alt_nx - 6) <= px <= (alt_nx + ow + 6) and (ny - 6) <= py <= (ny + oh + 6) for px, py in valid_pts):
+                        nx = alt_nx
+                        still_blocks = False
+                try:
+                    if still_blocks:
+                        user32.ShowWindow(wintypes.HWND(hwnd), _SW_HIDE)
+                        moved.append((hwnd, ox1, oy1, True))
+                    else:
+                        user32.SetWindowPos(
+                            wintypes.HWND(hwnd),
+                            0,
+                            int(nx),
+                            int(ny),
+                            0,
+                            0,
+                            _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+                        )
+                        moved.append((hwnd, ox1, oy1, False))
+                except Exception:
+                    pass
+            if moved:
+                time.sleep(0.04)
+    try:
+        yield
+    finally:
+        if moved and platform.system() == "Windows":
+            user32 = ctypes.windll.user32
+            for hwnd, ox1, oy1, was_hidden in moved:
+                try:
+                    if was_hidden:
+                        user32.ShowWindow(wintypes.HWND(hwnd), _SW_SHOWNOACTIVATE)
+                    else:
+                        user32.SetWindowPos(
+                            wintypes.HWND(hwnd),
+                            0,
+                            int(ox1),
+                            int(oy1),
+                            0,
+                            0,
+                            _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+                        )
+                except Exception:
+                    pass
+
+
+def _has_open_popup_menu():
+    if platform.system() != "Windows":
+        return False
+    found = [False]
+    user32 = ctypes.windll.user32
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, lparam):
+        try:
+            if user32.IsWindowVisible(hwnd) and _get_hwnd_class(int(hwnd)) == "#32768":
+                found[0] = True
+                return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(wnd_enum_proc(_cb), 0)
+    except Exception:
+        pass
+    return found[0]
+
+
 def _get_foreground_window_info(screen_size=None):
     screen_w, screen_h = screen_size or _get_primary_screen_size()
     default_info = {
@@ -297,6 +493,7 @@ def _get_foreground_window_info(screen_size=None):
         "rect": (0, 0, screen_w, screen_h),
         "is_dialog": False,
         "is_maximized": False,
+        "is_overlay": False,
         "on_primary": True,
     }
     if platform.system() != "Windows":
@@ -311,6 +508,7 @@ def _get_foreground_window_info(screen_size=None):
         title = _get_hwnd_title(hwnd) or "Untitled"
         cls_name = _get_hwnd_class(hwnd)
         proc = _get_hwnd_process_name(hwnd)
+        is_overlay = _is_jarvis_overlay_title(title)
         x1, y1, x2, y2 = _get_window_rect_win32(hwnd)
         w = max(0, x2 - x1)
         h = max(0, y2 - y1)
@@ -322,7 +520,7 @@ def _get_foreground_window_info(screen_size=None):
         win_area = w * h
 
         is_dialog = False
-        if cls_name not in _SHELL_DESKTOP_CLASSES and on_primary and not is_maximized:
+        if not is_overlay and cls_name not in _SHELL_DESKTOP_CLASSES and on_primary and not is_maximized:
             if cls_name == "#32770":
                 is_dialog = True
             elif w >= 180 and h >= 100 and 0 < win_area <= int(0.55 * screen_area):
@@ -336,10 +534,77 @@ def _get_foreground_window_info(screen_size=None):
             "rect": (x1, y1, x2, y2),
             "is_dialog": is_dialog,
             "is_maximized": is_maximized,
+            "is_overlay": is_overlay,
             "on_primary": on_primary,
         }
     except Exception:
         return default_info
+
+
+def _resolve_capture_scope(scope_req, fg_info, screen_size):
+    req = str(scope_req or "auto").strip().lower()
+    if req not in ("auto", "window", "full"):
+        req = "auto"
+
+    screen_w, screen_h = screen_size
+    if req == "full":
+        return "full", None, True
+
+    valid_fg = bool(
+        fg_info
+        and fg_info.get("hwnd")
+        and fg_info.get("on_primary")
+        and not fg_info.get("is_overlay")
+        and fg_info.get("class_name") not in _SHELL_DESKTOP_CLASSES
+    )
+    if valid_fg:
+        wx1, wy1, wx2, wy2 = fg_info["rect"]
+        if (wx2 - wx1) < 160 or (wy2 - wy1) < 100:
+            valid_fg = False
+
+    if not valid_fg:
+        return "full", None, True
+
+    wx1, wy1, wx2, wy2 = fg_info["rect"]
+
+    if req == "window":
+        pad = 8 if fg_info.get("is_dialog") else 16
+        crop_rect = (
+            max(0, wx1 - pad),
+            max(0, wy1 - pad),
+            min(screen_w, wx2 + pad),
+            min(screen_h, wy2 + pad),
+        )
+        return ("dialog" if fg_info.get("is_dialog") else "window"), crop_rect, False
+
+    if _has_open_popup_menu():
+        return "full", None, True
+
+    if fg_info.get("is_dialog"):
+        crop_rect = (
+            max(0, wx1 - 8),
+            max(0, wy1 - 8),
+            min(screen_w, wx2 + 8),
+            min(screen_h, wy2 + 8),
+        )
+        return "dialog", crop_rect, False
+
+    if fg_info.get("is_maximized"):
+        crop_rect = (
+            max(0, wx1),
+            max(0, wy1),
+            min(screen_w, wx2),
+            min(screen_h, wy2),
+        )
+        return "window", crop_rect, False
+
+    crop_rect = (
+        max(0, wx1 - 24),
+        max(0, wy1 - 24),
+        min(screen_w, wx2 + 24),
+        min(screen_h, wy2 + 24),
+    )
+    return "window", crop_rect, False
 
 
 def _list_visible_windows():
@@ -361,7 +626,7 @@ def _list_visible_windows():
             if _is_window_cloaked(h_int):
                 return True
             title = _get_hwnd_title(h_int)
-            if not title:
+            if not title or _is_jarvis_overlay_title(title):
                 return True
             cls_name = _get_hwnd_class(h_int)
             if cls_name in _SHELL_DESKTOP_CLASSES:
@@ -419,7 +684,7 @@ def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: 
         score = 0
         if q == title_l or q == proc_l or q == proc_stem:
             score = 100
-        elif q in proc_stem or proc_stem and proc_stem in q:
+        elif q in proc_stem or (proc_stem and proc_stem in q):
             score = 80
         elif q in title_l:
             score = 70
@@ -446,25 +711,32 @@ def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: 
     screen_w, screen_h = _get_primary_screen_size()
 
     try:
+        was_maximized = bool(user32.IsZoomed(wintypes.HWND(hwnd)))
         if user32.IsIconic(wintypes.HWND(hwnd)):
             user32.ShowWindow(wintypes.HWND(hwnd), _SW_RESTORE)
             time.sleep(0.12)
         else:
             user32.ShowWindow(wintypes.HWND(hwnd), _SW_SHOW)
 
+        moved_from_secondary = False
         if move_to_primary:
             x1, y1, x2, y2 = _get_window_rect_win32(hwnd)
             cx = (x1 + x2) // 2
             cy = (y1 + y2) // 2
             if cx < 0 or cx >= screen_w or cy < 0 or cy >= screen_h:
-                w = max(640, min(x2 - x1, screen_w))
-                h = max(420, min(y2 - y1, screen_h - 48))
+                if was_maximized or bool(user32.IsZoomed(wintypes.HWND(hwnd))):
+                    user32.ShowWindow(wintypes.HWND(hwnd), _SW_RESTORE)
+                    time.sleep(0.08)
+                    x1, y1, x2, y2 = _get_window_rect_win32(hwnd)
+                w = max(640, min(max(1, x2 - x1), screen_w))
+                h = max(420, min(max(1, y2 - y1), screen_h - 48))
                 nx = max(0, (screen_w - w) // 2)
                 ny = max(0, (screen_h - 48 - h) // 2)
                 user32.MoveWindow(wintypes.HWND(hwnd), nx, ny, w, h, True)
+                moved_from_secondary = True
                 time.sleep(0.08)
 
-        if maximize:
+        if maximize or (moved_from_secondary and was_maximized):
             user32.ShowWindow(wintypes.HWND(hwnd), _SW_MAXIMIZE)
             time.sleep(0.08)
 
@@ -495,7 +767,7 @@ def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: 
         return False, f"Failed to focus window '{best['title']}': {e}", None
 
 
-def _detect_text_elements(img, crop_rect=None, upscale=1.0):
+def _detect_text_elements(img, crop_rect=None, upscale=1.0, exclude_rects=None):
     ocr = _get_ocr()
     if not ocr or img is None:
         return []
@@ -524,9 +796,13 @@ def _detect_text_elements(img, crop_rect=None, upscale=1.0):
 
     arr = np.array(work_img)
     elements = []
+    ex_rects = exclude_rects or []
 
     try:
-        result, _ = ocr(arr)
+        try:
+            result, _ = ocr(arr, use_cls=False)
+        except TypeError:
+            result, _ = ocr(arr)
         if result:
             for item in result:
                 try:
@@ -542,6 +818,11 @@ def _detect_text_elements(img, crop_rect=None, upscale=1.0):
                     y2 = max(0, min(orig_h, int(round(max(ys)))))
                     if (x2 - x1) < 3 or (y2 - y1) < 3:
                         continue
+                    if ex_rects:
+                        mcx = (x1 + x2) // 2
+                        mcy = (y1 + y2) // 2
+                        if any(rx1 <= mcx <= rx2 and ry1 <= mcy <= ry2 for (rx1, ry1, rx2, ry2) in ex_rects):
+                            continue
                     elements.append({
                         "text": clean_text,
                         "bbox": (x1, y1, x2, y2),
@@ -757,18 +1038,27 @@ def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
     try:
         fg = auto.GetForegroundControl()
         if fg:
-            bfs_walk(fg, max_depth=18, max_count=170)
+            fg_name = ""
+            try:
+                fg_name = (fg.Name or "").strip()
+            except Exception:
+                pass
+            if not _is_jarvis_overlay_title(fg_name):
+                bfs_walk(fg, max_depth=18, max_count=170)
 
         if time.perf_counter() <= deadline:
             root = auto.GetRootControl()
             if root:
                 extra_classes = {"#32768", "NotifyIconOverflowWindow"}
-                if include_taskbar and scope_rect is None:
+                if include_taskbar:
                     extra_classes.add("Shell_TrayWnd")
                 for win in root.GetChildren():
                     if time.perf_counter() > deadline or len(elements) >= 190:
                         break
                     try:
+                        win_name = (win.Name or "").strip()
+                        if _is_jarvis_overlay_title(win_name):
+                            continue
                         cls_name = (win.ClassName or "").strip()
                         if cls_name in extra_classes:
                             bfs_walk(win, max_depth=6, max_count=190)
@@ -986,7 +1276,7 @@ def _format_elements_listing(elements):
     return "\n".join(lines)
 
 
-def _format_window_header(fg_info, screen_size, zoom_box=None):
+def _format_window_header(fg_info, screen_size, scope_label="full", zoom_box=None):
     w, h = screen_size
     title = (fg_info or {}).get("title", "Unknown")[:80]
     proc = (fg_info or {}).get("process", "")
@@ -999,11 +1289,12 @@ def _format_window_header(fg_info, screen_size, zoom_box=None):
         flags.append("ON_SECONDARY_MONITOR")
     flag_str = f" [{', '.join(flags)}]" if flags else ""
     proc_str = f" ({proc})" if proc else ""
+    scope_str = f" | Scope: {scope_label}"
     zoom_str = f" | ZOOM_REGION={zoom_box}" if zoom_box else ""
-    return f"Active Window: \"{title}\"{proc_str}{flag_str} | Screen: {w}x{h}{zoom_str}"
+    return f"Active Window: \"{title}\"{proc_str}{flag_str} | Screen: {w}x{h}{scope_str}{zoom_str}"
 
 
-def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache=True):
+def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache=True, scope="auto"):
     global _LAST_ELEMENTS, _LAST_SCREEN_HASH, _LAST_WINDOW_KEY, _LAST_IMAGE_B64
 
     screenshot = pre_captured_img if pre_captured_img is not None else _capture_rgb()
@@ -1012,8 +1303,15 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
 
     screen_size = screenshot.size
     fg_info = _get_foreground_window_info(screen_size)
+    scope_label, crop_rect, include_taskbar = _resolve_capture_scope(scope, fg_info, screen_size)
     curr_hash = _compute_screen_hash(screenshot)
-    win_key = (fg_info.get("hwnd", 0), fg_info.get("title", ""), fg_info.get("is_dialog", False))
+    win_key = (
+        fg_info.get("hwnd", 0),
+        fg_info.get("title", ""),
+        fg_info.get("is_dialog", False),
+        scope_label,
+        crop_rect,
+    )
     vision_on = is_gui_vision_enabled()
 
     elements = None
@@ -1032,27 +1330,20 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
                 logger.info(f"Screen unchanged - reusing {len(elements)} cached elements.")
 
     if elements is None:
-        crop_rect = None
-        include_taskbar = True
-        if fg_info.get("is_dialog") and fg_info.get("on_primary"):
-            wx1, wy1, wx2, wy2 = fg_info["rect"]
-            crop_rect = (
-                max(0, wx1 - 8),
-                max(0, wy1 - 8),
-                min(screen_size[0], wx2 + 8),
-                min(screen_size[1], wy2 + 8),
-            )
-            include_taskbar = False
-
+        unexcluded_overlay_rects = [
+            ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
+        ]
         uia_future = _PERCEPTION_POOL.submit(_detect_uia_elements, screen_size, crop_rect, include_taskbar)
-        ocr_future = _PERCEPTION_POOL.submit(_detect_text_elements, screenshot, crop_rect, 1.0)
+        ocr_future = _PERCEPTION_POOL.submit(
+            _detect_text_elements, screenshot, crop_rect, 1.0, unexcluded_overlay_rects
+        )
         uia_els = uia_future.result()
         text_els = ocr_future.result()
         elements = _merge_elements(text_els, uia_els, screen_size, fg_info)
 
         logger.info(
             f"Parallel UIA+OCR: {len(uia_els)} UIA + {len(text_els)} OCR = {len(elements)} elements | "
-            f"Window='{fg_info.get('title', '')[:40]}' dialog={fg_info.get('is_dialog', False)}"
+            f"Window='{fg_info.get('title', '')[:40]}' scope={scope_label} dialog={fg_info.get('is_dialog', False)}"
         )
 
         if vision_on:
@@ -1068,7 +1359,7 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
         with _CACHE_LOCK:
             _LAST_IMAGE_B64 = img_b64
 
-    header = _format_window_header(fg_info, screen_size)
+    header = _format_window_header(fg_info, screen_size, scope_label=scope_label)
     listing = _format_elements_listing(elements)
     prefix_block = f"{prefix_summary.strip()}\n" if prefix_summary else ""
 
@@ -1093,19 +1384,45 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
     }
 
 
-def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_wait=1.5):
+def _is_browser_navigation_action(gui_cmd: dict, fg_info: dict) -> bool:
+    proc = str((fg_info or {}).get("process") or "").strip().lower()
+    if proc not in _BROWSER_PROCESSES:
+        return False
+    action = str(gui_cmd.get("action") or "").strip()
+    if action == "type" and bool(gui_cmd.get("press_enter", False)):
+        return True
+    if action == "press_key" and str(gui_cmd.get("key") or "").strip().lower() in ("enter", "return"):
+        return True
+    if action == "sequence":
+        for sub in gui_cmd.get("steps") or []:
+            if not isinstance(sub, dict):
+                continue
+            sa = str(sub.get("action") or "").strip()
+            if sa == "type" and bool(sub.get("press_enter", False)):
+                return True
+            if sa == "press_key" and str(sub.get("key") or "").strip().lower() in ("enter", "return"):
+                return True
+    return False
+
+
+def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_wait=1.5, browser_nav=False):
     t_start = time.perf_counter()
-    budget = float(explicit_wait) if explicit_wait > 0 else float(max_wait)
+    if explicit_wait > 0:
+        budget = float(explicit_wait)
+    else:
+        budget = max(float(max_wait), 2.8) if browser_nav else float(max_wait)
     budget = max(0.25, min(budget, 15.0))
-    initial_sleep = 0.12 if budget >= 0.25 else budget * 0.5
+    initial_sleep = 0.20 if browser_nav else (0.12 if budget >= 0.25 else budget * 0.5)
     time.sleep(initial_sleep)
 
     prev_img = _capture_rgb()
     changed = _has_screen_changed(before_img, prev_img, target_xy)
     stable_count = 0
+    required_stable = 3 if browser_nav else 2
+    min_nav_elapsed = 0.70 if browser_nav else 0.0
 
     while (time.perf_counter() - t_start) < budget:
-        time.sleep(0.12)
+        time.sleep(0.14 if browser_nav else 0.12)
         curr_img = _capture_rgb()
         if curr_img is None:
             continue
@@ -1116,14 +1433,18 @@ def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_w
         elif changed:
             if not _has_screen_changed(prev_img, curr_img):
                 stable_count += 1
-                min_settle_elapsed = min(0.5, explicit_wait * 0.4) if explicit_wait > 0 else 0.0
-                if stable_count >= 2 and (time.perf_counter() - t_start) >= min_settle_elapsed:
+                min_settle_elapsed = max(
+                    min_nav_elapsed,
+                    min(0.5, explicit_wait * 0.4) if explicit_wait > 0 else 0.0,
+                )
+                if stable_count >= required_stable and (time.perf_counter() - t_start) >= min_settle_elapsed:
                     prev_img = curr_img
                     break
             else:
                 stable_count = 0
         else:
-            if explicit_wait <= 0 and (time.perf_counter() - t_start) >= 0.45:
+            no_change_limit = 0.90 if browser_nav else 0.45
+            if explicit_wait <= 0 and (time.perf_counter() - t_start) >= no_change_limit:
                 prev_img = curr_img
                 break
 
@@ -1302,13 +1623,14 @@ def _execute_primitive_step(step_cmd: dict, elements_snapshot: list):
         el = elements_snapshot[eid - 1]
         x, y = _element_center(el)
         logger.info(f"{action} -> element #{eid} '{el['text'][:50]}' at ({x},{y})")
-        pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
-        if action == "click_by_id":
-            pyautogui.click()
-        elif action == "double_click_by_id":
-            pyautogui.doubleClick()
-        elif action == "right_click_by_id":
-            pyautogui.rightClick()
+        with _dodge_overlays_for_points([(x, y)]):
+            pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
+            if action == "click_by_id":
+                pyautogui.click()
+            elif action == "double_click_by_id":
+                pyautogui.doubleClick()
+            elif action == "right_click_by_id":
+                pyautogui.rightClick()
         return True, f"Performed {action} on #{eid} '{el['text'][:45]}' at ({x},{y}).", (x, y)
 
     if action in ("click", "left_click", "right_click", "double_click", "hover"):
@@ -1316,13 +1638,14 @@ def _execute_primitive_step(step_cmd: dict, elements_snapshot: list):
         if err:
             return False, err, None
         logger.info(f"Executing {action} at ({x},{y})")
-        pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
-        if action in ("click", "left_click"):
-            pyautogui.click()
-        elif action == "right_click":
-            pyautogui.rightClick()
-        elif action == "double_click":
-            pyautogui.doubleClick()
+        with _dodge_overlays_for_points([(x, y)]):
+            pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
+            if action in ("click", "left_click"):
+                pyautogui.click()
+            elif action == "right_click":
+                pyautogui.rightClick()
+            elif action == "double_click":
+                pyautogui.doubleClick()
         return True, f"Performed {action} at ({x},{y}).", (x, y)
 
     if action == "type":
@@ -1362,8 +1685,9 @@ def _execute_primitive_step(step_cmd: dict, elements_snapshot: list):
             except (ValueError, TypeError):
                 return False, "Observation: Error -> 'x' and 'y' must be valid integers.", None
             target_xy = (x, y)
-            pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
-            pyautogui.click()
+            with _dodge_overlays_for_points([(x, y)]):
+                pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
+                pyautogui.click()
             time.sleep(0.1)
 
         if clear_first:
@@ -1418,12 +1742,14 @@ def _execute_primitive_step(step_cmd: dict, elements_snapshot: list):
                     x, y = _element_center(elements_snapshot[eid_int - 1])
             except (ValueError, TypeError):
                 pass
-        if x is not None and y is not None:
-            try:
-                pyautogui.moveTo(int(x), int(y), duration=_DEFAULT_MOVE_DURATION)
-            except (ValueError, TypeError):
-                pass
-        pyautogui.scroll(amount)
+        scroll_pts = [(x, y)] if (x is not None and y is not None) else []
+        with _dodge_overlays_for_points(scroll_pts):
+            if x is not None and y is not None:
+                try:
+                    pyautogui.moveTo(int(x), int(y), duration=_DEFAULT_MOVE_DURATION)
+                except (ValueError, TypeError):
+                    pass
+            pyautogui.scroll(amount)
         return True, f"Scrolled {action} ({raw_amt}).", None
 
     if action == "drag_and_drop":
@@ -1437,8 +1763,9 @@ def _execute_primitive_step(step_cmd: dict, elements_snapshot: list):
             sx, sy, ex, ey = int(sx), int(sy), int(ex), int(ey)
         except (ValueError, TypeError):
             return False, "Observation: Error -> Coordinates must be valid integers.", None
-        pyautogui.moveTo(sx, sy, duration=_DEFAULT_MOVE_DURATION)
-        pyautogui.dragTo(ex, ey, duration=0.3, button="left")
+        with _dodge_overlays_for_points([(sx, sy), (ex, ey)]):
+            pyautogui.moveTo(sx, sy, duration=_DEFAULT_MOVE_DURATION)
+            pyautogui.dragTo(ex, ey, duration=0.3, button="left")
         return True, f"Dragged from ({sx},{sy}) to ({ex},{ey}).", (ex, ey)
 
     return False, f"Observation: Error -> Unsupported action '{action}'.", None
@@ -1458,7 +1785,7 @@ def _resolve_zoom_box(gui_cmd, screen_size, fg_info):
             return None
 
     region = str(gui_cmd.get("region") or "").strip().lower()
-    if region == "active_window" and fg_info and fg_info.get("on_primary"):
+    if region == "active_window" and fg_info and fg_info.get("on_primary") and not fg_info.get("is_overlay"):
         wx1, wy1, wx2, wy2 = fg_info["rect"]
         bx1 = max(0, min(w - 20, wx1))
         by1 = max(0, min(h - 20, wy1))
@@ -1497,8 +1824,13 @@ def _handle_zoom_region(gui_cmd):
             "or integer box coordinates x1, y1, x2, y2."
         )
 
+    unexcluded_overlay_rects = [
+        ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
+    ]
     uia_future = _PERCEPTION_POOL.submit(_detect_uia_elements, screen_size, box, True)
-    ocr_future = _PERCEPTION_POOL.submit(_detect_text_elements, screenshot, box, 2.0)
+    ocr_future = _PERCEPTION_POOL.submit(
+        _detect_text_elements, screenshot, box, 2.0, unexcluded_overlay_rects
+    )
     uia_els = uia_future.result()
     text_els = ocr_future.result()
     elements = _merge_elements(text_els, uia_els, screen_size, fg_info)
@@ -1509,7 +1841,7 @@ def _handle_zoom_region(gui_cmd):
         _LAST_WINDOW_KEY = None
         _LAST_IMAGE_B64 = None
 
-    header = _format_window_header(fg_info, screen_size, zoom_box=box)
+    header = _format_window_header(fg_info, screen_size, scope_label="zoom", zoom_box=box)
     listing = _format_elements_listing(elements)
 
     if not is_gui_vision_enabled():
@@ -1536,6 +1868,7 @@ def _handle_zoom_region(gui_cmd):
 def handle_gui_controller(gui_cmd: dict):
     try:
         action = str(gui_cmd.get("action") or "").strip()
+        scope = str(gui_cmd.get("scope") or "auto").strip().lower()
         try:
             wait_time = float(gui_cmd.get("wait_after_action", 0.0) or 0.0)
         except (ValueError, TypeError):
@@ -1543,7 +1876,7 @@ def handle_gui_controller(gui_cmd: dict):
         auto_observe = bool(gui_cmd.get("auto_observe", True))
 
         if action == "observe":
-            return _build_grounded_response(use_cache=True)
+            return _build_grounded_response(use_cache=True, scope=scope)
 
         if action == "list_windows":
             windows = _list_visible_windows()
@@ -1574,7 +1907,9 @@ def handle_gui_controller(gui_cmd: dict):
             after_img, _ = _wait_for_screen_settle(before_img, explicit_wait=wait_time, max_wait=0.9)
             if not auto_observe:
                 return f"Observation: {msg}"
-            return _build_grounded_response(prefix_summary=msg, pre_captured_img=after_img, use_cache=False)
+            return _build_grounded_response(
+                prefix_summary=msg, pre_captured_img=after_img, use_cache=False, scope=scope
+            )
 
         if action == "wait":
             try:
@@ -1594,7 +1929,9 @@ def handle_gui_controller(gui_cmd: dict):
             _invalidate_cache()
             if not auto_observe:
                 return f"Observation: {status}"
-            return _build_grounded_response(prefix_summary=status, pre_captured_img=after_img, use_cache=False)
+            return _build_grounded_response(
+                prefix_summary=status, pre_captured_img=after_img, use_cache=False, scope=scope
+            )
 
         if action == "zoom_region":
             return _handle_zoom_region(gui_cmd)
@@ -1609,8 +1946,10 @@ def handle_gui_controller(gui_cmd: dict):
             with _CACHE_LOCK:
                 elements_snapshot = list(_LAST_ELEMENTS)
 
+            fg_before = _get_foreground_window_info()
+            browser_nav = _is_browser_navigation_action(gui_cmd, fg_before)
             before_img = _capture_rgb()
-            initial_hwnd = _get_foreground_window_info().get("hwnd", 0)
+            initial_hwnd = fg_before.get("hwnd", 0)
             completed_logs = []
             last_target_xy = None
             stop_note = ""
@@ -1654,6 +1993,7 @@ def handle_gui_controller(gui_cmd: dict):
                 target_xy=last_target_xy,
                 explicit_wait=wait_time,
                 max_wait=1.8,
+                browser_nav=browser_nav,
             )
             summary = f"Sequence executed ({len(completed_logs)}/{len(steps)} steps): " + " | ".join(completed_logs)
             if stop_note:
@@ -1666,7 +2006,9 @@ def handle_gui_controller(gui_cmd: dict):
 
             if not auto_observe:
                 return f"Observation: {summary}"
-            return _build_grounded_response(prefix_summary=summary, pre_captured_img=after_img, use_cache=False)
+            return _build_grounded_response(
+                prefix_summary=summary, pre_captured_img=after_img, use_cache=False, scope=scope
+            )
 
         if action in (
             "click_by_id", "double_click_by_id", "right_click_by_id",
@@ -1676,6 +2018,8 @@ def handle_gui_controller(gui_cmd: dict):
             with _CACHE_LOCK:
                 elements_snapshot = list(_LAST_ELEMENTS)
 
+            fg_before = _get_foreground_window_info()
+            browser_nav = _is_browser_navigation_action(gui_cmd, fg_before)
             before_img = _capture_rgb()
             ok, msg, target_xy = _execute_primitive_step(gui_cmd, elements_snapshot)
             if not ok:
@@ -1688,13 +2032,16 @@ def handle_gui_controller(gui_cmd: dict):
                 after_img = _capture_rgb()
                 if not auto_observe:
                     return f"Observation: {msg}"
-                return _build_grounded_response(prefix_summary=msg, pre_captured_img=after_img, use_cache=False)
+                return _build_grounded_response(
+                    prefix_summary=msg, pre_captured_img=after_img, use_cache=False, scope=scope
+                )
 
             after_img, changed = _wait_for_screen_settle(
                 before_img,
                 target_xy=target_xy,
                 explicit_wait=wait_time,
                 max_wait=1.5,
+                browser_nav=browser_nav,
             )
 
             warning = ""
@@ -1709,7 +2056,9 @@ def handle_gui_controller(gui_cmd: dict):
             full_summary = f"{msg}{warning}"
             if not auto_observe:
                 return f"Observation: {full_summary}"
-            return _build_grounded_response(prefix_summary=full_summary, pre_captured_img=after_img, use_cache=False)
+            return _build_grounded_response(
+                prefix_summary=full_summary, pre_captured_img=after_img, use_cache=False, scope=scope
+            )
 
         return f"Observation: Error -> Unknown GUI action '{action}' requested."
 
