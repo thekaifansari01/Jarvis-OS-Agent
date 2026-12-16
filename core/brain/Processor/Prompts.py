@@ -646,54 +646,92 @@ def get_native_tools():
                 types.FunctionDeclaration(
                     name="gui_controller",
                     description=(
-                        "[WHEN TO USE]: Use ONLY when the user explicitly requests visual interaction with the screen.\n"
-                        "[WHEN NOT TO USE]: NEVER use this for background tasks, file editing, terminal commands, or merely opening/closing apps (use 'system_controller' to launch apps first).\n"
-                        "[CRITICAL WORKFLOW — ZERO HALLUCINATION]:\n"
-                        "1. OBSERVE FIRST: You MUST ALWAYS call action='observe' before any click. You will receive a screenshot with numbered red boxes (yellow badges) over every detected UI element, plus a text list mapping each ID -> element text + center coordinate.\n"
-                        "2. CLICK BY ID (MANDATORY): If the target element exists in the numbered list, you MUST use action='click_by_id' with element_id=<number> AND expected_text='<exact label from list>'. The system verifies expected_text matches the actual element label. If mismatched, click is REJECTED with a hint. Never skip expected_text.\n"
-                        "3. RAW CLICK FALLBACK: Use action='click' with x,y ONLY when the target is NOT in the numbered list (e.g., canvas, image region, custom drawing, game area).\n"
-                        "4. VERIFY: After every action, call 'observe' again to confirm the UI changed as expected.\n"
-                        "5. UI LAG: If clicking opens a heavy app/menu, set 'wait_after_action' (2.0-4.0) to let the UI load.\n"
-                        "6. DRAG: For 'drag_and_drop' provide start_x, start_y, end_x, end_y.\n"
-                        "7. DENSE UI: On screens with many similar labels (Calculator, keypads), verify the element_id matches the exact label via expected_text to avoid wrong clicks."
+                        "[WHEN TO USE]: Operate desktop apps, browsers, Windows Settings, installers, dialogs, or any visual UI on the computer.\n"
+                        "[WHEN NOT TO USE]: Do not use for silent file editing, terminal commands, or simply launching/closing apps (use 'system_controller' to launch apps first).\n"
+                        "[AUTO-OBSERVE WORKFLOW]:\n"
+                        "1. Every mutating action (click, type, hotkey, press_key, scroll, drag, focus_window, wait, sequence) AUTOMATICALLY waits for the UI to settle and returns the fresh grounded screen + numbered element list. Do NOT waste an extra 'observe' call after actions — act directly on the returned screen.\n"
+                        "2. Call 'observe' only at the start of a GUI task (or call 'focus_window' directly to bring a target app forward and get its grounded screen in one step).\n"
+                        "3. Use 'sequence' (2-6 steps) for fluent micro-combos like focusing an address bar, clearing/typing a URL, and pressing Enter in a single turn.\n"
+                        "4. Prefer 'click_by_id' with 'element_id' + 'expected_text' whenever the target is in the numbered list (both UIA roles and clickable OCR [text] elements).\n"
+                        "5. Use 'type' with 'clear_first=true' and 'press_enter=true' to replace field text and submit in one call; long and Unicode text are handled automatically.\n"
+                        "6. Use 'list_windows' / 'focus_window' to switch windows or pull a window from a secondary monitor, 'wait' for slow page loads/installers, and 'zoom_region' to inspect small or dense UI regions."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
                             "action": types.Schema(
                                 type=types.Type.STRING,
-                                description="MANDATORY. Choose exactly one: 'observe', 'click_by_id', 'double_click_by_id', 'right_click_by_id', 'click', 'left_click', 'right_click', 'double_click', 'hover', 'drag_and_drop', 'type', 'press_key', 'hotkey', 'scroll_down', 'scroll_up'."
+                                description="MANDATORY. Choose one: 'observe', 'sequence', 'list_windows', 'focus_window', 'wait', 'zoom_region', 'click_by_id', 'double_click_by_id', 'right_click_by_id', 'click', 'left_click', 'right_click', 'double_click', 'hover', 'drag_and_drop', 'type', 'press_key', 'hotkey', 'scroll_down', 'scroll_up'."
                             ),
                             "element_id": types.Schema(
                                 type=types.Type.INTEGER,
-                                description="PREFERRED OVER x/y. The numbered element ID from the most recent 'observe'. Required for 'click_by_id', 'double_click_by_id', 'right_click_by_id'. MUST be paired with 'expected_text'."
+                                description="Numbered element ID from the latest grounded screen. Required for 'click_by_id', 'double_click_by_id', 'right_click_by_id'. Optional for 'type' and scroll actions."
                             ),
                             "expected_text": types.Schema(
                                 type=types.Type.STRING,
-                                description="SAFETY CHECK. The EXACT visible label of the target element as it appears in the observe list (e.g., \"7\", \"Add\", \"Save\"). System verifies this matches element_id's actual label before clicking. If mismatch, click is REJECTED. Always provide this when using click_by_id / double_click_by_id / right_click_by_id."
+                                description="Exact label text from the latest element list for safety verification on click_by_id / double_click_by_id / right_click_by_id (or type with element_id)."
                             ),
                             "x": types.Schema(
                                 type=types.Type.INTEGER,
-                                description="Only for raw 'click'/'hover' when target is NOT in the numbered element list. Otherwise use element_id."
+                                description="Screen X coordinate for raw 'click'/'hover'/'type'/scroll when target is not in the element list."
                             ),
                             "y": types.Schema(
                                 type=types.Type.INTEGER,
-                                description="Only for raw 'click'/'hover' when target is NOT in the numbered element list. Otherwise use element_id."
+                                description="Screen Y coordinate for raw 'click'/'hover'/'type'/scroll when target is not in the element list."
                             ),
                             "start_x": types.Schema(type=types.Type.INTEGER, description="Required ONLY for 'drag_and_drop'."),
                             "start_y": types.Schema(type=types.Type.INTEGER, description="Required ONLY for 'drag_and_drop'."),
                             "end_x": types.Schema(type=types.Type.INTEGER, description="Required ONLY for 'drag_and_drop'."),
                             "end_y": types.Schema(type=types.Type.INTEGER, description="Required ONLY for 'drag_and_drop'."),
-                            "text": types.Schema(type=types.Type.STRING, description="Required for 'type'."),
-                            "key": types.Schema(type=types.Type.STRING, description="Required for 'press_key'. Examples: 'enter', 'tab', 'esc', 'win'."),
+                            "text": types.Schema(type=types.Type.STRING, description="Required for 'type'. Supports ASCII, long text, and Unicode."),
+                            "clear_first": types.Schema(type=types.Type.BOOLEAN, description="Optional for 'type'. If true, selects all and clears existing field text before typing."),
+                            "press_enter": types.Schema(type=types.Type.BOOLEAN, description="Optional for 'type'. If true, presses Enter right after typing."),
+                            "key": types.Schema(type=types.Type.STRING, description="Required for 'press_key'. Examples: 'enter', 'tab', 'esc', 'win', 'f2', 'pagedown'."),
                             "keys": types.Schema(
                                 type=types.Type.ARRAY,
                                 items=types.Schema(type=types.Type.STRING),
-                                description="Required for 'hotkey'. Example: ['ctrl', 'shift', 'esc']."
+                                description="Required for 'hotkey'. Example: ['ctrl', 'l'] or ['win', 'i']."
+                            ),
+                            "scroll_amount": types.Schema(type=types.Type.INTEGER, description="Optional for 'scroll_down'/'scroll_up'. Default 500 (range 100-2500)."),
+                            "window_title": types.Schema(type=types.Type.STRING, description="Required for 'focus_window'. Partial window title or process name (e.g., 'Chrome', 'Brave', 'Settings', 'Explorer')."),
+                            "maximize": types.Schema(type=types.Type.BOOLEAN, description="Optional for 'focus_window'. Set true to maximize the focused window."),
+                            "move_to_primary": types.Schema(type=types.Type.BOOLEAN, description="Optional for 'focus_window' (default true). Moves the window onto the primary monitor if it is on a secondary display."),
+                            "wait_seconds": types.Schema(type=types.Type.NUMBER, description="Optional for 'wait' (0.5-15.0, default 2.0). Max seconds to wait for a page load, download, or installer transition."),
+                            "until_change": types.Schema(type=types.Type.BOOLEAN, description="Optional for 'wait' (default true). Returns early once screen updates and settles."),
+                            "region": types.Schema(type=types.Type.STRING, description="For 'zoom_region': 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'center', 'top', 'bottom', 'left', 'right', or 'active_window'."),
+                            "x1": types.Schema(type=types.Type.INTEGER, description="Optional custom crop left X for 'zoom_region'."),
+                            "y1": types.Schema(type=types.Type.INTEGER, description="Optional custom crop top Y for 'zoom_region'."),
+                            "x2": types.Schema(type=types.Type.INTEGER, description="Optional custom crop right X for 'zoom_region'."),
+                            "y2": types.Schema(type=types.Type.INTEGER, description="Optional custom crop bottom Y for 'zoom_region'."),
+                            "steps": types.Schema(
+                                type=types.Type.ARRAY,
+                                items=types.Schema(
+                                    type=types.Type.OBJECT,
+                                    properties={
+                                        "action": types.Schema(type=types.Type.STRING, description="Sub-step action: click_by_id, double_click_by_id, right_click_by_id, click, type, press_key, hotkey, scroll_down, scroll_up, drag_and_drop."),
+                                        "element_id": types.Schema(type=types.Type.INTEGER),
+                                        "expected_text": types.Schema(type=types.Type.STRING),
+                                        "x": types.Schema(type=types.Type.INTEGER),
+                                        "y": types.Schema(type=types.Type.INTEGER),
+                                        "text": types.Schema(type=types.Type.STRING),
+                                        "clear_first": types.Schema(type=types.Type.BOOLEAN),
+                                        "press_enter": types.Schema(type=types.Type.BOOLEAN),
+                                        "key": types.Schema(type=types.Type.STRING),
+                                        "keys": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING)),
+                                        "scroll_amount": types.Schema(type=types.Type.INTEGER),
+                                        "wait_after_action": types.Schema(type=types.Type.NUMBER)
+                                    },
+                                    required=["action"]
+                                ),
+                                description="Required for 'sequence'. Ordered list of 2-6 deterministic micro-steps executed smoothly before auto-observing."
                             ),
                             "wait_after_action": types.Schema(
                                 type=types.Type.NUMBER,
-                                description="Optional. Seconds to wait after the action. Use 2.0-4.0 for heavy UI transitions."
+                                description="Optional. Max settle wait in seconds after the action (e.g., 2.5-4.0 for heavy page loads or app launches)."
+                            ),
+                            "auto_observe": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Optional (default true). Set false only if you do not need the updated screen returned."
                             )
                         },
                         required=["action"]

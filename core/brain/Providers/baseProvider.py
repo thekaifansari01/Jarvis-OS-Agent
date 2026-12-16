@@ -34,6 +34,16 @@ class BaseLLMProvider(ABC):
     ) -> Generator[Dict[str, Any], None, None]:
         pass
 
+    def supports_vision(self) -> bool:
+        return True
+
+    def mark_non_vision(self) -> None:
+        pass
+
+    @classmethod
+    def is_vision_unsupported_error(cls, error_msg: str) -> bool:
+        return False
+
 
 class _ReasoningTagSplitter:
     _OPEN_TO_CLOSE = (
@@ -131,6 +141,25 @@ class _ReasoningTagSplitter:
 
 class OpenAICompatibleProvider(BaseLLMProvider):
     _plain_payload_cache: Set[Tuple[str, str]] = set()
+    _non_vision_cache: Set[Tuple[str, str]] = set()
+    _VISION_ERROR_MARKERS = (
+        "image_url",
+        "image input",
+        "images are not supported",
+        "does not support image",
+        "does not support vision",
+        "not support vision",
+        "not a vision model",
+        "vision is not supported",
+        "multimodal",
+        "invalid content type",
+        "expected a string",
+        "must be a string",
+        "content must be string",
+        "unsupported content type",
+        "cannot read image",
+        "no endpoints found that support image",
+    )
     _REASONING_KEYS = (
         "reasoning_content",
         "reasoning",
@@ -165,6 +194,43 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self._session = requests.Session()
         self._converted_tools_cache: Optional[List[Dict[str, Any]]] = None
         self._converted_tools_sig: Optional[Tuple[str, ...]] = None
+
+    def supports_vision(self) -> bool:
+        return (self.base_url, self.model) not in self._non_vision_cache
+
+    def mark_non_vision(self) -> None:
+        key = (self.base_url, self.model)
+        if key not in self._non_vision_cache:
+            self._non_vision_cache.add(key)
+            logger.warning(
+                f"{self.__class__.__name__} marked model '{self.model}' as text-only (non-vision)."
+            )
+
+    @classmethod
+    def is_vision_unsupported_error(cls, error_msg: str) -> bool:
+        lower = str(error_msg or "").lower()
+        if not lower:
+            return False
+        has_status = any(
+            code in lower
+            for code in (
+                "http 400",
+                "http 422",
+                " 400",
+                " 422",
+                "bad request",
+                "unprocessable",
+                "no endpoints found that support image",
+            )
+        )
+        if any(marker in lower for marker in cls._VISION_ERROR_MARKERS):
+            if has_status or "image" in lower or "vision" in lower or "multimodal" in lower:
+                return True
+        if has_status and ("messages" in lower or "content" in lower) and (
+            "string" in lower or "array" in lower or "list" in lower
+        ):
+            return True
+        return False
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):
@@ -455,6 +521,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         )
 
         if response.status_code in (400, 422) and thinking_extras:
+            if self.is_vision_unsupported_error(response.text):
+                return response
             response.close()
             retry_response = self._session.post(
                 self._endpoint(),

@@ -111,6 +111,10 @@ EDGE_TTS_VOICE = _env("EDGE_TTS_VOICE", "hi-IN-MadhurNeural")
 USER_NAME                = _env("USER_NAME", "Sir")
 DEEP_RESEARCH_TIMEOUT    = _env_int("DEEP_RESEARCH_TIMEOUT", 420)
 EMAIL_SUMMARY_MAX_TOKENS = _env_int("EMAIL_SUMMARY_MAX_TOKENS", 40)
+_raw_gui_vision_mode     = _env("GUI_VISION_MODE", "auto").lower()
+GUI_VISION_MODE          = _raw_gui_vision_mode if _raw_gui_vision_mode in ("auto", "on", "off") else "auto"
+_raw_gui_vision_mode     = _env("GUI_VISION_MODE", "auto").lower()
+GUI_VISION_MODE          = _raw_gui_vision_mode if _raw_gui_vision_mode in ("auto", "on", "off") else "auto"
 
 
 CONFIG = {
@@ -166,5 +170,6 @@ __all__ = [
     "RAG_TOP_K", "RAG_RECENCY_BOOST",
     "EDGE_TTS_VOICE", "USER_NAME",
     "DEEP_RESEARCH_TIMEOUT", "EMAIL_SUMMARY_MAX_TOKENS",
+    "GUI_VISION_MODE",
     "CONFIG", "validate_config",
 ]

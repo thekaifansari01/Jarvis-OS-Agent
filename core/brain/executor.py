@@ -1351,7 +1351,26 @@ from concurrent.futures import as_completed
 
 def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_tool_done=None):
     observations = []
-    image_payload = None
+    non_gui_images = []
+    latest_gui_images = []
+
+    raw_calls = action_dict.get("_ordered_tool_calls")
+    ordered_calls = []
+    if isinstance(raw_calls, list) and raw_calls:
+        for item in raw_calls:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                t_name, t_data = item
+                if isinstance(t_data, dict) and (t_name in TOOL_REGISTRY or _is_mcp_tool(t_name)):
+                    ordered_calls.append((t_name, t_data))
+    else:
+        for tool_name, tool_data in action_dict.items():
+            if not isinstance(tool_data, dict):
+                continue
+            if tool_name in TOOL_REGISTRY or _is_mcp_tool(tool_name):
+                ordered_calls.append((tool_name, tool_data))
+
+    if not ordered_calls:
+        return "Observation: No valid action executed."
 
     def run_tool(t_name, t_data):
         started = time.perf_counter()
@@ -1385,31 +1404,74 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
             except Exception:
                 pass
         if isinstance(res, dict):
-            return res
-        return f"[{t_name} Result]:\n{res}"
+            return t_name, res
+        return t_name, f"[{t_name} Result]:\n{res}"
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = []
-        for tool_name, tool_data in action_dict.items():
-            if not isinstance(tool_data, dict):
-                continue
-            if tool_name in TOOL_REGISTRY or _is_mcp_tool(tool_name):
-                futures.append(executor.submit(run_tool, tool_name, tool_data))
-        
-        for future in as_completed(futures):
+    def _collect_result(t_name, result):
+        nonlocal latest_gui_images
+        if isinstance(result, dict) and result.get("type") == "image_payload":
+            img_data = result.get("data") or []
+            if t_name == "gui_controller":
+                latest_gui_images = list(img_data)
+            else:
+                non_gui_images.extend(img_data)
+            obs_text = str(result.get("observation") or "").strip()
+            if obs_text:
+                observations.append(obs_text)
+        else:
+            observations.append(str(result))
+
+    non_gui_calls = [(n, d) for (n, d) in ordered_calls if n != "gui_controller"]
+    gui_calls = [(n, d) for (n, d) in ordered_calls if n == "gui_controller"]
+
+    if non_gui_calls:
+        if len(non_gui_calls) == 1:
+            t_name, t_data = non_gui_calls[0]
             try:
-                result = future.result()
-                if isinstance(result, dict) and result.get("type") == "image_payload":
-                    image_payload = result
-                else:
-                    observations.append(str(result))
+                res_name, res_val = run_tool(t_name, t_data)
+                _collect_result(res_name, res_val)
             except Exception as e:
                 observations.append(f"Observation Error: {e}")
+        else:
+            with ThreadPoolExecutor(max_workers=min(5, len(non_gui_calls))) as executor:
+                futures = [executor.submit(run_tool, n, d) for (n, d) in non_gui_calls]
+                for future in futures:
+                    try:
+                        res_name, res_val = future.result()
+                        _collect_result(res_name, res_val)
+                    except Exception as e:
+                        observations.append(f"Observation Error: {e}")
 
-    if image_payload:
-        return image_payload
+    if gui_calls:
+        if any(n == "system_controller" for n, _ in non_gui_calls):
+            time.sleep(0.85)
+        for idx, (t_name, t_data) in enumerate(gui_calls):
+            try:
+                sub_data = dict(t_data)
+                if idx < len(gui_calls) - 1 and "auto_observe" not in sub_data:
+                    sub_data["auto_observe"] = False
+                res_name, res_val = run_tool(t_name, sub_data)
+                _collect_result(res_name, res_val)
+                if isinstance(res_val, str) and "Observation: Error" in res_val[:120]:
+                    break
+            except Exception as e:
+                observations.append(f"Observation Error: {e}")
+                break
+
+    combined_images = non_gui_images + latest_gui_images
+    if combined_images:
+        merged_obs = (
+            "\n\n".join(observations)
+            if observations
+            else "Observation: [Media Loaded Inline] -> Images ready for inspection."
+        )
+        return {
+            "type": "image_payload",
+            "data": combined_images,
+            "observation": merged_obs,
+        }
 
     if not observations:
         return "Observation: No valid action executed."
-    
+
     return "\n\n".join(observations)

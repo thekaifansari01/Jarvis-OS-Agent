@@ -129,7 +129,7 @@ class GenericSemanticRouter:
             "['coding', 'ui_design', 'gui_automation', 'communication', 'scheduling', 'lifestyle', 'research_memory', 'system_mobile', 'creator_identity', 'general_none'].\n"
             "   - 'coding': Writing/debugging code, scripts, backend, APIs, Python, Rust, PHP, JS, C++, SQL.\n"
             "   - 'ui_design': Web pages, dashboards, HTML/CSS/Tailwind/React, frontend layouts.\n"
-            "   - 'gui_automation': Visually clicking buttons on screen, typing on UI, observing screen elements.\n"
+            "   - 'gui_automation': Visually operating desktop apps, browser UI, Windows Settings, installers, clicking buttons, typing in UI fields, downloading/installing via UI, or managing open windows.\n"
             "   - 'communication': Drafting/sending/reading emails, WhatsApp, or Telegram messages.\n"
             "   - 'scheduling': Study plans, timetables, routines, productivity schedules, or Google Calendar events.\n"
             "   - 'lifestyle': Workout, diet, health, or daily habit advice.\n"
@@ -154,7 +154,7 @@ class GenericSemanticRouter:
             "- Terminal commands, pip/npm, or git.\n"
             "- Long-term memory retrieval: searching personal facts, notes, vault, or calendar.\n"
             "- Advanced research: webpage scraping, arxiv search, YouTube transcript analysis, or deep research.\n"
-            "- GUI screen clicking/automation, image generation/editing, or image/screen visual analysis.\n\n"
+            "- GUI desktop/browser automation (clicking, typing, downloading/installing apps via UI, navigating Windows Settings or app menus), image generation/editing, or image/screen visual analysis.\n\n"
             "### FEW-SHOT EXAMPLES\n"
             "User: 'Hello Jarvis, tumhe kisne banaya hai?' -> {\"route\": \"FAST\", \"english_query\": \"who created jarvis\", \"domains\": [\"creator_identity\"]}\n"
             "User: 'Hi Jarvis, volume badha do' -> {\"route\": \"FAST\", \"english_query\": \"increase system volume\", \"domains\": [\"general_none\"]}\n"
@@ -330,6 +330,8 @@ def get_local_fallback_route(command: str) -> str:
         r'\b(calendar|reminder|event|schedule)\b',
         r'\b(read|send|check|search|find|ring|call|dial|set|open|record|dismiss|transfer|bhejo|lagao|dekho|batao).{0,30}(mobile|phone|smartphone|sms|otp|contact|contacts|call\s*log|missed\s*call|wallpaper|notification)\b',
         r'\b(mobile|phone).{0,30}(control|connect|sms|call|contact|contacts|notification|wallpaper|battery|location|ring|find|transfer|file|photo|screenshot)\b',
+        r'\b(click|double\s*click|right\s*click|scroll|drag|gui|button|dropdown|checkbox|toggle|cursor|mouse|focus\s+window|switch\s+window|windows\s+settings|settings\s+mein|dark\s+mode|light\s+mode|installer|setup\s+wizard)\b',
+        r'\b(download|install)\b',
         r'\b(how to).{0,30}(code|build|fix|error|debug|install)\b',
         r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b'
     ]
@@ -338,11 +340,14 @@ def get_local_fallback_route(command: str) -> str:
         if re.search(pattern, cmd_lower):
             return "AGENTIC"
 
+    if re.search(r'\b(then|phir|baad\s+mein|uske\s+baad)\b', cmd_lower):
+        return "AGENTIC"
+
     for pattern in absolute_fast_patterns:
         if re.search(pattern, cmd_lower):
             return "FAST"
 
-    action_words = re.findall(r'\b(and|aur|then|phir|baad mein)\b', cmd_lower)
+    action_words = re.findall(r'\b(and|aur)\b', cmd_lower)
     if len(action_words) > 0:
         return "AGENTIC"
 

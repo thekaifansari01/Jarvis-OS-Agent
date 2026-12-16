@@ -1,46 +1,64 @@
+import io
 import os
 import time
 import base64
-import tempfile
 import ctypes
 import hashlib
+import platform
 import threading
 import difflib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
 import pyautogui
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageGrab
 from core.logger.logger import logger
 
-pyautogui.FAILSAFE = True
-pyautogui.PAUSE = 0.04
-
 try:
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+    from core.brain.config import GUI_VISION_MODE
 except Exception:
+    GUI_VISION_MODE = "auto"
+
+pyautogui.FAILSAFE = True
+pyautogui.PAUSE = 0.02
+
+if platform.system() == "Windows":
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
     except Exception:
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:
-            pass
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
 
 _RESAMPLE_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 _RESAMPLE_BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
 _ocr_engine = None
 _ocr_lock = threading.Lock()
+_PERCEPTION_POOL = ThreadPoolExecutor(max_workers=2)
+_CACHE_LOCK = threading.Lock()
 _LAST_ELEMENTS = []
 _LAST_SCREEN_HASH = None
-_CACHE_LOCK = threading.Lock()
-_MAX_ELEMENTS = 200
-_DEFAULT_POST_ACTION_WAIT = 0.5
+_LAST_WINDOW_KEY = None
+_LAST_IMAGE_B64 = None
+_VISION_ENABLED = GUI_VISION_MODE != "off"
+
+_MAX_ELEMENTS = 140
+_MAX_OCR_WIDTH = 1440
+_MAX_OUTPUT_WIDTH = 1280
+_JPEG_QUALITY = 80
+_DEFAULT_MOVE_DURATION = 0.05
 
 _INTERACTIVE_UIA_ROLES = {
     "ButtonControl", "EditControl", "HyperlinkControl", "MenuItemControl",
     "ComboBoxControl", "CheckBoxControl", "RadioButtonControl", "ListItemControl",
     "TabItemControl", "TreeItemControl", "DataItemControl", "SpinnerControl",
-    "SliderControl", "SplitButtonControl", "TextControl", "DocumentControl",
+    "SliderControl", "SplitButtonControl", "DocumentControl",
 }
 
 _CONTAINER_UIA_ROLES = {
@@ -48,6 +66,35 @@ _CONTAINER_UIA_ROLES = {
     "ToolBarControl", "MenuBarControl", "StatusBarControl", "ScrollBarControl",
     "TitleBarControl", "HeaderControl",
 }
+
+_SHELL_DESKTOP_CLASSES = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+}
+
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_DWMWA_CLOAKED = 14
+_SW_RESTORE = 9
+_SW_MAXIMIZE = 3
+_SW_SHOW = 5
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOMOVE = 0x0002
+_SWP_NOSIZE = 0x0001
+_SWP_SHOWWINDOW = 0x0040
+
+
+def set_gui_vision_enabled(enabled: bool) -> None:
+    global _VISION_ENABLED
+    with _CACHE_LOCK:
+        _VISION_ENABLED = bool(enabled)
+
+
+def is_gui_vision_enabled() -> bool:
+    if GUI_VISION_MODE == "off":
+        return False
+    if GUI_VISION_MODE == "on":
+        return True
+    return _VISION_ENABLED
 
 
 def _get_ocr():
@@ -106,17 +153,40 @@ def warmup_gui_system():
                 pass
 
 
+def _get_primary_screen_size():
+    if platform.system() == "Windows":
+        try:
+            w = int(ctypes.windll.user32.GetSystemMetrics(0))
+            h = int(ctypes.windll.user32.GetSystemMetrics(1))
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:
+            pass
+    try:
+        sz = pyautogui.size()
+        return int(sz.width), int(sz.height)
+    except Exception:
+        return 1920, 1080
+
+
+def _capture_rgb(bbox=None):
+    try:
+        img = ImageGrab.grab(bbox=bbox)
+        return img.convert("RGB") if img.mode != "RGB" else img
+    except Exception:
+        try:
+            img = pyautogui.screenshot().convert("RGB")
+            if bbox is not None:
+                return img.crop(bbox)
+            return img
+        except Exception:
+            return None
+
+
 def _compute_screen_hash(img):
-    small = img.resize((384, 216), _RESAMPLE_BILINEAR)
+    small = img.resize((320, 180), _RESAMPLE_BILINEAR)
     quantized = small.point(lambda p: (p // 4) * 4)
     return hashlib.md5(quantized.tobytes()).hexdigest()
-
-
-def _capture_rgb():
-    try:
-        return pyautogui.screenshot().convert("RGB")
-    except Exception:
-        return None
 
 
 def _has_screen_changed(before_img, after_img, target_xy=None):
@@ -139,23 +209,318 @@ def _has_screen_changed(before_img, after_img, target_xy=None):
 
 
 def _invalidate_cache():
-    global _LAST_SCREEN_HASH
+    global _LAST_SCREEN_HASH, _LAST_WINDOW_KEY, _LAST_IMAGE_B64
     with _CACHE_LOCK:
         _LAST_SCREEN_HASH = None
+        _LAST_WINDOW_KEY = None
+        _LAST_IMAGE_B64 = None
 
 
-def _detect_text_elements(img):
+def _get_window_rect_win32(hwnd):
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        rect = wintypes.RECT()
+        hr = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        pass
+    try:
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        pass
+    return 0, 0, 0, 0
+
+
+def _is_window_cloaked(hwnd):
+    try:
+        cloaked = ctypes.c_int(0)
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _get_hwnd_process_name(hwnd):
+    try:
+        import psutil
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        if pid.value:
+            return psutil.Process(int(pid.value)).name()
+    except Exception:
+        pass
+    return ""
+
+
+def _get_hwnd_title(hwnd):
+    try:
+        user32 = ctypes.windll.user32
+        length = user32.GetWindowTextLengthW(wintypes.HWND(hwnd))
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), buf, length + 1)
+        return buf.value.strip()
+    except Exception:
+        return ""
+
+
+def _get_hwnd_class(hwnd):
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(wintypes.HWND(hwnd), buf, 256)
+        return buf.value.strip()
+    except Exception:
+        return ""
+
+
+def _get_foreground_window_info(screen_size=None):
+    screen_w, screen_h = screen_size or _get_primary_screen_size()
+    default_info = {
+        "hwnd": 0,
+        "title": "Unknown",
+        "process": "",
+        "class_name": "",
+        "rect": (0, 0, screen_w, screen_h),
+        "is_dialog": False,
+        "is_maximized": False,
+        "on_primary": True,
+    }
+    if platform.system() != "Windows":
+        return default_info
+
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return default_info
+
+        title = _get_hwnd_title(hwnd) or "Untitled"
+        cls_name = _get_hwnd_class(hwnd)
+        proc = _get_hwnd_process_name(hwnd)
+        x1, y1, x2, y2 = _get_window_rect_win32(hwnd)
+        w = max(0, x2 - x1)
+        h = max(0, y2 - y1)
+        cx = (x1 + x2) // 2
+        cy = (y1 + y2) // 2
+        on_primary = (0 <= cx < screen_w) and (0 <= cy < screen_h)
+        is_maximized = bool(user32.IsZoomed(wintypes.HWND(hwnd)))
+        screen_area = max(1, screen_w * screen_h)
+        win_area = w * h
+
+        is_dialog = False
+        if cls_name not in _SHELL_DESKTOP_CLASSES and on_primary and not is_maximized:
+            if cls_name == "#32770":
+                is_dialog = True
+            elif w >= 180 and h >= 100 and 0 < win_area <= int(0.55 * screen_area):
+                is_dialog = True
+
+        return {
+            "hwnd": hwnd,
+            "title": title,
+            "process": proc,
+            "class_name": cls_name,
+            "rect": (x1, y1, x2, y2),
+            "is_dialog": is_dialog,
+            "is_maximized": is_maximized,
+            "on_primary": on_primary,
+        }
+    except Exception:
+        return default_info
+
+
+def _list_visible_windows():
+    if platform.system() != "Windows":
+        return []
+
+    screen_w, screen_h = _get_primary_screen_size()
+    user32 = ctypes.windll.user32
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    windows = []
+
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd, lparam):
+        try:
+            h_int = int(hwnd)
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if _is_window_cloaked(h_int):
+                return True
+            title = _get_hwnd_title(h_int)
+            if not title:
+                return True
+            cls_name = _get_hwnd_class(h_int)
+            if cls_name in _SHELL_DESKTOP_CLASSES:
+                return True
+            is_min = bool(user32.IsIconic(hwnd))
+            is_max = bool(user32.IsZoomed(hwnd))
+            x1, y1, x2, y2 = _get_window_rect_win32(h_int)
+            if not is_min and ((x2 - x1) < 50 or (y2 - y1) < 35):
+                return True
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            on_primary = is_min or ((0 <= cx < screen_w) and (0 <= cy < screen_h))
+            proc = _get_hwnd_process_name(h_int)
+            windows.append({
+                "hwnd": h_int,
+                "title": title,
+                "process": proc,
+                "minimized": is_min,
+                "maximized": is_max,
+                "focused": h_int == fg_hwnd,
+                "monitor": "primary" if on_primary else "secondary",
+                "rect": (x1, y1, x2, y2),
+            })
+        except Exception:
+            pass
+        return True
+
+    try:
+        cb = wnd_enum_proc(_callback)
+        user32.EnumWindows(cb, 0)
+    except Exception as e:
+        logger.warning(f"Window enumeration failed: {e}")
+
+    return windows
+
+
+def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: bool = True):
+    if platform.system() != "Windows":
+        return False, "Window focus is only supported on Windows.", None
+
+    q = str(query or "").strip().lower()
+    if not q:
+        return False, "Missing 'window_title' parameter.", None
+
+    windows = _list_visible_windows()
+    if not windows:
+        return False, "No visible desktop windows found.", None
+
+    best = None
+    best_score = -1
+    for win in windows:
+        title_l = win["title"].lower()
+        proc_l = win["process"].lower()
+        proc_stem = proc_l[:-4] if proc_l.endswith(".exe") else proc_l
+        score = 0
+        if q == title_l or q == proc_l or q == proc_stem:
+            score = 100
+        elif q in proc_stem or proc_stem and proc_stem in q:
+            score = 80
+        elif q in title_l:
+            score = 70
+        else:
+            ratio = max(
+                difflib.SequenceMatcher(None, q, title_l).ratio(),
+                difflib.SequenceMatcher(None, q, proc_stem).ratio() if proc_stem else 0.0,
+            )
+            if ratio >= 0.58:
+                score = int(ratio * 60)
+        if score > 0 and not win["minimized"]:
+            score += 5
+        if score > best_score:
+            best_score = score
+            best = win
+
+    if not best or best_score <= 0:
+        avail = ", ".join(f"'{w['title'][:45]}' ({w['process']})" for w in windows[:12])
+        return False, f"No open window matching '{query}'. Open windows: {avail}", None
+
+    hwnd = best["hwnd"]
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    screen_w, screen_h = _get_primary_screen_size()
+
+    try:
+        if user32.IsIconic(wintypes.HWND(hwnd)):
+            user32.ShowWindow(wintypes.HWND(hwnd), _SW_RESTORE)
+            time.sleep(0.12)
+        else:
+            user32.ShowWindow(wintypes.HWND(hwnd), _SW_SHOW)
+
+        if move_to_primary:
+            x1, y1, x2, y2 = _get_window_rect_win32(hwnd)
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            if cx < 0 or cx >= screen_w or cy < 0 or cy >= screen_h:
+                w = max(640, min(x2 - x1, screen_w))
+                h = max(420, min(y2 - y1, screen_h - 48))
+                nx = max(0, (screen_w - w) // 2)
+                ny = max(0, (screen_h - 48 - h) // 2)
+                user32.MoveWindow(wintypes.HWND(hwnd), nx, ny, w, h, True)
+                time.sleep(0.08)
+
+        if maximize:
+            user32.ShowWindow(wintypes.HWND(hwnd), _SW_MAXIMIZE)
+            time.sleep(0.08)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        target_tid = user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+        attached_fg = False
+        attached_target = False
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+        try:
+            flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_SHOWWINDOW
+            user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(_HWND_TOPMOST), 0, 0, 0, 0, flags)
+            user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(_HWND_NOTOPMOST), 0, 0, 0, 0, flags)
+            user32.BringWindowToTop(wintypes.HWND(hwnd))
+            user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+        return True, f"Focused window '{best['title']}' ({best['process']}).", best
+    except Exception as e:
+        return False, f"Failed to focus window '{best['title']}': {e}", None
+
+
+def _detect_text_elements(img, crop_rect=None, upscale=1.0):
     ocr = _get_ocr()
-    if not ocr:
+    if not ocr or img is None:
         return []
 
     orig_w, orig_h = img.size
-    scale = 1.0
+    off_x, off_y = 0, 0
     work_img = img
-    if orig_w > 1920:
-        scale = 1920.0 / orig_w
-        new_size = (int(orig_w * scale), int(orig_h * scale))
-        work_img = img.resize(new_size, _RESAMPLE_LANCZOS)
+
+    if crop_rect is not None:
+        cx1, cy1, cx2, cy2 = crop_rect
+        cx1 = max(0, min(orig_w - 1, int(cx1)))
+        cy1 = max(0, min(orig_h - 1, int(cy1)))
+        cx2 = max(cx1 + 1, min(orig_w, int(cx2)))
+        cy2 = max(cy1 + 1, min(orig_h, int(cy2)))
+        work_img = img.crop((cx1, cy1, cx2, cy2))
+        off_x, off_y = cx1, cy1
+
+    w_w, w_h = work_img.size
+    scale = 1.0
+    if upscale > 1.0:
+        scale = float(upscale)
+        work_img = work_img.resize((int(w_w * scale), int(w_h * scale)), _RESAMPLE_LANCZOS)
+    elif w_w > _MAX_OCR_WIDTH:
+        scale = _MAX_OCR_WIDTH / float(w_w)
+        work_img = work_img.resize((int(w_w * scale), int(w_h * scale)), _RESAMPLE_BILINEAR)
 
     arr = np.array(work_img)
     elements = []
@@ -169,8 +534,8 @@ def _detect_text_elements(img):
                     clean_text = str(text).strip()
                     if conf < 0.45 or not clean_text:
                         continue
-                    xs = [p[0] / scale for p in box]
-                    ys = [p[1] / scale for p in box]
+                    xs = [p[0] / scale + off_x for p in box]
+                    ys = [p[1] / scale + off_y for p in box]
                     x1 = max(0, min(orig_w, int(round(min(xs)))))
                     y1 = max(0, min(orig_h, int(round(min(ys)))))
                     x2 = max(0, min(orig_w, int(round(max(xs)))))
@@ -182,6 +547,8 @@ def _detect_text_elements(img):
                         "bbox": (x1, y1, x2, y2),
                         "role": "text",
                         "source": "ocr",
+                        "states": [],
+                        "value": "",
                     })
                 except Exception:
                     continue
@@ -191,156 +558,231 @@ def _detect_text_elements(img):
     return elements
 
 
-def _extract_uia_label(ctrl, role):
+def _extract_uia_label_and_value(ctrl, role):
+    val_text = ""
+    if role in ("EditControl", "ComboBoxControl"):
+        try:
+            val_pat = ctrl.GetValuePattern()
+            if val_pat:
+                val_text = (val_pat.Value or "").strip()[:60]
+        except Exception:
+            pass
+
+    label = ""
     try:
         name = (ctrl.Name or "").strip()
         if name:
-            return name
+            label = name[:75]
+    except Exception:
+        pass
+
+    if not label and val_text:
+        label = val_text
+
+    if not label:
+        try:
+            legacy = ctrl.GetLegacyIAccessiblePattern()
+            if legacy:
+                leg_name = (legacy.Name or "").strip()
+                if leg_name:
+                    label = leg_name[:70]
+        except Exception:
+            pass
+
+    if not label:
+        try:
+            help_text = (ctrl.HelpText or "").strip()
+            if help_text:
+                label = help_text[:70]
+        except Exception:
+            pass
+
+    if not label:
+        try:
+            auto_id = (ctrl.AutomationId or "").strip()
+        except Exception:
+            auto_id = ""
+        if role in ("EditControl", "ComboBoxControl", "DocumentControl"):
+            if auto_id and not auto_id.isdigit():
+                label = f"Input ({auto_id})"
+            else:
+                label = "Input Field"
+        elif role in ("ButtonControl", "SplitButtonControl", "CheckBoxControl", "RadioButtonControl"):
+            if auto_id and not auto_id.isdigit():
+                label = auto_id
+
+    if val_text and label and val_text.lower() == label.lower():
+        val_text = ""
+
+    return label, val_text
+
+
+def _extract_uia_states(ctrl, role):
+    states = []
+    try:
+        if getattr(ctrl, "HasKeyboardFocus", False):
+            states.append("FOCUSED")
     except Exception:
         pass
 
     try:
-        val_pat = ctrl.GetValuePattern()
-        if val_pat:
-            val = (val_pat.Value or "").strip()
-            if val:
-                return val[:70]
+        if getattr(ctrl, "IsEnabled", True) is False:
+            states.append("DISABLED")
     except Exception:
         pass
 
-    try:
-        legacy = ctrl.GetLegacyIAccessiblePattern()
-        if legacy:
-            leg_name = (legacy.Name or "").strip()
-            if leg_name:
-                return leg_name[:70]
-    except Exception:
-        pass
+    if role == "CheckBoxControl":
+        try:
+            tp = ctrl.GetTogglePattern()
+            if tp:
+                st = tp.ToggleState
+                if st == 1:
+                    states.append("CHECKED")
+                elif st == 0:
+                    states.append("UNCHECKED")
+        except Exception:
+            pass
+    elif role in ("RadioButtonControl", "TabItemControl"):
+        try:
+            sp = ctrl.GetSelectionItemPattern()
+            if sp and sp.IsSelected:
+                states.append("SELECTED")
+        except Exception:
+            pass
 
-    try:
-        help_text = (ctrl.HelpText or "").strip()
-        if help_text:
-            return help_text[:70]
-    except Exception:
-        pass
-
-    try:
-        auto_id = (ctrl.AutomationId or "").strip()
-    except Exception:
-        auto_id = ""
-
-    if role in ("EditControl", "ComboBoxControl", "DocumentControl"):
-        if auto_id and not auto_id.isdigit():
-            return f"Input ({auto_id})"
-        return "Input Field"
-
-    if role in ("ButtonControl", "SplitButtonControl", "CheckBoxControl", "RadioButtonControl"):
-        if auto_id and not auto_id.isdigit():
-            return auto_id
-
-    return ""
+    return states
 
 
-def _detect_uia_elements(screen_size):
+def _detect_uia_elements(screen_size, scope_rect=None, include_taskbar=True):
     try:
         import uiautomation as auto
     except ImportError:
         return []
 
+    initializer = None
     hr = None
-    try:
-        hr = ctypes.windll.ole32.CoInitialize(None)
-    except Exception:
-        pass
+    if hasattr(auto, "UIAutomationInitializerInThread"):
+        try:
+            initializer = auto.UIAutomationInitializerInThread()
+        except Exception:
+            initializer = None
+    if initializer is None:
+        try:
+            hr = ctypes.windll.ole32.CoInitialize(None)
+        except Exception:
+            pass
 
     screen_w, screen_h = screen_size
     screen_area = max(1, screen_w * screen_h)
     elements = []
     seen_keys = set()
-    deadline = time.perf_counter() + 1.8
+    deadline = time.perf_counter() + 1.25
 
-    def walk(ctrl, depth=0, max_depth=16):
-        if depth > max_depth or len(elements) >= 240 or time.perf_counter() > deadline:
-            return
-        try:
-            children = ctrl.GetChildren()
-        except Exception:
-            return
-
-        for child in children:
-            if time.perf_counter() > deadline or len(elements) >= 240:
-                break
+    def bfs_walk(root_ctrl, max_depth=18, max_count=180):
+        queue = deque([(root_ctrl, 0)])
+        while queue and len(elements) < max_count and time.perf_counter() <= deadline:
+            ctrl, depth = queue.popleft()
+            if depth > max_depth:
+                continue
             try:
-                try:
-                    if child.IsOffscreen:
-                        continue
-                except Exception:
-                    pass
-
-                rect = child.BoundingRectangle
-                if not rect:
-                    continue
-
-                x1 = max(0, int(rect.left))
-                y1 = max(0, int(rect.top))
-                x2 = min(screen_w, int(rect.right))
-                y2 = min(screen_h, int(rect.bottom))
-                w = x2 - x1
-                h = y2 - y1
-
-                if w < 5 or h < 5:
-                    continue
-
-                role = getattr(child, "ControlTypeName", "") or "Control"
-                area = w * h
-
-                if role in _CONTAINER_UIA_ROLES and area > 0.12 * screen_area:
-                    walk(child, depth + 1, max_depth)
-                    continue
-
-                if role == "DocumentControl" and area > 0.20 * screen_area:
-                    walk(child, depth + 1, max_depth)
-                    continue
-
-                if role in _INTERACTIVE_UIA_ROLES or area <= 0.08 * screen_area:
-                    label = _extract_uia_label(child, role)
-                    if label:
-                        clean_role = role.replace("Control", "").lower() or "control"
-                        dedup_key = (x1 // 4, y1 // 4, x2 // 4, y2 // 4, label.lower())
-                        if dedup_key not in seen_keys:
-                            seen_keys.add(dedup_key)
-                            elements.append({
-                                "text": label,
-                                "bbox": (x1, y1, x2, y2),
-                                "role": clean_role,
-                                "source": "uia",
-                            })
+                children = ctrl.GetChildren()
             except Exception:
-                pass
+                continue
 
-            walk(child, depth + 1, max_depth)
+            if len(children) > 65:
+                children = children[:65]
+
+            for child in children:
+                if time.perf_counter() > deadline or len(elements) >= max_count:
+                    break
+                try:
+                    try:
+                        if child.IsOffscreen:
+                            continue
+                    except Exception:
+                        pass
+
+                    rect = child.BoundingRectangle
+                    if not rect:
+                        continue
+
+                    x1 = max(0, int(rect.left))
+                    y1 = max(0, int(rect.top))
+                    x2 = min(screen_w, int(rect.right))
+                    y2 = min(screen_h, int(rect.bottom))
+                    w = x2 - x1
+                    h = y2 - y1
+
+                    if w < 5 or h < 5:
+                        continue
+
+                    if scope_rect is not None:
+                        sx1, sy1, sx2, sy2 = scope_rect
+                        if x2 < sx1 or x1 > sx2 or y2 < sy1 or y1 > sy2:
+                            continue
+
+                    role = getattr(child, "ControlTypeName", "") or "Control"
+                    area = w * h
+
+                    if role in _CONTAINER_UIA_ROLES:
+                        queue.append((child, depth + 1))
+                        continue
+
+                    if role == "DocumentControl" and area > 0.18 * screen_area:
+                        queue.append((child, depth + 1))
+                        continue
+
+                    if role in _INTERACTIVE_UIA_ROLES:
+                        label, val_text = _extract_uia_label_and_value(child, role)
+                        if label:
+                            clean_role = role.replace("Control", "").lower() or "control"
+                            dedup_key = (x1 // 4, y1 // 4, x2 // 4, y2 // 4, label.lower())
+                            if dedup_key not in seen_keys:
+                                seen_keys.add(dedup_key)
+                                states = _extract_uia_states(child, role)
+                                elements.append({
+                                    "text": label,
+                                    "bbox": (x1, y1, x2, y2),
+                                    "role": clean_role,
+                                    "source": "uia",
+                                    "states": states,
+                                    "value": val_text,
+                                })
+
+                    if depth + 1 <= max_depth and role not in ("ButtonControl", "CheckBoxControl", "RadioButtonControl", "EditControl"):
+                        queue.append((child, depth + 1))
+                except Exception:
+                    continue
 
     try:
         fg = auto.GetForegroundControl()
         if fg:
-            walk(fg, depth=0, max_depth=16)
+            bfs_walk(fg, max_depth=18, max_count=170)
 
         if time.perf_counter() <= deadline:
             root = auto.GetRootControl()
             if root:
+                extra_classes = {"#32768", "NotifyIconOverflowWindow"}
+                if include_taskbar and scope_rect is None:
+                    extra_classes.add("Shell_TrayWnd")
                 for win in root.GetChildren():
-                    if time.perf_counter() > deadline:
+                    if time.perf_counter() > deadline or len(elements) >= 190:
                         break
                     try:
                         cls_name = (win.ClassName or "").strip()
-                        if cls_name in ("Shell_TrayWnd", "NotifyIconOverflowWindow", "#32768"):
-                            walk(win, depth=0, max_depth=6)
+                        if cls_name in extra_classes:
+                            bfs_walk(win, max_depth=6, max_count=190)
                     except Exception:
                         continue
     except Exception as e:
         logger.warning(f"UIA detection failed: {e}")
     finally:
-        if hr in (0, 1):
+        if initializer is not None:
+            try:
+                del initializer
+            except Exception:
+                pass
+        elif hr in (0, 1):
             try:
                 ctypes.windll.ole32.CoUninitialize()
             except Exception:
@@ -349,7 +791,25 @@ def _detect_uia_elements(screen_size):
     return elements
 
 
-def _merge_elements(text_els, uia_els):
+def _assign_zone(el, screen_size, fg_info):
+    screen_w, screen_h = screen_size
+    cx, cy = _element_center(el)
+    if fg_info and fg_info.get("is_dialog") and fg_info.get("on_primary"):
+        wx1, wy1, wx2, wy2 = fg_info["rect"]
+        if wx1 <= cx <= wx2 and wy1 <= cy <= wy2:
+            return "DIALOG"
+    if cy >= screen_h - 52:
+        return "TASKBAR"
+    if cy <= int(screen_h * 0.14):
+        return "TOP"
+    if cx <= int(screen_w * 0.20):
+        return "LEFT"
+    if cx >= int(screen_w * 0.80):
+        return "RIGHT"
+    return "MAIN"
+
+
+def _merge_elements(text_els, uia_els, screen_size, fg_info):
     merged = []
     for u in uia_els:
         ux1, uy1, ux2, uy2 = u["bbox"]
@@ -362,11 +822,13 @@ def _merge_elements(text_els, uia_els):
             ix = max(0, min(ux2, ex2) - max(ux1, ex1))
             iy = max(0, min(uy2, ey2) - max(uy1, ey1))
             inter = ix * iy
-            if inter > 0.75 * min(u_area, e_area) and u_text == existing["text"].strip().lower():
+            if inter > 0.72 * min(u_area, e_area) and u_text == existing["text"].strip().lower():
                 duplicate_uia = True
                 break
         if not duplicate_uia:
-            merged.append(dict(u))
+            item = dict(u)
+            item["zone"] = _assign_zone(item, screen_size, fg_info)
+            merged.append(item)
 
     for t in text_els:
         tx1, ty1, tx2, ty2 = t["bbox"]
@@ -393,9 +855,12 @@ def _merge_elements(text_els, uia_els):
                 break
 
         if not dup:
-            merged.append(dict(t))
+            item = dict(t)
+            item["zone"] = _assign_zone(item, screen_size, fg_info)
+            merged.append(item)
 
-    merged.sort(key=lambda e: (e["bbox"][1] // 18, e["bbox"][0]))
+    zone_order = {"DIALOG": 0, "TOP": 1, "MAIN": 2, "LEFT": 3, "RIGHT": 4, "TASKBAR": 5}
+    merged.sort(key=lambda e: (zone_order.get(e.get("zone", "MAIN"), 2), e["bbox"][1] // 18, e["bbox"][0]))
     return merged[:_MAX_ELEMENTS]
 
 
@@ -412,21 +877,43 @@ def _load_font(size):
     return ImageFont.load_default()
 
 
-def _draw_marks(img, elements):
-    marked = img.copy().convert("RGB")
+def _element_center(el):
+    x1, y1, x2, y2 = el["bbox"]
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def _encode_marked_jpeg(img, elements, crop_offset=(0, 0)):
+    orig_w, orig_h = img.size
+    scale = 1.0
+    if orig_w > _MAX_OUTPUT_WIDTH:
+        scale = _MAX_OUTPUT_WIDTH / float(orig_w)
+        marked = img.resize((int(orig_w * scale), int(orig_h * scale)), _RESAMPLE_BILINEAR).convert("RGB")
+    else:
+        marked = img.copy().convert("RGB")
+
     draw = ImageDraw.Draw(marked, "RGBA")
     font_small = _load_font(12)
     w, h = marked.size
+    off_x, off_y = crop_offset
     placed_badges = []
-    centers = [_element_center(el) for el in elements]
+    scaled_boxes = []
+    centers = []
+
+    for el in elements:
+        x1, y1, x2, y2 = el["bbox"]
+        sx1 = max(0, min(w - 1, int(round((x1 - off_x) * scale))))
+        sy1 = max(0, min(h - 1, int(round((y1 - off_y) * scale))))
+        sx2 = max(0, min(w - 1, int(round((x2 - off_x) * scale))))
+        sy2 = max(0, min(h - 1, int(round((y2 - off_y) * scale))))
+        scaled_boxes.append((sx1, sy1, sx2, sy2))
+        centers.append(((sx1 + sx2) // 2, (sy1 + sy2) // 2))
 
     for i, el in enumerate(elements, start=1):
-        x1, y1, x2, y2 = el["bbox"]
-        pad = 1
-        rx1, ry1 = max(0, x1 - pad), max(0, y1 - pad)
-        rx2, ry2 = min(w - 1, x2 + pad), min(h - 1, y2 + pad)
+        rx1, ry1, rx2, ry2 = scaled_boxes[i - 1]
+        if rx2 <= rx1 or ry2 <= ry1:
+            continue
 
-        outline_color = (255, 0, 0, 235) if el.get("source") == "ocr" else (0, 170, 255, 235)
+        outline_color = (255, 65, 65, 225) if el.get("source") == "ocr" else (0, 175, 255, 235)
         draw.rectangle([rx1, ry1, rx2, ry2], outline=outline_color, width=2)
 
         badge = str(i)
@@ -437,8 +924,8 @@ def _draw_marks(img, elements):
         except Exception:
             bw, bh = 10, 12
 
-        pad_w = bw + 8
-        pad_h = bh + 6
+        pad_w = bw + 6
+        pad_h = bh + 4
 
         candidates = [
             (rx1, max(0, ry1 - pad_h - 1)),
@@ -469,47 +956,180 @@ def _draw_marks(img, elements):
         placed_badges.append((bx1, by1, bx2, by2))
 
         draw.rectangle([bx1, by1, bx2, by2], fill=(255, 220, 0, 245), outline=(0, 0, 0, 255), width=1)
-        draw.text((bx1 + 4, by1 + 2), badge, fill=(0, 0, 0, 255), font=font_small)
+        draw.text((bx1 + 3, by1 + 1), badge, fill=(0, 0, 0, 255), font=font_small)
 
-    return marked
+    buf = io.BytesIO()
+    marked.save(buf, format="JPEG", quality=_JPEG_QUALITY)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
-def _capture_grounded_screen():
-    global _LAST_ELEMENTS, _LAST_SCREEN_HASH
+def _format_elements_listing(elements):
+    if not elements:
+        return "(no elements detected)"
 
-    screenshot = pyautogui.screenshot().convert("RGB")
+    lines = []
+    last_zone = None
+    for i, el in enumerate(elements, 1):
+        zone = el.get("zone", "MAIN")
+        if zone != last_zone:
+            lines.append(f"[{zone}]")
+            last_zone = zone
+        cx, cy = _element_center(el)
+        role = el.get("role", "text")
+        states = el.get("states") or []
+        role_tag = f"{role}|{'|'.join(states)}" if states else role
+        text_preview = el["text"][:70].replace("\n", " ")
+        val = (el.get("value") or "").replace("\n", " ").strip()
+        val_part = f' val="{val[:55]}"' if val else ""
+        lines.append(f'#{i} [{role_tag}] "{text_preview}"{val_part} @({cx},{cy})')
+
+    return "\n".join(lines)
+
+
+def _format_window_header(fg_info, screen_size, zoom_box=None):
+    w, h = screen_size
+    title = (fg_info or {}).get("title", "Unknown")[:80]
+    proc = (fg_info or {}).get("process", "")
+    flags = []
+    if (fg_info or {}).get("is_dialog"):
+        flags.append("MODAL/DIALOG")
+    if (fg_info or {}).get("is_maximized"):
+        flags.append("MAXIMIZED")
+    if not (fg_info or {}).get("on_primary", True):
+        flags.append("ON_SECONDARY_MONITOR")
+    flag_str = f" [{', '.join(flags)}]" if flags else ""
+    proc_str = f" ({proc})" if proc else ""
+    zoom_str = f" | ZOOM_REGION={zoom_box}" if zoom_box else ""
+    return f"Active Window: \"{title}\"{proc_str}{flag_str} | Screen: {w}x{h}{zoom_str}"
+
+
+def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache=True):
+    global _LAST_ELEMENTS, _LAST_SCREEN_HASH, _LAST_WINDOW_KEY, _LAST_IMAGE_B64
+
+    screenshot = pre_captured_img if pre_captured_img is not None else _capture_rgb()
+    if screenshot is None:
+        return "Observation: Error -> Could not capture screen."
+
+    screen_size = screenshot.size
+    fg_info = _get_foreground_window_info(screen_size)
     curr_hash = _compute_screen_hash(screenshot)
-    out_path = os.path.join(tempfile.gettempdir(), "jarvis_som_screen.png")
+    win_key = (fg_info.get("hwnd", 0), fg_info.get("title", ""), fg_info.get("is_dialog", False))
+    vision_on = is_gui_vision_enabled()
 
-    with _CACHE_LOCK:
-        if curr_hash == _LAST_SCREEN_HASH and _LAST_ELEMENTS:
-            logger.info(f"Screen unchanged - reusing {len(_LAST_ELEMENTS)} cached elements.")
-            marked = _draw_marks(screenshot, _LAST_ELEMENTS)
-            marked.save(out_path)
-            return out_path, list(_LAST_ELEMENTS), screenshot.size
+    elements = None
+    img_b64 = None
 
-    uia_els = _detect_uia_elements(screenshot.size)
-    text_els = _detect_text_elements(screenshot)
-    elements = _merge_elements(text_els, uia_els)
+    if use_cache:
+        with _CACHE_LOCK:
+            if (
+                curr_hash == _LAST_SCREEN_HASH
+                and win_key == _LAST_WINDOW_KEY
+                and _LAST_ELEMENTS
+            ):
+                elements = list(_LAST_ELEMENTS)
+                if vision_on and _LAST_IMAGE_B64:
+                    img_b64 = _LAST_IMAGE_B64
+                logger.info(f"Screen unchanged - reusing {len(elements)} cached elements.")
 
-    logger.info(
-        f"Hybrid UIA+OCR detection: {len(uia_els)} UIA + {len(text_els)} OCR "
-        f"= {len(elements)} merged elements."
+    if elements is None:
+        crop_rect = None
+        include_taskbar = True
+        if fg_info.get("is_dialog") and fg_info.get("on_primary"):
+            wx1, wy1, wx2, wy2 = fg_info["rect"]
+            crop_rect = (
+                max(0, wx1 - 8),
+                max(0, wy1 - 8),
+                min(screen_size[0], wx2 + 8),
+                min(screen_size[1], wy2 + 8),
+            )
+            include_taskbar = False
+
+        uia_future = _PERCEPTION_POOL.submit(_detect_uia_elements, screen_size, crop_rect, include_taskbar)
+        ocr_future = _PERCEPTION_POOL.submit(_detect_text_elements, screenshot, crop_rect, 1.0)
+        uia_els = uia_future.result()
+        text_els = ocr_future.result()
+        elements = _merge_elements(text_els, uia_els, screen_size, fg_info)
+
+        logger.info(
+            f"Parallel UIA+OCR: {len(uia_els)} UIA + {len(text_els)} OCR = {len(elements)} elements | "
+            f"Window='{fg_info.get('title', '')[:40]}' dialog={fg_info.get('is_dialog', False)}"
+        )
+
+        if vision_on:
+            img_b64 = _encode_marked_jpeg(screenshot, elements)
+
+        with _CACHE_LOCK:
+            _LAST_ELEMENTS = list(elements)
+            _LAST_SCREEN_HASH = curr_hash
+            _LAST_WINDOW_KEY = win_key
+            _LAST_IMAGE_B64 = img_b64
+    elif vision_on and not img_b64:
+        img_b64 = _encode_marked_jpeg(screenshot, elements)
+        with _CACHE_LOCK:
+            _LAST_IMAGE_B64 = img_b64
+
+    header = _format_window_header(fg_info, screen_size)
+    listing = _format_elements_listing(elements)
+    prefix_block = f"{prefix_summary.strip()}\n" if prefix_summary else ""
+
+    if not vision_on:
+        obs_text = (
+            f"Observation: {prefix_block}{header}\n"
+            f"Mode: TEXT_ONLY_GUI (no image attached — rely strictly on element IDs, states, zones, and keyboard shortcuts; avoid guessing raw x,y on unlabeled canvases).\n"
+            f"Detected Elements ({len(elements)}):\n{listing}"
+        )
+        return obs_text
+
+    obs_text = (
+        f"Observation: {prefix_block}{header}\n"
+        f"Detected Elements ({len(elements)} — updated screen attached; act directly without calling 'observe' again):\n"
+        f"{listing}"
     )
 
-    with _CACHE_LOCK:
-        _LAST_ELEMENTS = elements
-        _LAST_SCREEN_HASH = curr_hash
-
-    marked = _draw_marks(screenshot, elements)
-    marked.save(out_path)
-
-    return out_path, list(elements), screenshot.size
+    return {
+        "type": "image_payload",
+        "data": [{"mime_type": "image/jpeg", "data": img_b64}],
+        "observation": obs_text,
+    }
 
 
-def _element_center(el):
-    x1, y1, x2, y2 = el["bbox"]
-    return (x1 + x2) // 2, (y1 + y2) // 2
+def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_wait=1.5):
+    t_start = time.perf_counter()
+    budget = float(explicit_wait) if explicit_wait > 0 else float(max_wait)
+    budget = max(0.25, min(budget, 15.0))
+    initial_sleep = 0.12 if budget >= 0.25 else budget * 0.5
+    time.sleep(initial_sleep)
+
+    prev_img = _capture_rgb()
+    changed = _has_screen_changed(before_img, prev_img, target_xy)
+    stable_count = 0
+
+    while (time.perf_counter() - t_start) < budget:
+        time.sleep(0.12)
+        curr_img = _capture_rgb()
+        if curr_img is None:
+            continue
+
+        if not changed and _has_screen_changed(before_img, curr_img, target_xy):
+            changed = True
+            stable_count = 0
+        elif changed:
+            if not _has_screen_changed(prev_img, curr_img):
+                stable_count += 1
+                min_settle_elapsed = min(0.5, explicit_wait * 0.4) if explicit_wait > 0 else 0.0
+                if stable_count >= 2 and (time.perf_counter() - t_start) >= min_settle_elapsed:
+                    prev_img = curr_img
+                    break
+            else:
+                stable_count = 0
+        else:
+            if explicit_wait <= 0 and (time.perf_counter() - t_start) >= 0.45:
+                prev_img = curr_img
+                break
+
+        prev_img = curr_img
+
+    return prev_img, changed
 
 
 def _resolve_target_coords(gui_cmd, action_name):
@@ -517,19 +1137,22 @@ def _resolve_target_coords(gui_cmd, action_name):
     y = gui_cmd.get("y")
     eid = gui_cmd.get("element_id")
 
+    with _CACHE_LOCK:
+        elements_snapshot = list(_LAST_ELEMENTS)
+
     if (x is None or y is None) and eid is not None:
         try:
             eid = int(eid)
         except (ValueError, TypeError):
             eid = None
-        if eid is not None and 1 <= eid <= len(_LAST_ELEMENTS):
-            el = _LAST_ELEMENTS[eid - 1]
+        if eid is not None and 1 <= eid <= len(elements_snapshot):
+            el = elements_snapshot[eid - 1]
             x, y = _element_center(el)
             logger.info(f"Resolved element_id #{eid} '{el['text'][:40]}' -> ({x},{y})")
         else:
             return None, None, (
                 f"Observation: Error -> element_id {eid} invalid. "
-                f"Valid range 1-{len(_LAST_ELEMENTS)}. Call 'observe' first."
+                f"Valid range 1-{len(elements_snapshot)}. Call 'observe' first."
             )
 
     if x is None or y is None:
@@ -548,8 +1171,8 @@ def _normalize_label(s):
     return " ".join(str(s or "").strip().lower().split())
 
 
-def _verify_expected_text(eid, expected_text):
-    el = _LAST_ELEMENTS[eid - 1]
+def _verify_expected_text(eid, expected_text, elements_snapshot):
+    el = elements_snapshot[eid - 1]
     actual = _normalize_label(el["text"])
     expected_lower = _normalize_label(expected_text)
 
@@ -579,7 +1202,7 @@ def _verify_expected_text(eid, expected_text):
             return None
 
     candidates = []
-    for idx, e in enumerate(_LAST_ELEMENTS, 1):
+    for idx, e in enumerate(elements_snapshot, 1):
         e_text = _normalize_label(e["text"])
         if not e_text:
             continue
@@ -599,404 +1222,496 @@ def _verify_expected_text(eid, expected_text):
             if len(candidates) >= 6:
                 break
 
-    hint = (
-        f" Close matches: {', '.join(candidates)}."
-        if candidates
-        else " No close matches found."
-    )
+    hint = f" Close matches: {', '.join(candidates)}." if candidates else " No close matches found."
 
     return (
         f"Observation: Error -> element_id #{eid} actual text is '{el['text'][:50]}' "
         f"but you expected '{expected_text}'. CLICK REJECTED to prevent wrong action."
-        f"{hint} Re-run 'observe' and pick the correct element_id, or verify the "
-        f"'expected_text' matches the exact label shown in the observe list."
+        f"{hint} Pick the correct element_id or call 'observe'."
     )
 
 
-def handle_gui_controller(gui_cmd: dict):
-    global _LAST_ELEMENTS
+def _clipboard_read_safe():
     try:
-        action = gui_cmd.get("action")
-        wait_time = float(gui_cmd.get("wait_after_action", 0.0) or 0.0)
+        from tools.SystemTools.clipboard_tool import read_clipboard
+        return read_clipboard()
+    except Exception:
+        try:
+            import pyperclip
+            return pyperclip.paste()
+        except Exception:
+            return None
 
-        if action == "observe":
-            filepath, elements, (w, h) = _capture_grounded_screen()
-            _LAST_ELEMENTS = elements
 
-            with open(filepath, "rb") as f:
-                img_b64 = base64.b64encode(f.read()).decode("utf-8")
+def _clipboard_write_safe(text):
+    try:
+        from tools.SystemTools.clipboard_tool import write_clipboard
+        if write_clipboard(text):
+            return True
+    except Exception:
+        pass
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        return False
 
-            elem_lines = []
-            for i, el in enumerate(elements, 1):
-                cx, cy = _element_center(el)
-                role = el.get("role", "text")
-                text_preview = el["text"][:70].replace("\n", " ")
-                elem_lines.append(f"#{i} [{role}] \"{text_preview}\" @({cx},{cy})")
 
-            listing = (
-                "\n".join(elem_lines[:_MAX_ELEMENTS])
-                if elem_lines
-                else "(no elements detected)"
-            )
+def _type_text_fast(text: str):
+    if text.isascii() and "\n" not in text and len(text) <= 25:
+        pyautogui.write(text, interval=0.01)
+        return
 
-            return {
-                "type": "image_payload",
-                "data": [{"mime_type": "image/png", "data": img_b64}],
-                "observation": (
-                    f"Observation: Screen captured ({w}x{h}). "
-                    f"{len(elements)} interactive elements detected and numbered "
-                    f"(highlighted boxes with yellow badges).\n\n"
-                    f"DETECTED ELEMENTS:\n{listing}\n\n"
-                    f"WORKFLOW:\n"
-                    f"1. To click any element above, call gui_controller with "
-                    f"action='click_by_id', element_id=<number>, AND "
-                    f"expected_text='<exact label from list>'.\n"
-                    f"2. The system verifies expected_text against the actual element label. "
-                    f"If they do not match, the click is REJECTED.\n"
-                    f"3. For double-click use 'double_click_by_id', for right-click use "
-                    f"'right_click_by_id' — always with expected_text.\n"
-                    f"4. Only use raw 'click' with x,y coordinates if the target is NOT "
-                    f"in the list above (e.g., canvas, image area, custom drawing).\n"
-                    f"5. To type text, use action='type' with 'text' parameter. Optionally "
-                    f"include 'element_id' or 'x','y' to click first. If omitted, text is "
-                    f"typed into the currently focused element.\n"
-                    f"6. After every action, call 'observe' again to verify the UI changed "
-                    f"correctly.\n"
-                    f"7. IMPORTANT: If a click response warns that the screen did NOT "
-                    f"change, do NOT retry the same element_id or coordinates. Try pressing "
-                    f"'enter'/'tab', or observe again and pick a different element."
-                ),
-            }
+    prev_clip = _clipboard_read_safe()
+    if _clipboard_write_safe(text):
+        time.sleep(0.03)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.06)
+        if isinstance(prev_clip, str) and prev_clip != text:
+            _clipboard_write_safe(prev_clip)
+        return
 
-        if action in ["click_by_id", "double_click_by_id", "right_click_by_id"]:
-            eid = gui_cmd.get("element_id")
-            if eid is None:
-                return "Observation: Error -> 'element_id' is required for click_by_id actions."
+    pyautogui.write(text, interval=0.015)
+
+
+def _execute_primitive_step(step_cmd: dict, elements_snapshot: list):
+    action = str(step_cmd.get("action") or "").strip()
+
+    if action in ("click_by_id", "double_click_by_id", "right_click_by_id"):
+        eid = step_cmd.get("element_id")
+        if eid is None:
+            return False, "Observation: Error -> 'element_id' is required for click_by_id actions.", None
+        try:
+            eid = int(eid)
+        except (ValueError, TypeError):
+            return False, "Observation: Error -> 'element_id' must be an integer.", None
+        if eid < 1 or eid > len(elements_snapshot):
+            return False, (
+                f"Observation: Error -> element_id {eid} out of range. "
+                f"Valid range: 1-{len(elements_snapshot)}. Call 'observe' first."
+            ), None
+
+        expected_text = step_cmd.get("expected_text", "")
+        if expected_text:
+            verify_err = _verify_expected_text(eid, str(expected_text), elements_snapshot)
+            if verify_err:
+                logger.warning(f"Element verification failed for #{eid}. Expected '{expected_text}'.")
+                return False, verify_err, None
+
+        el = elements_snapshot[eid - 1]
+        x, y = _element_center(el)
+        logger.info(f"{action} -> element #{eid} '{el['text'][:50]}' at ({x},{y})")
+        pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
+        if action == "click_by_id":
+            pyautogui.click()
+        elif action == "double_click_by_id":
+            pyautogui.doubleClick()
+        elif action == "right_click_by_id":
+            pyautogui.rightClick()
+        return True, f"Performed {action} on #{eid} '{el['text'][:45]}' at ({x},{y}).", (x, y)
+
+    if action in ("click", "left_click", "right_click", "double_click", "hover"):
+        x, y, err = _resolve_target_coords(step_cmd, action)
+        if err:
+            return False, err, None
+        logger.info(f"Executing {action} at ({x},{y})")
+        pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
+        if action in ("click", "left_click"):
+            pyautogui.click()
+        elif action == "right_click":
+            pyautogui.rightClick()
+        elif action == "double_click":
+            pyautogui.doubleClick()
+        return True, f"Performed {action} at ({x},{y}).", (x, y)
+
+    if action == "type":
+        text = str(step_cmd.get("text", "") or "")
+        if not text:
+            return False, "Observation: Error -> 'type' action requires a non-empty 'text' parameter.", None
+
+        x = step_cmd.get("x")
+        y = step_cmd.get("y")
+        eid = step_cmd.get("element_id")
+        clear_first = bool(step_cmd.get("clear_first", False))
+        press_enter = bool(step_cmd.get("press_enter", False))
+        target_xy = None
+
+        if (x is None or y is None) and eid is not None:
             try:
                 eid = int(eid)
             except (ValueError, TypeError):
-                return "Observation: Error -> 'element_id' must be an integer."
-            if eid < 1 or eid > len(_LAST_ELEMENTS):
-                return (
-                    f"Observation: Error -> element_id {eid} out of range. "
-                    f"Valid range: 1-{len(_LAST_ELEMENTS)}. Call 'observe' first."
-                )
-
-            expected_text = gui_cmd.get("expected_text", "")
-            if expected_text:
-                verify_err = _verify_expected_text(eid, str(expected_text))
-                if verify_err:
-                    logger.warning(
-                        f"Element verification failed for #{eid}. "
-                        f"Expected '{expected_text}'."
-                    )
-                    return verify_err
-
-            el = _LAST_ELEMENTS[eid - 1]
-            x, y = _element_center(el)
-
-            logger.info(f"{action} -> element #{eid} '{el['text'][:50]}' at ({x},{y})")
-
-            before_img = _capture_rgb()
-
-            pyautogui.moveTo(x, y, duration=0.12)
-
-            if action == "click_by_id":
-                pyautogui.click()
-            elif action == "double_click_by_id":
-                pyautogui.doubleClick()
-            elif action == "right_click_by_id":
-                pyautogui.rightClick()
-
-            _invalidate_cache()
-
-            sleep_for = wait_time if wait_time > 0 else _DEFAULT_POST_ACTION_WAIT
-            time.sleep(sleep_for)
-
-            after_img = _capture_rgb()
-            warning = ""
-            if not _has_screen_changed(before_img, after_img, (x, y)):
-                logger.warning(
-                    f"Click on #{eid} produced no visible change."
-                )
-                warning = (
-                    f" WARNING: Screen looks IDENTICAL after the click. The action may "
-                    f"not have registered, the element may be non-interactive, or a popup "
-                    f"may be blocking. DO NOT repeat the same element_id or coordinates. "
-                    f"Options: (a) press 'enter' or 'tab' via 'press_key', "
-                    f"(b) call 'observe' and pick a different element, "
-                    f"(c) use raw 'click' with different coordinates."
-                )
-
-            return (
-                f"Observation: Performed {action} on element #{eid} "
-                f"'{el['text'][:50]}' at ({x},{y}).{warning} "
-                f"Call 'observe' to verify the result."
-            )
-
-        if action == "type":
-            text = str(gui_cmd.get("text", "") or "")
-            if not text:
-                return "Observation: Error -> 'type' action requires a non-empty 'text' parameter."
-
-            x = gui_cmd.get("x")
-            y = gui_cmd.get("y")
-            eid = gui_cmd.get("element_id")
-            clear_first = bool(gui_cmd.get("clear_first", False))
-            press_enter = bool(gui_cmd.get("press_enter", False))
-
-            if (x is None or y is None) and eid is not None:
-                try:
-                    eid = int(eid)
-                except (ValueError, TypeError):
-                    eid = None
-                if eid is not None and 1 <= eid <= len(_LAST_ELEMENTS):
-                    expected_text = gui_cmd.get("expected_text", "")
-                    if expected_text:
-                        verify_err = _verify_expected_text(eid, str(expected_text))
-                        if verify_err:
-                            return verify_err
-                    el = _LAST_ELEMENTS[eid - 1]
-                    x, y = _element_center(el)
-                    logger.info(
-                        f"Type target resolved from element_id #{eid} -> ({x},{y})"
-                    )
-                else:
-                    return (
-                        f"Observation: Error -> element_id {eid} invalid. "
-                        f"Valid range 1-{len(_LAST_ELEMENTS)}. Call 'observe' first."
-                    )
-
-            before_img = _capture_rgb()
-            target_xy = None
-
-            if x is not None and y is not None:
-                try:
-                    x, y = int(x), int(y)
-                except (ValueError, TypeError):
-                    return "Observation: Error -> 'x' and 'y' must be valid integers."
-                target_xy = (x, y)
-                logger.info(f"Clicking at ({x},{y}) before typing.")
-                pyautogui.moveTo(x, y, duration=0.12)
-                pyautogui.click()
-                time.sleep(0.18)
+                eid = None
+            if eid is not None and 1 <= eid <= len(elements_snapshot):
+                expected_text = step_cmd.get("expected_text", "")
+                if expected_text:
+                    verify_err = _verify_expected_text(eid, str(expected_text), elements_snapshot)
+                    if verify_err:
+                        return False, verify_err, None
+                el = elements_snapshot[eid - 1]
+                x, y = _element_center(el)
             else:
-                logger.info("Typing directly into currently focused element.")
+                return False, (
+                    f"Observation: Error -> element_id {eid} invalid. "
+                    f"Valid range 1-{len(elements_snapshot)}. Call 'observe' first."
+                ), None
 
-            if clear_first:
-                pyautogui.hotkey("ctrl", "a")
-                time.sleep(0.05)
-                pyautogui.press("backspace")
-                time.sleep(0.06)
+        if x is not None and y is not None:
+            try:
+                x, y = int(x), int(y)
+            except (ValueError, TypeError):
+                return False, "Observation: Error -> 'x' and 'y' must be valid integers.", None
+            target_xy = (x, y)
+            pyautogui.moveTo(x, y, duration=_DEFAULT_MOVE_DURATION)
+            pyautogui.click()
+            time.sleep(0.1)
 
-            if text.isascii() and "\n" not in text:
-                pyautogui.write(text, interval=0.02)
-            else:
-                pasted = False
-                try:
-                    from tools.SystemTools.clipboard_tool import write_clipboard
-                    if write_clipboard(text):
-                        pyautogui.hotkey("ctrl", "v")
-                        pasted = True
-                except Exception:
-                    pasted = False
-                if not pasted:
-                    pyautogui.write(text, interval=0.02)
+        if clear_first:
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.04)
+            pyautogui.press("backspace")
+            time.sleep(0.04)
 
-            if press_enter:
-                time.sleep(0.08)
-                pyautogui.press("enter")
+        _type_text_fast(text)
 
-            _invalidate_cache()
+        if press_enter:
+            time.sleep(0.05)
+            pyautogui.press("enter")
 
-            sleep_for = wait_time if wait_time > 0 else 0.35
-            time.sleep(sleep_for)
+        enter_note = " + Enter" if press_enter else ""
+        return True, f"Typed {len(text)} chars{enter_note}.", target_xy
 
-            after_img = _capture_rgb()
-            warning = ""
-            if not _has_screen_changed(before_img, after_img, target_xy):
-                logger.warning("Type action produced no visible change on screen.")
-                warning = (
-                    " WARNING: Screen looks IDENTICAL after typing. The text may not have "
-                    "been accepted (field not focused, disabled, or the target moved). "
-                    "Call 'observe' and try clicking the field again, or use 'press_key' "
-                    "with 'tab' to move focus."
-                )
+    if action == "press_key":
+        key = step_cmd.get("key")
+        if not key:
+            return False, "Observation: Error -> 'press_key' requires a 'key' parameter.", None
+        logger.info(f"Pressing key: {key}")
+        pyautogui.press(str(key))
+        return True, f"Pressed key '{key}'.", None
 
-            return (
-                f"Observation: Successfully typed {len(text)} characters.{warning}"
-            )
+    if action == "hotkey":
+        keys = step_cmd.get("keys", [])
+        if not isinstance(keys, list) or not keys:
+            return False, "Observation: Error -> 'keys' array is missing or empty.", None
+        clean_keys = [str(k) for k in keys if k]
+        if not clean_keys:
+            return False, "Observation: Error -> 'keys' array is empty.", None
+        logger.info(f"Pressing hotkey: {clean_keys}")
+        pyautogui.hotkey(*clean_keys)
+        return True, f"Pressed hotkey {clean_keys}.", None
 
-        if action in ["click", "left_click", "right_click", "double_click", "hover"]:
-            x, y, err = _resolve_target_coords(gui_cmd, action)
-            if err:
-                return err
+    if action in ("scroll_down", "scroll_up"):
+        try:
+            raw_amt = int(step_cmd.get("scroll_amount") or 500)
+            raw_amt = max(100, min(abs(raw_amt), 2500))
+        except (ValueError, TypeError):
+            raw_amt = 500
+        amount = -raw_amt if action == "scroll_down" else raw_amt
 
-            logger.info(f"Executing {action} at ({x},{y})")
-
-            before_img = _capture_rgb()
-
-            pyautogui.moveTo(x, y, duration=0.15)
-
-            if action in ["click", "left_click"]:
-                pyautogui.click()
-            elif action == "right_click":
-                pyautogui.rightClick()
-            elif action == "double_click":
-                pyautogui.doubleClick()
-            elif action == "hover":
+        x = step_cmd.get("x")
+        y = step_cmd.get("y")
+        eid = step_cmd.get("element_id")
+        if (x is None or y is None) and eid is not None:
+            try:
+                eid_int = int(eid)
+                if 1 <= eid_int <= len(elements_snapshot):
+                    x, y = _element_center(elements_snapshot[eid_int - 1])
+            except (ValueError, TypeError):
                 pass
+        if x is not None and y is not None:
+            try:
+                pyautogui.moveTo(int(x), int(y), duration=_DEFAULT_MOVE_DURATION)
+            except (ValueError, TypeError):
+                pass
+        pyautogui.scroll(amount)
+        return True, f"Scrolled {action} ({raw_amt}).", None
+
+    if action == "drag_and_drop":
+        sx = step_cmd.get("start_x")
+        sy = step_cmd.get("start_y")
+        ex = step_cmd.get("end_x")
+        ey = step_cmd.get("end_y")
+        if None in (sx, sy, ex, ey):
+            return False, "Observation: Error -> drag_and_drop requires start_x, start_y, end_x, end_y.", None
+        try:
+            sx, sy, ex, ey = int(sx), int(sy), int(ex), int(ey)
+        except (ValueError, TypeError):
+            return False, "Observation: Error -> Coordinates must be valid integers.", None
+        pyautogui.moveTo(sx, sy, duration=_DEFAULT_MOVE_DURATION)
+        pyautogui.dragTo(ex, ey, duration=0.3, button="left")
+        return True, f"Dragged from ({sx},{sy}) to ({ex},{ey}).", (ex, ey)
+
+    return False, f"Observation: Error -> Unsupported action '{action}'.", None
+
+
+def _resolve_zoom_box(gui_cmd, screen_size, fg_info):
+    w, h = screen_size
+    x1, y1, x2, y2 = gui_cmd.get("x1"), gui_cmd.get("y1"), gui_cmd.get("x2"), gui_cmd.get("y2")
+    if None not in (x1, y1, x2, y2):
+        try:
+            bx1 = max(0, min(w - 20, int(x1)))
+            by1 = max(0, min(h - 20, int(y1)))
+            bx2 = max(bx1 + 20, min(w, int(x2)))
+            by2 = max(by1 + 20, min(h, int(y2)))
+            return (bx1, by1, bx2, by2)
+        except (ValueError, TypeError):
+            return None
+
+    region = str(gui_cmd.get("region") or "").strip().lower()
+    if region == "active_window" and fg_info and fg_info.get("on_primary"):
+        wx1, wy1, wx2, wy2 = fg_info["rect"]
+        bx1 = max(0, min(w - 20, wx1))
+        by1 = max(0, min(h - 20, wy1))
+        bx2 = max(bx1 + 20, min(w, wx2))
+        by2 = max(by1 + 20, min(h, wy2))
+        return (bx1, by1, bx2, by2)
+
+    presets = {
+        "top_left": (0, 0, w // 2, h // 2),
+        "top_right": (w // 2, 0, w, h // 2),
+        "bottom_left": (0, h // 2, w // 2, h),
+        "bottom_right": (w // 2, h // 2, w, h),
+        "center": (w // 4, h // 4, (w * 3) // 4, (h * 3) // 4),
+        "top": (0, 0, w, h // 2),
+        "bottom": (0, h // 2, w, h),
+        "left": (0, 0, w // 2, h),
+        "right": (w // 2, 0, w, h),
+    }
+    return presets.get(region)
+
+
+def _handle_zoom_region(gui_cmd):
+    global _LAST_ELEMENTS, _LAST_SCREEN_HASH, _LAST_WINDOW_KEY, _LAST_IMAGE_B64
+
+    screenshot = _capture_rgb()
+    if screenshot is None:
+        return "Observation: Error -> Could not capture screen for zoom_region."
+
+    screen_size = screenshot.size
+    fg_info = _get_foreground_window_info(screen_size)
+    box = _resolve_zoom_box(gui_cmd, screen_size, fg_info)
+    if box is None:
+        return (
+            "Observation: Error -> zoom_region requires 'region' "
+            "(top_left/top_right/bottom_left/bottom_right/center/top/bottom/left/right/active_window) "
+            "or integer box coordinates x1, y1, x2, y2."
+        )
+
+    uia_future = _PERCEPTION_POOL.submit(_detect_uia_elements, screen_size, box, True)
+    ocr_future = _PERCEPTION_POOL.submit(_detect_text_elements, screenshot, box, 2.0)
+    uia_els = uia_future.result()
+    text_els = ocr_future.result()
+    elements = _merge_elements(text_els, uia_els, screen_size, fg_info)
+
+    with _CACHE_LOCK:
+        _LAST_ELEMENTS = list(elements)
+        _LAST_SCREEN_HASH = None
+        _LAST_WINDOW_KEY = None
+        _LAST_IMAGE_B64 = None
+
+    header = _format_window_header(fg_info, screen_size, zoom_box=box)
+    listing = _format_elements_listing(elements)
+
+    if not is_gui_vision_enabled():
+        return (
+            f"Observation: Zoomed region {box} (coordinates mapped to full screen).\n"
+            f"{header}\n"
+            f"Mode: TEXT_ONLY_GUI.\n"
+            f"Detected Elements ({len(elements)}):\n{listing}"
+        )
+
+    cropped = screenshot.crop(box)
+    img_b64 = _encode_marked_jpeg(cropped, elements, crop_offset=(box[0], box[1]))
+    return {
+        "type": "image_payload",
+        "data": [{"mime_type": "image/jpeg", "data": img_b64}],
+        "observation": (
+            f"Observation: Zoomed region {box} (element IDs and coordinates mapped to full screen).\n"
+            f"{header}\n"
+            f"Detected Elements ({len(elements)}):\n{listing}"
+        ),
+    }
+
+
+def handle_gui_controller(gui_cmd: dict):
+    try:
+        action = str(gui_cmd.get("action") or "").strip()
+        try:
+            wait_time = float(gui_cmd.get("wait_after_action", 0.0) or 0.0)
+        except (ValueError, TypeError):
+            wait_time = 0.0
+        auto_observe = bool(gui_cmd.get("auto_observe", True))
+
+        if action == "observe":
+            return _build_grounded_response(use_cache=True)
+
+        if action == "list_windows":
+            windows = _list_visible_windows()
+            if not windows:
+                return "Observation: No visible desktop windows detected."
+            lines = []
+            for idx, w in enumerate(windows[:30], 1):
+                st = []
+                if w["focused"]:
+                    st.append("FOCUSED")
+                if w["minimized"]:
+                    st.append("MINIMIZED")
+                if w["maximized"]:
+                    st.append("MAXIMIZED")
+                st.append(w["monitor"].upper())
+                lines.append(f"{idx}. \"{w['title'][:75]}\" ({w['process']}) [{', '.join(st)}]")
+            return "Observation: Open Desktop Windows:\n" + "\n".join(lines)
+
+        if action == "focus_window":
+            title = str(gui_cmd.get("window_title") or gui_cmd.get("text") or "").strip()
+            maximize = bool(gui_cmd.get("maximize", False))
+            move_to_primary = bool(gui_cmd.get("move_to_primary", True))
+            before_img = _capture_rgb()
+            ok, msg, _ = _focus_window_by_query(title, maximize=maximize, move_to_primary=move_to_primary)
+            if not ok:
+                return f"Observation: Error -> {msg}"
+            _invalidate_cache()
+            after_img, _ = _wait_for_screen_settle(before_img, explicit_wait=wait_time, max_wait=0.9)
+            if not auto_observe:
+                return f"Observation: {msg}"
+            return _build_grounded_response(prefix_summary=msg, pre_captured_img=after_img, use_cache=False)
+
+        if action == "wait":
+            try:
+                wait_sec = float(gui_cmd.get("wait_seconds") or wait_time or 2.0)
+            except (ValueError, TypeError):
+                wait_sec = 2.0
+            wait_sec = max(0.5, min(wait_sec, 15.0))
+            until_change = bool(gui_cmd.get("until_change", True))
+            before_img = _capture_rgb()
+            if until_change:
+                after_img, changed = _wait_for_screen_settle(before_img, explicit_wait=wait_sec, max_wait=wait_sec)
+                status = "Screen updated and settled." if changed else f"Waited {wait_sec:.1f}s (screen unchanged)."
+            else:
+                time.sleep(wait_sec)
+                after_img = _capture_rgb()
+                status = f"Waited {wait_sec:.1f}s."
+            _invalidate_cache()
+            if not auto_observe:
+                return f"Observation: {status}"
+            return _build_grounded_response(prefix_summary=status, pre_captured_img=after_img, use_cache=False)
+
+        if action == "zoom_region":
+            return _handle_zoom_region(gui_cmd)
+
+        if action == "sequence":
+            steps = gui_cmd.get("steps")
+            if not isinstance(steps, list) or not steps:
+                return "Observation: Error -> 'sequence' requires a non-empty 'steps' array."
+            if len(steps) > 6:
+                return "Observation: Error -> 'sequence' supports at most 6 steps per call."
+
+            with _CACHE_LOCK:
+                elements_snapshot = list(_LAST_ELEMENTS)
+
+            before_img = _capture_rgb()
+            initial_hwnd = _get_foreground_window_info().get("hwnd", 0)
+            completed_logs = []
+            last_target_xy = None
+            stop_note = ""
+
+            for idx, sub in enumerate(steps, 1):
+                if not isinstance(sub, dict):
+                    stop_note = f"Stopped at step {idx}: step must be an object."
+                    break
+                sub_action = str(sub.get("action") or "").strip()
+                if sub_action in ("sequence", "observe", "zoom_region", "list_windows"):
+                    stop_note = f"Stopped at step {idx}: '{sub_action}' is not allowed inside 'sequence'."
+                    break
+
+                if idx > 1 and sub.get("element_id") is not None:
+                    curr_hwnd = _get_foreground_window_info().get("hwnd", 0)
+                    if curr_hwnd != initial_hwnd:
+                        stop_note = (
+                            f"Stopped before step {idx} ({sub_action}) because foreground window changed "
+                            f"(previous element_ids are now stale)."
+                        )
+                        break
+
+                ok, msg, target_xy = _execute_primitive_step(sub, elements_snapshot)
+                if not ok:
+                    stop_note = f"Step {idx} failed -> {msg}"
+                    break
+                completed_logs.append(f"{idx}. {msg}")
+                if target_xy is not None:
+                    last_target_xy = target_xy
+
+                try:
+                    sub_wait = float(sub.get("wait_after_action", 0.0) or 0.0)
+                except (ValueError, TypeError):
+                    sub_wait = 0.0
+                if idx < len(steps):
+                    time.sleep(max(0.10, min(sub_wait, 3.0)) if sub_wait > 0 else 0.12)
+
+            _invalidate_cache()
+            after_img, changed = _wait_for_screen_settle(
+                before_img,
+                target_xy=last_target_xy,
+                explicit_wait=wait_time,
+                max_wait=1.8,
+            )
+            summary = f"Sequence executed ({len(completed_logs)}/{len(steps)} steps): " + " | ".join(completed_logs)
+            if stop_note:
+                summary += f" [STOPPED: {stop_note}]"
+            if not changed and not stop_note:
+                summary += " WARNING: Screen looks IDENTICAL after sequence."
+
+            if not completed_logs and stop_note:
+                return stop_note
+
+            if not auto_observe:
+                return f"Observation: {summary}"
+            return _build_grounded_response(prefix_summary=summary, pre_captured_img=after_img, use_cache=False)
+
+        if action in (
+            "click_by_id", "double_click_by_id", "right_click_by_id",
+            "click", "left_click", "right_click", "double_click", "hover",
+            "type", "press_key", "hotkey", "scroll_down", "scroll_up", "drag_and_drop",
+        ):
+            with _CACHE_LOCK:
+                elements_snapshot = list(_LAST_ELEMENTS)
+
+            before_img = _capture_rgb()
+            ok, msg, target_xy = _execute_primitive_step(gui_cmd, elements_snapshot)
+            if not ok:
+                return msg
 
             _invalidate_cache()
 
             if action == "hover":
-                if wait_time > 0:
-                    time.sleep(wait_time)
-                return f"Observation: Successfully hovered at ({x},{y})."
+                time.sleep(wait_time if wait_time > 0 else 0.28)
+                after_img = _capture_rgb()
+                if not auto_observe:
+                    return f"Observation: {msg}"
+                return _build_grounded_response(prefix_summary=msg, pre_captured_img=after_img, use_cache=False)
 
-            sleep_for = wait_time if wait_time > 0 else _DEFAULT_POST_ACTION_WAIT
-            time.sleep(sleep_for)
-
-            after_img = _capture_rgb()
-            warning = ""
-            if not _has_screen_changed(before_img, after_img, (x, y)):
-                logger.warning(
-                    f"Raw {action} at ({x},{y}) produced no visible change."
-                )
-                warning = (
-                    f" WARNING: Screen looks IDENTICAL after this {action}. The target "
-                    f"may not be interactive or the coordinates may be off. Try a "
-                    f"different approach — call 'observe' and use 'click_by_id' with "
-                    f"element_id + expected_text if the target appears in the list."
-                )
-
-            return (
-                f"Observation: Performed {action} at ({x},{y}).{warning}"
+            after_img, changed = _wait_for_screen_settle(
+                before_img,
+                target_xy=target_xy,
+                explicit_wait=wait_time,
+                max_wait=1.5,
             )
 
-        elif action == "drag_and_drop":
-            sx = gui_cmd.get("start_x")
-            sy = gui_cmd.get("start_y")
-            ex = gui_cmd.get("end_x")
-            ey = gui_cmd.get("end_y")
-
-            if None in [sx, sy, ex, ey]:
-                return "Observation: Error -> drag_and_drop requires start_x, start_y, end_x, end_y."
-
-            try:
-                sx, sy, ex, ey = int(sx), int(sy), int(ex), int(ey)
-            except (ValueError, TypeError):
-                return "Observation: Error -> Coordinates must be valid integers."
-
-            logger.info(f"Dragging from ({sx},{sy}) to ({ex},{ey})")
-            pyautogui.moveTo(sx, sy, duration=0.15)
-            pyautogui.dragTo(ex, ey, duration=0.45, button="left")
-
-            _invalidate_cache()
-
-            if wait_time > 0:
-                time.sleep(wait_time)
-
-            return (
-                f"Observation: Successfully dragged from ({sx},{sy}) to ({ex},{ey}). "
-                f"Call 'observe' to verify the result."
-            )
-
-        elif action == "press_key":
-            key = gui_cmd.get("key")
-            if not key:
-                return "Observation: Error -> 'press_key' requires a 'key' parameter."
-
-            logger.info(f"Pressing key: {key}")
-
-            before_img = _capture_rgb()
-
-            pyautogui.press(str(key))
-
-            _invalidate_cache()
-
-            sleep_for = wait_time if wait_time > 0 else 0.4
-            time.sleep(sleep_for)
-
-            after_img = _capture_rgb()
             warning = ""
-            if not _has_screen_changed(before_img, after_img):
-                logger.info(f"Key '{key}' produced no visible screen change.")
+            if not changed and action not in ("scroll_down", "scroll_up"):
+                logger.warning(f"Action '{action}' produced no visible screen change.")
                 warning = (
-                    f" NOTE: Screen looks IDENTICAL after pressing '{key}'. If you "
-                    f"expected a form submission or navigation, it may not have "
-                    f"registered. Try a different key or click the target directly."
+                    " WARNING: Screen looks IDENTICAL after this action. "
+                    "Do NOT blindly repeat the same target — check if focus/window changed, "
+                    "try a keyboard shortcut, or pick a different element."
                 )
 
-            return f"Observation: Pressed key '{key}'.{warning}"
+            full_summary = f"{msg}{warning}"
+            if not auto_observe:
+                return f"Observation: {full_summary}"
+            return _build_grounded_response(prefix_summary=full_summary, pre_captured_img=after_img, use_cache=False)
 
-        elif action == "hotkey":
-            keys = gui_cmd.get("keys", [])
-            if not isinstance(keys, list) or not keys:
-                return "Observation: Error -> 'keys' array is missing or empty."
-
-            clean_keys = [str(k) for k in keys if k]
-            if not clean_keys:
-                return "Observation: Error -> 'keys' array is empty."
-
-            logger.info(f"Pressing hotkey: {clean_keys}")
-
-            before_img = _capture_rgb()
-
-            pyautogui.hotkey(*clean_keys)
-
-            _invalidate_cache()
-
-            sleep_for = wait_time if wait_time > 0 else 0.4
-            time.sleep(sleep_for)
-
-            after_img = _capture_rgb()
-            warning = ""
-            if not _has_screen_changed(before_img, after_img):
-                logger.info(f"Hotkey {clean_keys} produced no visible screen change.")
-                warning = (
-                    f" NOTE: Screen looks IDENTICAL after hotkey {clean_keys}. If a UI change "
-                    f"was expected, verify the target window is focused."
-                )
-
-            return f"Observation: Pressed hotkey combo {clean_keys}.{warning}"
-
-        elif action in ["scroll_down", "scroll_up"]:
-            amount = -500 if action == "scroll_down" else 500
-            logger.info(f"Scrolling screen: {action}")
-
-            x = gui_cmd.get("x")
-            y = gui_cmd.get("y")
-            eid = gui_cmd.get("element_id")
-            if (x is None or y is None) and eid is not None:
-                try:
-                    eid_int = int(eid)
-                    if 1 <= eid_int <= len(_LAST_ELEMENTS):
-                        x, y = _element_center(_LAST_ELEMENTS[eid_int - 1])
-                except (ValueError, TypeError):
-                    pass
-
-            if x is not None and y is not None:
-                try:
-                    pyautogui.moveTo(int(x), int(y), duration=0.12)
-                except (ValueError, TypeError):
-                    pass
-
-            pyautogui.scroll(amount)
-
-            _invalidate_cache()
-
-            if wait_time > 0:
-                time.sleep(wait_time)
-            else:
-                time.sleep(0.3)
-
-            return (
-                "Observation: Scrolled screen. You MUST call 'observe' again to see "
-                "the updated UI."
-            )
-
-        return f"Observation: Unknown GUI action '{action}' requested."
+        return f"Observation: Error -> Unknown GUI action '{action}' requested."
 
     except pyautogui.FailSafeException:
         logger.warning("PyAutoGUI FailSafe Triggered.")

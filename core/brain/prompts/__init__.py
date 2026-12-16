@@ -67,8 +67,11 @@ def infer_domains_from_command(command: str) -> List[str]:
         detected.append("coding")
 
     if re.search(
-        r"\b(click|double\s*click|right\s*click|scroll|drag|gui|on\s+screen|screen\s+par|button\s+daba|type\s+on\s+screen|observe\s+screen)\b",
+        r"\b(click|double\s*click|right\s*click|scroll|drag|gui|on\s+screen|screen\s+p(?:ar|e)|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard)\b",
         cmd,
+    ) or (
+        re.search(r"\b(download|install)\b", cmd)
+        and not re.search(r"\b(pip|pip3|npm|npx|yarn|pnpm|cargo|pkg|apt|winget|choco|brew)\s+install\b", cmd)
     ):
         detected.append("gui_automation")
 

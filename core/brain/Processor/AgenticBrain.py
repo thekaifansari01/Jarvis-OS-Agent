@@ -5,7 +5,7 @@ import time
 import tempfile
 from typing import Dict, Optional
 import tiktoken
-from core.brain.config import CONFIG
+from core.brain.config import CONFIG, GUI_VISION_MODE
 from core.logger.logger import logger
 from core.brain.executor import execute_single_tool_sync
 from core.ui.agent_status import update_agent_status
@@ -346,6 +346,36 @@ def _extract_error_summary(obs: object, max_len: int = 140) -> str:
     return mask_secrets_in_text(first)[:max_len]
 
 
+_GUI_ELEMENTS_BLOCK_RE = re.compile(
+    r"(Detected Elements \(\d+[^\n]*\):|DETECTED ELEMENTS:)\n.*?(?=\n\[[A-Za-z0-9_]+ Result\]:|\n</Result>)",
+    re.DOTALL,
+)
+
+
+def _compress_stale_gui_observations(scratchpad: str) -> str:
+    if not scratchpad or ("Detected Elements (" not in scratchpad and "DETECTED ELEMENTS:" not in scratchpad):
+        return scratchpad
+    return _GUI_ELEMENTS_BLOCK_RE.sub(
+        r"\1 [stale element list collapsed — use only the latest step]",
+        scratchpad,
+    )
+
+
+def _sync_gui_vision_mode(provider) -> bool:
+    if GUI_VISION_MODE == "off":
+        enabled = False
+    elif GUI_VISION_MODE == "on":
+        enabled = True
+    else:
+        enabled = bool(provider.supports_vision()) if hasattr(provider, "supports_vision") else True
+    try:
+        from tools.SystemTools.GuiTools import set_gui_vision_enabled
+        set_gui_vision_enabled(enabled)
+    except Exception:
+        pass
+    return enabled
+
+
 def run_agentic_loop(
     raw_command: str, context: str, memory_instance=None, silent: bool = False
 ) -> Dict[str, any]:
@@ -359,6 +389,7 @@ def run_agentic_loop(
         logger.error(f"❌ Failed to initialize primary provider: {e}")
         try:
             current_provider = get_fallback_provider()
+            fallback_provider = current_provider
             logger.info(f"🔄 Using fallback provider: {current_provider.__class__.__name__}")
         except Exception as e2:
             logger.error(f"❌ All providers failed to initialize: {e2}", extra={"ui_shown": True})
@@ -367,6 +398,8 @@ def run_agentic_loop(
             send_telegram_update(final_response=msg)
             clear_telegram_context()
             return make_result(msg, priority="high", is_agentic=True, agent_executed=True)
+
+    _sync_gui_vision_mode(current_provider)
 
     recent_context_xml = (
         memory_instance.get_agentic_fast_context()
@@ -620,21 +653,31 @@ If the <Mission> is fully complete, call 'complete_task'.
 
             ai_response = {}
             step_raw_content = ""
+            step_images = list(pending_image_payloads)
             max_api_retries = 10
             provider_switched = False
             for attempt in range(max_api_retries):
+                vision_allowed = _sync_gui_vision_mode(current_provider)
+                use_images = bool(step_images and vision_allowed)
                 try:
-                    if pending_image_payloads:
-                        user_content = [{"type": "text", "text": prompt}] + pending_image_payloads
+                    if use_images:
+                        user_content = [{"type": "text", "text": prompt}] + step_images
                         messages = [
                             {"role": "system", "content": dynamic_agent_prompt},
                             {"role": "user", "content": user_content}
                         ]
-                        pending_image_payloads = []
                     else:
+                        effective_prompt = prompt
+                        if step_images and not vision_allowed:
+                            effective_prompt = (
+                                prompt
+                                + "\n[SYSTEM NOTICE: Active model is text-only (vision disabled). "
+                                "No image is attached. Rely on the text Detected Elements list, "
+                                "states, zones, and keyboard shortcuts.]"
+                            )
                         messages = [
                             {"role": "system", "content": dynamic_agent_prompt},
-                            {"role": "user", "content": prompt}
+                            {"role": "user", "content": effective_prompt}
                         ]
 
                     if hasattr(current_provider, "generate_stream"):
@@ -787,17 +830,23 @@ If the <Mission> is fully complete, call 'complete_task'.
                     thought_text = thought_text.strip() or "Analyzing context..."
 
                     tool_calls = response.get("tool_calls", [])
+                    ordered_tool_calls = []
                     if tool_calls:
                         for tc in tool_calls:
                             func_name = tc["function"]["name"]
                             func_args = tc["function"]["arguments"]
                             if func_name == "complete_task":
                                 ai_response["is_task_complete"] = True
-                                ai_response["response"] = func_args.get(
-                                    "response", "Task completed sir."
+                                ai_response["response"] = (
+                                    func_args.get("response", "Task completed sir.")
+                                    if isinstance(func_args, dict)
+                                    else "Task completed sir."
                                 )
                             else:
                                 ai_response[func_name] = func_args
+                                ordered_tool_calls.append((func_name, func_args))
+                    if ordered_tool_calls:
+                        ai_response["_ordered_tool_calls"] = ordered_tool_calls
 
                     ai_response["thought"] = thought_text
 
@@ -854,6 +903,15 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 f"tool_call '{tc_name}' JSON invalid: {jde}"
                             )
                     
+                    if ordered_tool_calls:
+                        normalized_ordered = []
+                        for o_name, o_args in ordered_tool_calls:
+                            if not isinstance(o_args, dict) and o_name in zero_arg_tools:
+                                normalized_ordered.append((o_name, {}))
+                            else:
+                                normalized_ordered.append((o_name, o_args))
+                        ai_response["_ordered_tool_calls"] = normalized_ordered
+
                     if raw_content.strip():
                         lower_raw = raw_content.lower()
                         text_markers = [
@@ -882,11 +940,34 @@ If the <Mission> is fully complete, call 'complete_task'.
                             f"content_chars={len(raw_content)} | tool_calls={len(raw_tool_calls)}"
                         )
 
+                    pending_image_payloads = []
                     break
 
                 except Exception as api_err:
                     error_msg = str(api_err)
                     error_lower = error_msg.lower()
+
+                    is_vision_err = (
+                        use_images
+                        and GUI_VISION_MODE == "auto"
+                        and hasattr(current_provider, "is_vision_unsupported_error")
+                        and current_provider.is_vision_unsupported_error(error_msg)
+                    )
+                    if is_vision_err:
+                        if hasattr(current_provider, "mark_non_vision"):
+                            current_provider.mark_non_vision()
+                        _sync_gui_vision_mode(current_provider)
+                        model_name = getattr(current_provider, "model", current_provider.__class__.__name__)
+                        logger.warning(
+                            f"Provider model '{model_name}' rejected image input. Switching GUI to spatial text-only mode and retrying immediately.",
+                            extra={"ui_shown": True},
+                        )
+                        terminal_ui.show_notice(
+                            "Vision Fallback",
+                            f"{model_name} is text-only — switched GUI to spatial text mode",
+                            level="info",
+                        )
+                        continue
 
                     is_quota_error = (
                         "429" in error_msg
@@ -924,6 +1005,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                         try:
                             current_provider = fallback_provider
                             provider_switched = True
+                            _sync_gui_vision_mode(current_provider)
                             logger.info(
                                 f"Switched to fallback provider: {current_provider.__class__.__name__}"
                             )
@@ -1008,7 +1090,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                 time.sleep(1.0)
                 continue
 
-            ignore_keys = ["thought", "is_task_complete", "response", "_truncation_detected", "_truncation_reasons"]
+            ignore_keys = [
+                "thought",
+                "is_task_complete",
+                "response",
+                "_truncation_detected",
+                "_truncation_reasons",
+                "_ordered_tool_calls",
+            ]
             executed_tools = []
             action_details_list = []
             tool_details_map = {}
@@ -1081,6 +1170,17 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 current_detail = f"Clicking #{value.get('element_id', '?')}"
                             elif gui_action == "type":
                                 current_detail = "Typing Text"
+                            elif gui_action == "sequence":
+                                seq_steps = value.get("steps") or []
+                                current_detail = f"GUI Sequence ({len(seq_steps)} steps)"
+                            elif gui_action == "focus_window":
+                                current_detail = f"Focus: {str(value.get('window_title') or '')[:35]}"
+                            elif gui_action == "list_windows":
+                                current_detail = "Listing Open Windows"
+                            elif gui_action == "wait":
+                                current_detail = f"Waiting {value.get('wait_seconds') or value.get('wait_after_action') or 2}s"
+                            elif gui_action == "zoom_region":
+                                current_detail = f"Zooming {value.get('region') or 'region'}"
                             elif gui_action == "drag_and_drop":
                                 current_detail = "Dragging"
                             elif gui_action in ["press_key", "hotkey"]:
@@ -1155,6 +1255,7 @@ If the <Mission> is fully complete, call 'complete_task'.
 
             if ai_response.get("is_task_complete"):
                 logger.info("✅ Agent declared task complete!")
+                ai_response.pop("_ordered_tool_calls", None)
                 final_text = ai_response.pop("response", "Task completed sir.")
                 final_text = mask_secrets_in_text(final_text)
 
@@ -1190,6 +1291,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                 )
 
             observation = None
+            step_failed = False
             for attempt in range(retry_limit):
                 per_tool_reported = False
                 mem_duration = None
@@ -1392,7 +1494,8 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     completed_actions.add(f"{action_fingerprint} -> [SUCCESS - USER EDITED CONTENT IN UI AND SENT, DO NOT RESEND]")
                                     update_confirmed_facts(confirmed_facts, t_key, action_detail, observation)
                                 else:
-                                    completed_actions.add(f"{action_fingerprint} -> [SUCCESS]")
+                                    if t_key != "gui_controller":
+                                        completed_actions.add(f"{action_fingerprint} -> [SUCCESS]")
                                     update_confirmed_facts(confirmed_facts, t_key, action_detail, observation)
 
                                 try:
@@ -1510,6 +1613,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                             break
                         else:
                             had_system_failure = True
+                            step_failed = True
                             obs_str = str(observation).strip()
                             obs_preview = obs_str.replace("\n", " ")[:200]
                             logger.warning(
@@ -1546,6 +1650,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                         time.sleep(2)
                 except Exception as tool_err:
                     had_system_failure = True
+                    step_failed = True
                     observation = (
                         f"Observation: Tool execution error - {tool_err}"
                     )
@@ -1572,10 +1677,12 @@ If the <Mission> is fully complete, call 'complete_task'.
                     break
             else:
                 had_system_failure = True
+                step_failed = True
                 action_fingerprint = f"{action_key}:{str(ai_response.get(action_key, ''))[:100]}"
-                completed_actions.add(
-                    f"{action_fingerprint} -> [FAILED: After {retry_limit} retries]"
-                )
+                if "gui_controller" not in executed_tools:
+                    completed_actions.add(
+                        f"{action_fingerprint} -> [FAILED: After {retry_limit} retries]"
+                    )
                 observation = f"Observation: Tool failed after {retry_limit} retries. Try a different approach."
 
             thought_str = mask_secrets_in_text(ai_response.get("thought", "Thinking..."))
@@ -1586,6 +1693,11 @@ If the <Mission> is fully complete, call 'complete_task'.
             )
             optimized_obs = optimize_observation(observation, max_chars=10000)
 
+            if "gui_controller" in executed_tools and (
+                "Detected Elements (" in optimized_obs or "DETECTED ELEMENTS:" in optimized_obs
+            ):
+                scratchpad = _compress_stale_gui_observations(scratchpad)
+
             scratchpad += f"""
 <Step number="{step+1}">
   <Thought>{thought_str}</Thought>
@@ -1595,7 +1707,10 @@ If the <Mission> is fully complete, call 'complete_task'.
 """
 
             step += 1
-            time.sleep(1.0)
+            if "gui_controller" in executed_tools and not step_failed:
+                time.sleep(0.05)
+            else:
+                time.sleep(0.5)
 
         except Exception as e:
             had_system_failure = True
