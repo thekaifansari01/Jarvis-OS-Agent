@@ -347,7 +347,7 @@ def _extract_error_summary(obs: object, max_len: int = 140) -> str:
 
 
 _GUI_ELEMENTS_BLOCK_RE = re.compile(
-    r"(Detected Elements \(\d+[^\n]*\):|DETECTED ELEMENTS:)\n.*?(?=\n\[[A-Za-z0-9_]+ Result\]:|\n</Result>)",
+    r"(Detected Elements \(\d+[^\n]*\):|DETECTED ELEMENTS:)\n.*?(?=\n\[[A-Za-z0-9_]+ Result\]:|\s*</Result>)",
     re.DOTALL,
 )
 
