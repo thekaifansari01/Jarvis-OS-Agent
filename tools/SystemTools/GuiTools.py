@@ -992,7 +992,33 @@ def _extract_uia_states(ctrl, role):
     return states
 
 
+_UIA_COM_LOCK = threading.RLock()
+
+
 def _detect_uia_elements(
+    screen_size,
+    scope_rect=None,
+    include_taskbar=True,
+    is_browser=False,
+    time_budget_s=None,
+    max_elements=None,
+    max_depth_override=None,
+    target_hwnd=None,
+):
+    with _UIA_COM_LOCK:
+        return _detect_uia_elements_impl(
+            screen_size,
+            scope_rect=scope_rect,
+            include_taskbar=include_taskbar,
+            is_browser=is_browser,
+            time_budget_s=time_budget_s,
+            max_elements=max_elements,
+            max_depth_override=max_depth_override,
+            target_hwnd=target_hwnd,
+        )
+
+
+def _detect_uia_elements_impl(
     screen_size,
     scope_rect=None,
     include_taskbar=True,
@@ -2368,6 +2394,51 @@ def _suppress_fast_guard():
             _FAST_SUPPRESS_GUARD = False
 
 
+_TERMINAL_WINDOW_CLASSES = {
+    "ConsoleWindowClass",
+    "CASCADIA_HOSTING_WINDOW_CLASS",
+}
+
+
+def _is_jarvis_or_terminal_window(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    title = _get_hwnd_title(hwnd)
+    if _is_jarvis_overlay_title(title):
+        return True
+    cls_name = _get_hwnd_class(hwnd)
+    if cls_name in _TERMINAL_WINDOW_CLASSES:
+        return True
+    if title.strip().lower() in ("jarvis", "jarvis-os-agent"):
+        return True
+    return False
+
+
+def get_open_windows_hint(limit: int = 6) -> str:
+    try:
+        windows = _list_visible_windows()
+        names = []
+        seen = set()
+        for w in windows:
+            hwnd = int(w.get("hwnd") or 0)
+            if _is_jarvis_or_terminal_window(hwnd):
+                continue
+            title = str(w.get("title") or "").strip()[:48]
+            proc = str(w.get("process") or "").strip()
+            if not title:
+                continue
+            key = (title.lower(), proc.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            names.append(f'"{title}" ({proc})' if proc else f'"{title}"')
+            if len(names) >= limit:
+                break
+        return ", ".join(names)
+    except Exception:
+        return ""
+
+
 def capture_foreground_hwnd() -> int:
     if platform.system() != "Windows":
         return 0
@@ -2378,15 +2449,16 @@ def capture_foreground_hwnd() -> int:
             return 0
         if not user32.IsWindowVisible(wintypes.HWND(hwnd)) or _is_window_cloaked(hwnd):
             return 0
-        title = _get_hwnd_title(hwnd)
-        if _is_jarvis_overlay_title(title):
+        if _is_jarvis_or_terminal_window(hwnd):
+            return 0
+        if _get_hwnd_class(hwnd) in _SHELL_DESKTOP_CLASSES:
             return 0
         return hwnd
     except Exception:
         return 0
 
 
-def get_last_prewarmed_hwnd(max_age_s: float = 20.0) -> int:
+def get_last_prewarmed_hwnd(max_age_s: float = 90.0) -> int:
     with _FAST_LOCK:
         if _FAST_HOTKEY_TARGET_HWND and (time.monotonic() - _FAST_HOTKEY_TARGET_TS) <= max_age_s:
             return _FAST_HOTKEY_TARGET_HWND
@@ -2549,13 +2621,28 @@ def _build_fast_snapshot_sync(
         target_hwnd=fg_info.get("hwnd") or target_hwnd,
     )
 
-    if ocr_req == "on":
-        run_ocr = True
-    elif ocr_req == "off":
-        run_ocr = False
-    else:
-        run_ocr = len(uia_els) < 4
+    if len(uia_els) < 4 and ocr_req != "on":
+        time.sleep(0.16)
+        retry_img = _capture_rgb()
+        if retry_img is not None:
+            screenshot = retry_img
+            screen_size = screenshot.size
+        fg_info = _get_hwnd_window_info(target_hwnd, screen_size) if target_hwnd else _get_foreground_window_info(screen_size)
+        scope_label, crop_rect, include_taskbar = _resolve_capture_scope(scope, fg_info, screen_size)
+        proc_lower = str(fg_info.get("process") or "").strip().lower()
+        is_browser = proc_lower in _BROWSER_PROCESSES
+        uia_els = _detect_uia_elements(
+            screen_size,
+            crop_rect,
+            include_taskbar,
+            is_browser=is_browser,
+            time_budget_s=uia_budget,
+            max_elements=_FAST_MAX_ELEMENTS,
+            max_depth_override=16 if is_browser else 12,
+            target_hwnd=fg_info.get("hwnd") or target_hwnd,
+        )
 
+    run_ocr = (ocr_req == "on")
     text_els = []
     ocr_used = False
     if run_ocr:
@@ -2571,6 +2658,15 @@ def _build_fast_snapshot_sync(
     img_b64 = _encode_fast_jpeg(screenshot, elements) if encode_image else None
     elapsed_ms = int((time.perf_counter() - t_start) * 1000)
 
+    active_hwnd = int(fg_info.get("hwnd") or 0)
+    is_non_app_fg = (
+        not active_hwnd
+        or _is_jarvis_or_terminal_window(active_hwnd)
+        or fg_info.get("class_name") in _SHELL_DESKTOP_CLASSES
+        or len(elements) < 5
+    )
+    open_windows_hint = get_open_windows_hint(limit=6) if is_non_app_fg else ""
+
     logger.info(
         f"⚡ Fast GUI Snapshot ({'UIA+OCR' if ocr_used else 'UIA-fast'} | {elapsed_ms}ms): "
         f"{len(uia_els)} UIA + {len(text_els)} OCR = {len(elements)} elements | "
@@ -2579,7 +2675,7 @@ def _build_fast_snapshot_sync(
 
     snap = {
         "ts": time.monotonic(),
-        "hwnd": int(fg_info.get("hwnd") or 0),
+        "hwnd": active_hwnd,
         "fg_info": fg_info,
         "screen_size": screen_size,
         "scope_label": scope_label,
@@ -2587,6 +2683,7 @@ def _build_fast_snapshot_sync(
         "elements": elements,
         "header": header,
         "listing": listing,
+        "open_windows_hint": open_windows_hint,
         "img": screenshot,
         "img_b64": img_b64,
     }
@@ -2657,17 +2754,21 @@ def get_fast_snapshot(
             if age <= max_age_s:
                 cur_fg = capture_foreground_hwnd()
                 snap_hwnd = int(cand.get("hwnd") or 0)
-                hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=20.0)
+                hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
                 same_window = (
                     not cur_fg
                     or cur_fg == snap_hwnd
                     or (hotkey_hwnd and snap_hwnd == hotkey_hwnd)
                 )
-                if same_window:
+                if same_window and snap_hwnd and not _is_jarvis_or_terminal_window(snap_hwnd):
                     snap = cand
 
     if snap is None:
-        effective_hwnd = target_hwnd or get_last_prewarmed_hwnd(max_age_s=15.0) or 0
+        hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
+        effective_hwnd = target_hwnd or capture_foreground_hwnd() or hotkey_hwnd or 0
+        if effective_hwnd and not capture_foreground_hwnd():
+            if focus_hwnd_direct(effective_hwnd):
+                time.sleep(0.05)
         snap = _build_fast_snapshot_sync(
             target_hwnd=effective_hwnd or None,
             scope=scope,
@@ -3021,7 +3122,7 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
 
 
 def _ensure_fast_target_focus():
-    hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=20.0)
+    hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
     if not hotkey_hwnd:
         return
     cur_fg = _get_foreground_window_info()
@@ -3029,17 +3130,15 @@ def _ensure_fast_target_focus():
     if cur_hwnd == hotkey_hwnd:
         return
     cur_cls = str(cur_fg.get("class_name") or "")
-    cur_title = str(cur_fg.get("title") or "").lower()
     should_restore = (
         not cur_hwnd
         or cur_fg.get("is_overlay")
         or cur_cls in _SHELL_DESKTOP_CLASSES
-        or cur_cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS")
-        or "jarvis" in cur_title
+        or _is_jarvis_or_terminal_window(cur_hwnd)
     )
     if should_restore:
         if focus_hwnd_direct(hotkey_hwnd):
-            time.sleep(0.04)
+            time.sleep(0.05)
 
 
 def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
@@ -3066,6 +3165,7 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
         is_final = bool(gui_cmd.get("is_final", False))
         scope = str(gui_cmd.get("scope") or "auto").strip().lower()
         ocr_mode = str(gui_cmd.get("ocr") or "auto").strip().lower()
+        logger.info(f"⚡ fast_gui args | action={action} | is_final={is_final} | cmd={str(gui_cmd)[:220]}")
 
         if action in ("re_observe", "observe"):
             _ensure_fast_target_focus()

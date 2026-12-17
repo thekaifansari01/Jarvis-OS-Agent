@@ -24,6 +24,9 @@ from core.brain.config import (
     FAST_GUI_MAX_STEPS,
     FAST_GUI_VISION_MODE,
     FAST_PREWARM_ENABLED,
+    FALLBACK_API_KEY,
+    FALLBACK_BASE_URL,
+    FALLBACK_MODEL,
 )
 from core.ui.typing_status import update_typing_status, launch_popup, is_popup_running
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
@@ -32,9 +35,11 @@ from core.ui.terminalUi import terminal_ui
 USER_NAME = os.getenv("USER_NAME", "Sir")
 FAST_MODEL = FAST_BRAIN_MODEL
 
-_THINKING_OVERRIDE_UNSUPPORTED = False
-_FAST_VISION_SUPPORTED: Optional[bool] = None
 _STATE_LOCK = threading.Lock()
+_THINKING_UNSUPPORTED_KEYS = set()
+_VISION_UNSUPPORTED_KEYS = set()
+_PRIMARY_COOLDOWN_UNTIL = 0.0
+_PRIMARY_COOLDOWN_SECONDS = 60.0
 
 FAST_SEARCH_SUMMARY_PROMPT = (
     "You are Jarvis, an ultra-fast, sharp, witty AI assistant built by Kaif Ansari (Mindly). "
@@ -55,12 +60,41 @@ _SCREEN_NEED_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HALLUCINATED_ACTION_RE = re.compile(
+    r"\b(ho\s+gaya|kar\s+diya|kardiya|kar\s+di|maar\s+diya|de\s+diya|khol\s+diya|"
+    r"band\s+kar\s+diya|type\s+kar|click\s+kar|clicked|typed|pressed|scrolled|"
+    r"switched|opened|closed|submitted|done\s+bhai|done\s+sir)\b",
+    re.IGNORECASE,
+)
+
+_STALE_ELEMENTS_RE = re.compile(
+    r"(Detected Elements \(\d+[^\n]*\):)\n.*",
+    re.DOTALL,
+)
+
 fast_client = openai.OpenAI(
     api_key=FAST_BRAIN_API_KEY,
     base_url=FAST_BRAIN_ENDPOINT,
-    timeout=20.0,
-    max_retries=1,
+    timeout=15.0,
+    max_retries=0,
 ) if FAST_BRAIN_API_KEY else None
+
+_has_distinct_fallback = bool(
+    FALLBACK_API_KEY
+    and FALLBACK_BASE_URL
+    and FALLBACK_MODEL
+    and (
+        FALLBACK_BASE_URL.rstrip("/") != str(FAST_BRAIN_ENDPOINT or "").rstrip("/")
+        or FALLBACK_MODEL != FAST_BRAIN_MODEL
+    )
+)
+
+fallback_fast_client = openai.OpenAI(
+    api_key=FALLBACK_API_KEY,
+    base_url=FALLBACK_BASE_URL,
+    timeout=20.0,
+    max_retries=0,
+) if _has_distinct_fallback else None
 
 
 def make_result(response, **kwargs):
@@ -98,17 +132,46 @@ def build_fast_brain_context(memory_instance=None, ephemeral: dict = None, curre
     return f"[IDENTITY] User Name: {USER_NAME}\n[RUNTIME] Time: {now_str}"
 
 
-def _can_use_fast_vision() -> bool:
+def _active_provider_specs() -> List[Tuple[Any, str, str, bool]]:
+    specs: List[Tuple[Any, str, str, bool]] = []
+    now = time.monotonic()
+    with _STATE_LOCK:
+        primary_cool = now < _PRIMARY_COOLDOWN_UNTIL
+
+    if primary_cool and fallback_fast_client is not None:
+        specs.append((fallback_fast_client, FALLBACK_BASE_URL, FALLBACK_MODEL, False))
+        if fast_client is not None:
+            specs.append((fast_client, FAST_BRAIN_ENDPOINT, FAST_MODEL, True))
+    else:
+        if fast_client is not None:
+            specs.append((fast_client, FAST_BRAIN_ENDPOINT, FAST_MODEL, True))
+        if fallback_fast_client is not None:
+            specs.append((fallback_fast_client, FALLBACK_BASE_URL, FALLBACK_MODEL, False))
+    return specs
+
+
+def _mark_primary_cooldown(seconds: float = _PRIMARY_COOLDOWN_SECONDS) -> None:
+    global _PRIMARY_COOLDOWN_UNTIL
+    with _STATE_LOCK:
+        _PRIMARY_COOLDOWN_UNTIL = time.monotonic() + float(seconds)
+
+
+def _can_use_fast_vision(endpoint: Optional[str] = None, model: Optional[str] = None) -> bool:
     if FAST_GUI_VISION_MODE == "off":
         return False
+    ep = endpoint or FAST_BRAIN_ENDPOINT
+    md = model or FAST_MODEL
+    if endpoint is None and model is None:
+        specs = _active_provider_specs()
+        if specs:
+            ep, md = specs[0][1], specs[0][2]
     with _STATE_LOCK:
-        return _FAST_VISION_SUPPORTED is not False
+        return (str(ep), str(md)) not in _VISION_UNSUPPORTED_KEYS
 
 
-def _mark_fast_vision_unsupported() -> None:
-    global _FAST_VISION_SUPPORTED
+def _mark_fast_vision_unsupported(endpoint: str, model: str) -> None:
     with _STATE_LOCK:
-        _FAST_VISION_SUPPORTED = False
+        _VISION_UNSUPPORTED_KEYS.add((str(endpoint), str(model)))
 
 
 def _is_vision_error(err_msg: str) -> bool:
@@ -144,15 +207,37 @@ def _is_thinking_param_error(err_msg: str) -> bool:
     return any(m in low for m in markers)
 
 
-def _get_thinking_extra_body() -> Optional[dict]:
+def _is_failover_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    markers = (
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "quota",
+        "resource_exhausted",
+        "500",
+        "502",
+        "503",
+        "504",
+        "timed out",
+        "timeout",
+        "connection",
+        "overloaded",
+    )
+    return any(m in low for m in markers)
+
+
+def _get_thinking_extra_body(endpoint: str, model: str) -> Optional[dict]:
     if FAST_BRAIN_THINKING_ENABLED:
         return None
+    key = (str(endpoint), str(model))
     with _STATE_LOCK:
-        if _THINKING_OVERRIDE_UNSUPPORTED:
+        if key in _THINKING_UNSUPPORTED_KEYS:
             return None
 
-    endpoint_l = str(FAST_BRAIN_ENDPOINT or "").lower()
-    model_l = str(FAST_MODEL or "").lower()
+    endpoint_l = str(endpoint or "").lower()
+    model_l = str(model or "").lower()
 
     if "generativelanguage.googleapis.com" in endpoint_l:
         return {"google": {"thinking_config": {"thinking_budget": 0}}}
@@ -191,6 +276,35 @@ def _strip_images_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str
         else:
             cleaned.append(msg)
     return cleaned
+
+
+def _compress_stale_fast_tool_messages(messages: List[Dict[str, Any]]) -> None:
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "tool" and isinstance(content, str) and "Detected Elements (" in content:
+            msg["content"] = _STALE_ELEMENTS_RE.sub(
+                r"\1 [previous screen elements collapsed — use latest screen]",
+                content,
+            )
+        elif role == "user" and isinstance(content, list):
+            text_parts = [
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            merged = "\n".join(p for p in text_parts if p).strip()
+            if "[ACTIVE_SCREEN]" in merged or "[UPDATED_SCREEN]" in merged:
+                merged = _STALE_ELEMENTS_RE.sub(
+                    r"\1 [previous screen elements collapsed — use latest screen]",
+                    merged,
+                )
+                msg["content"] = merged
+        elif role == "user" and isinstance(content, str) and "[ACTIVE_SCREEN]" in content and "Detected Elements (" in content:
+            msg["content"] = _STALE_ELEMENTS_RE.sub(
+                r"\1 [previous screen elements collapsed — use latest screen]",
+                content,
+            )
 
 
 def _build_fast_brain_tools() -> list:
@@ -288,6 +402,7 @@ def _build_fast_brain_tools() -> list:
                     "description": (
                         "Execute fast 1-4 step UI actions on the active desktop/browser window. "
                         "Use element_id + expected_text directly from [ACTIVE_SCREEN]. "
+                        "If the target app is not focused, call focus_window first using [OPEN_WINDOWS]. "
                         "Set is_final=true whenever this single action or sequence finishes the user's goal so post-scan is skipped."
                     ),
                     "parameters": {
@@ -362,43 +477,59 @@ def _create_stream_with_fallbacks(
     temperature: float = 0.35,
     max_tokens: Optional[int] = None,
 ):
-    global _THINKING_OVERRIDE_UNSUPPORTED
+    specs = _active_provider_specs()
+    if not specs:
+        raise RuntimeError("No Fast Brain provider client configured.")
 
-    working_messages = messages
-    for _ in range(3):
-        req_kwargs: Dict[str, Any] = {
-            "model": FAST_MODEL,
-            "messages": working_messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        if max_tokens is not None:
-            req_kwargs["max_tokens"] = max_tokens
-        if tools is not None:
-            req_kwargs["tools"] = tools
-            req_kwargs["tool_choice"] = "auto"
-            req_kwargs["parallel_tool_calls"] = True
+    last_err = None
+    for client_obj, endpoint, model, is_primary in specs:
+        working_messages = messages
+        if not _can_use_fast_vision(endpoint, model) and any(isinstance(m.get("content"), list) for m in working_messages):
+            working_messages = _strip_images_from_messages(working_messages)
 
-        extra_body = _get_thinking_extra_body()
-        if extra_body:
-            req_kwargs["extra_body"] = extra_body
+        for _ in range(3):
+            req_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": working_messages,
+                "temperature": temperature,
+                "stream": True,
+            }
+            if max_tokens is not None:
+                req_kwargs["max_tokens"] = max_tokens
+            if tools is not None:
+                req_kwargs["tools"] = tools
+                req_kwargs["tool_choice"] = "auto"
+                req_kwargs["parallel_tool_calls"] = True
 
-        try:
-            return fast_client.chat.completions.create(**req_kwargs)
-        except Exception as e:
-            err_str = str(e)
-            if extra_body and _is_thinking_param_error(err_str):
-                with _STATE_LOCK:
-                    _THINKING_OVERRIDE_UNSUPPORTED = True
-                logger.info("Fast Brain provider ignored thinking override — retrying cleanly.")
-                continue
-            if _is_vision_error(err_str) and any(isinstance(m.get("content"), list) for m in working_messages):
-                _mark_fast_vision_unsupported()
-                working_messages = _strip_images_from_messages(working_messages)
-                logger.info("Fast Brain model is text-only — switched Fast GUI to UIA+OCR text mode.")
-                continue
-            raise
+            extra_body = _get_thinking_extra_body(endpoint, model)
+            if extra_body:
+                req_kwargs["extra_body"] = extra_body
 
+            try:
+                return client_obj.chat.completions.create(**req_kwargs)
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if extra_body and _is_thinking_param_error(err_str):
+                    with _STATE_LOCK:
+                        _THINKING_UNSUPPORTED_KEYS.add((str(endpoint), str(model)))
+                    logger.info(f"Fast Brain ({model}) ignored thinking override — retrying cleanly.")
+                    continue
+                if _is_vision_error(err_str) and any(isinstance(m.get("content"), list) for m in working_messages):
+                    _mark_fast_vision_unsupported(endpoint, model)
+                    working_messages = _strip_images_from_messages(working_messages)
+                    logger.info(f"Fast Brain ({model}) is text-only — switched Fast GUI to text mode.")
+                    continue
+                if is_primary and fallback_fast_client is not None and _is_failover_error(err_str):
+                    _mark_primary_cooldown(_PRIMARY_COOLDOWN_SECONDS)
+                    logger.warning(
+                        f"⚡ Fast Brain primary ({model}) hit {err_str[:90]} — instant failover to {FALLBACK_MODEL} (60s cooldown)."
+                    )
+                    break
+                raise
+
+    if last_err is not None:
+        raise last_err
     raise RuntimeError("Fast Brain stream creation exhausted fallbacks.")
 
 
@@ -406,12 +537,28 @@ def _stream_completion(
     completion,
     is_remote_silent: bool = False,
     allow_live_popup: bool = True,
-) -> Tuple[str, Dict[int, Dict[str, str]]]:
+    check_abort: bool = False,
+) -> Tuple[str, Dict[int, Dict[str, str]], bool]:
     buffer = ""
     tool_calls_map: Dict[int, Dict[str, str]] = {}
     last_ui_update = time.time()
+    aborted = False
+
+    if check_abort:
+        from tools.SystemTools.GuiTools import is_fast_gui_aborted
+    else:
+        is_fast_gui_aborted = None
 
     for chunk in completion:
+        if is_fast_gui_aborted is not None and is_fast_gui_aborted():
+            aborted = True
+            try:
+                if hasattr(completion, "close"):
+                    completion.close()
+            except Exception:
+                pass
+            break
+
         if not chunk.choices:
             continue
 
@@ -438,7 +585,7 @@ def _stream_completion(
                     if tc.function.arguments:
                         tool_calls_map[idx]["arguments"] += tc.function.arguments
 
-    return buffer, tool_calls_map
+    return buffer, tool_calls_map, aborted
 
 
 def _merge_unique_list(target: list, additions: list) -> None:
@@ -860,7 +1007,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         clear_telegram_context()
         return make_result(decline_msg, priority="high", agent_executed=True)
 
-    if not fast_client:
+    if not fast_client and not fallback_fast_client:
         logger.error(
             "❌ Fast Brain client not initialized. Check FAST_BRAIN_API_KEY.",
             extra={"ui_shown": True},
@@ -919,10 +1066,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     el_count = len(snap.get("elements") or [])
                     if not want_init_img and _can_use_fast_vision() and el_count < 4:
                         snap = get_fast_snapshot(max_age_s=6.0, include_image=True, force_refresh=False)
-                    initial_screen_block = (
-                        f"[ACTIVE_SCREEN]\n{snap['header']}\n"
-                        f"Detected Elements ({len(snap.get('elements') or [])}):\n{snap['listing']}"
-                    )
+                    screen_lines = [
+                        "[ACTIVE_SCREEN]",
+                        snap["header"],
+                        f"Detected Elements ({len(snap.get('elements') or [])}):",
+                        snap["listing"],
+                    ]
+                    if snap.get("open_windows_hint"):
+                        screen_lines.append(f"[OPEN_WINDOWS] {snap['open_windows_hint']}")
+                    initial_screen_block = "\n".join(screen_lines)
                     if _can_use_fast_vision() and snap.get("img_b64"):
                         initial_screen_img_b64 = snap["img_b64"]
             except Exception as snap_err:
@@ -957,27 +1109,42 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             launch_popup()
             update_typing_status("typing", "...")
 
+        active_specs = _active_provider_specs()
+        active_model_name = active_specs[0][2] if active_specs else FAST_MODEL
         logger.info(
-            f"📤 Sending to Fast Brain | model={FAST_MODEL} | history_turns={len(recent_messages)} | "
+            f"📤 Sending to Fast Brain | model={active_model_name} | history_turns={len(recent_messages)} | "
             f"gui_ctx={bool(initial_screen_block)} | img={bool(initial_screen_img_b64)} | proactive_reveal={is_proactive_reveal}"
         )
 
         max_reflex_steps = 1 if is_proactive_reveal else FAST_GUI_MAX_STEPS
         handoff_steps: List[str] = []
         final_response_text = ""
+        executed_any_tool = False
+        hallucination_retried = False
 
         for step_idx in range(1, max_reflex_steps + 1):
+            if guard_started:
+                from tools.SystemTools.GuiTools import is_fast_gui_aborted
+                if is_fast_gui_aborted():
+                    final_response_text = "[calm] Theek hai bhai, rok diya."
+                    break
+
             completion = _create_stream_with_fallbacks(
                 messages=messages,
                 tools=tools,
                 temperature=0.2 if is_proactive_reveal else 0.35,
             )
 
-            final_text, tool_calls_map = _stream_completion(
+            final_text, tool_calls_map, stream_aborted = _stream_completion(
                 completion,
                 is_remote_silent=is_remote_silent,
                 allow_live_popup=allow_live_popup,
+                check_abort=guard_started,
             )
+
+            if stream_aborted:
+                final_response_text = "[calm] Theek hai bhai, rok diya."
+                break
 
             has_tool_calls = bool(tool_calls_map)
             logger.info(
@@ -985,7 +1152,30 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             )
 
             if not has_tool_calls:
-                final_response_text = final_text.strip() or "[calm] Done bhai."
+                stripped_reply = final_text.strip()
+                if (
+                    is_gui_likely
+                    and not executed_any_tool
+                    and not hallucination_retried
+                    and step_idx < max_reflex_steps
+                    and stripped_reply
+                    and _HALLUCINATED_ACTION_RE.search(stripped_reply)
+                ):
+                    hallucination_retried = True
+                    logger.warning("⚠️ Fast Brain claimed GUI completion with 0 tool calls — running corrective turn.")
+                    messages.append({"role": "assistant", "content": stripped_reply})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling fast_gui. "
+                            "NOTHING was executed on the computer! You MUST invoke fast_gui now (call focus_window first "
+                            "if the target app is in [OPEN_WINDOWS], or click_by_id/type if visible), OR call "
+                            "escalate_to_agentic, OR honestly tell the user the target is not visible on screen."
+                        ),
+                    })
+                    continue
+
+                final_response_text = stripped_reply or "[calm] Done bhai."
                 break
 
             ordered_calls = [tool_calls_map[idx] for idx in sorted(tool_calls_map.keys())]
@@ -1050,6 +1240,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 logger.info(f"🛠️ Fast Brain executing [{idx}/{len(execution_order)}]: {tool_name}")
 
                 if tool_name == "system_controller":
+                    executed_any_tool = True
                     agent_reply, obs_text, sys_is_final = _execute_system_controller_live(
                         tool_args_str,
                         result,
@@ -1072,6 +1263,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         needs_next_turn = True
 
                 elif tool_name == "quick_web_search":
+                    executed_any_tool = True
                     prefix = "\n\n".join(response_parts)
                     search_response = _handle_quick_web_search(
                         tool_args_str=tool_args_str,
@@ -1092,6 +1284,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         response_parts.append(search_response)
 
                 elif tool_name == "fast_gui" and FAST_GUI_ENABLED:
+                    executed_any_tool = True
                     if opened_app_this_turn:
                         time.sleep(0.65)
                         opened_app_this_turn = False
@@ -1214,6 +1407,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     final_response_text = final_text.strip() or "[cheerful] Done bhai."
                 break
 
+            _compress_stale_fast_tool_messages(messages)
             messages.extend(tool_result_messages)
 
             if latest_image_b64 and _can_use_fast_vision():

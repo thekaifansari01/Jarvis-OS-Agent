@@ -52,7 +52,7 @@ def _decode_command_from_stdout(stdout):
     return ""
 
 
-def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_sec: int = _POPUP_TIMEOUT_SECONDS) -> str:
+def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_sec: int = _POPUP_TIMEOUT_SECONDS, prev_hwnd: int = 0) -> str:
     global _active_popup_proc
 
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -85,6 +85,11 @@ def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_
         child_env["JARVIS_ASK_PLACEHOLDER"] = placeholder
     else:
         child_env.pop("JARVIS_ASK_PLACEHOLDER", None)
+
+    if prev_hwnd:
+        child_env["JARVIS_PREV_HWND"] = str(int(prev_hwnd))
+    else:
+        child_env.pop("JARVIS_PREV_HWND", None)
 
     popup_proc = subprocess.Popen(
         [sys.executable, popup_script],
@@ -165,12 +170,13 @@ def run_popup_task(executor: ThreadPoolExecutor, memory: ContextMemory):
             return
         _is_popup_open = True
 
+    prev_hwnd = 0
     try:
         try:
+            from tools.SystemTools.GuiTools import capture_foreground_hwnd, prewarm_fast_snapshot
+            prev_hwnd = capture_foreground_hwnd()
             from core.brain.config import FAST_PREWARM_ENABLED
-            if FAST_PREWARM_ENABLED and not is_jarvis_busy():
-                from tools.SystemTools.GuiTools import capture_foreground_hwnd, prewarm_fast_snapshot
-                prev_hwnd = capture_foreground_hwnd()
+            if FAST_PREWARM_ENABLED and not is_jarvis_busy() and prev_hwnd:
                 prewarm_fast_snapshot(
                     target_hwnd=prev_hwnd,
                     capture_frame_sync=True,
@@ -179,13 +185,20 @@ def run_popup_task(executor: ThreadPoolExecutor, memory: ContextMemory):
         except Exception as pre_err:
             logging.debug("Hotkey GUI prewarm skipped: %s", pre_err)
 
-        cmd = _spawn_and_capture_popup(question="", placeholder="")
+        cmd = _spawn_and_capture_popup(question="", placeholder="", prev_hwnd=prev_hwnd)
 
         logging.info("InputPopup returned command length: %d chars", len(cmd))
 
         if not cmd:
             logging.warning("No command captured from popup.")
             return
+
+        if prev_hwnd:
+            try:
+                from tools.SystemTools.GuiTools import focus_hwnd_direct
+                focus_hwnd_direct(prev_hwnd)
+            except Exception:
+                pass
 
         try:
             hide_stt_popup()

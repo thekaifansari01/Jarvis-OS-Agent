@@ -435,18 +435,22 @@ class InputPopup(QDialog):
     GLOW_PHASE_STEP = 0.045
     ENTRY_FADE_MS = 260
     ENTRY_SLIDE_MS = 340
-    EXIT_FADE_MS = 240
-    EXIT_SLIDE_MS = 280
+    EXIT_FADE_MS = 70
+    EXIT_SLIDE_MS = 80
     RESIZE_MS = 300
     PULSE_PERIOD_MS = 1200
     FOCUS_DELAY_MS = 110
 
-    def __init__(self, question_text="", placeholder_text="", parent=None):
+    def __init__(self, question_text="", placeholder_text="", prev_hwnd=0, parent=None):
         super().__init__(parent)
 
         self.ask_question = (question_text or "").strip()
         self.ask_placeholder = (placeholder_text or "").strip()
         self.is_ask_mode = bool(self.ask_question)
+        try:
+            self.prev_hwnd = int(prev_hwnd or 0)
+        except (ValueError, TypeError):
+            self.prev_hwnd = 0
 
         self.isClosing = False
         self.isTypingMode = False
@@ -1047,10 +1051,23 @@ class InputPopup(QDialog):
         )
         self.outAnimGroup.start()
 
+    def _restore_prev_window(self):
+        if platform.system() != "Windows" or not self.prev_hwnd:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = int(self.prev_hwnd)
+            if user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd):
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
     def acceptDialog(self):
+        self._restore_prev_window()
         self.accept()
 
     def rejectDialog(self):
+        self._restore_prev_window()
         self.reject()
 
     def getCommandText(self):
@@ -1062,9 +1079,11 @@ if __name__ == "__main__":
         app = QApplication(sys.argv)
         question_env = os.environ.get("JARVIS_ASK_QUESTION", "").strip()
         placeholder_env = os.environ.get("JARVIS_ASK_PLACEHOLDER", "").strip()
+        prev_hwnd_env = os.environ.get("JARVIS_PREV_HWND", "0").strip()
         popup = InputPopup(
             question_text=question_env,
-            placeholder_text=placeholder_env
+            placeholder_text=placeholder_env,
+            prev_hwnd=prev_hwnd_env
         )
         popup.exec_()
         command = popup.getCommandText()

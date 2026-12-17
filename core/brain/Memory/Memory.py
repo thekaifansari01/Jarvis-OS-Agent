@@ -180,15 +180,24 @@ class ContextMemory:
             return True
 
         command_verb_pattern = re.compile(
-            r"\b(open|kholo|close|band|play|chalao|bajao|send|bhej\w*|write|likho|run|execute|search|find|check|screenshot|volume|brightness|lock|sleep|mute|unmute)\b",
+            r"\b(open|kholo|khol|close|band|play|chalao|bajao|send|bhej\w*|write|likho|likh|"
+            r"run|execute|search|find|check|screenshot|volume|brightness|lock|sleep|mute|unmute|"
+            r"click|type|enter|scroll|press|hotkey|focus|switch|tab|tabs|kro|karo|kardo|maar|daba|dabao|again|dobara|dubara)\b",
             re.IGNORECASE,
         )
 
-        if has_self_ref:
-            return False
+        explicit_self_pattern = re.compile(
+            r"\b(mera|meri|mere|mujhe|mujhko|my|me|myself|hu|hun|hoon|i\s+am|i'?m)\b",
+            re.IGNORECASE,
+        )
 
         if command_verb_pattern.search(cleaned):
+            if self._is_force_include(message) or explicit_self_pattern.search(cleaned):
+                return False
             return True
+
+        if has_self_ref:
+            return False
 
         if self._QUESTION_STARTERS.search(cleaned):
             return True

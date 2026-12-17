@@ -45,6 +45,7 @@ is_speaking = False
 _tts_limit_reached = False
 _sarvam_cooldown_until = 0.0
 _sarvam_consecutive_failures = 0
+_edge_cooldown_until = 0.0
 _speech_gen_id = 0
 _active_cancel_event = None
 _active_queue = None
@@ -64,6 +65,7 @@ TTS_QUOTA_STATE_FILE = "Data/tts_quota_state.json"
 
 _SARVAM_COOLDOWN_SECONDS = 900.0
 _SARVAM_TRANSIENT_COOLDOWN_SECONDS = 120.0
+_EDGE_COOLDOWN_SECONDS = 900.0
 _EDGE_STREAM_TIMEOUT = 7.5
 _MAX_CACHE_ITEMS = 32
 _MAX_CACHE_TEXT_LEN = 75
@@ -227,6 +229,27 @@ def _is_sarvam_available() -> bool:
             if time.time() >= _sarvam_cooldown_until:
                 _tts_limit_reached = False
                 _sarvam_cooldown_until = 0.0
+                return True
+            return False
+        return True
+
+
+def _set_edge_cooldown(duration_seconds: float):
+    global _edge_cooldown_until
+    with _state_lock:
+        until = time.time() + float(duration_seconds)
+        if until > _edge_cooldown_until:
+            _edge_cooldown_until = until
+
+
+def _is_edge_available() -> bool:
+    global _edge_cooldown_until
+    if not EDGE_TTS_AVAILABLE:
+        return False
+    with _state_lock:
+        if _edge_cooldown_until > 0.0:
+            if time.time() >= _edge_cooldown_until:
+                _edge_cooldown_until = 0.0
                 return True
             return False
         return True
@@ -868,8 +891,8 @@ def _producer_thread(
 
             if (
                 not audio_data
-                and EDGE_TTS_AVAILABLE
                 and not edge_blocked_in_session
+                and _is_edge_available()
                 and not _is_canceled(gen_id, cancel_event)
             ):
                 try:
@@ -880,6 +903,7 @@ def _producer_thread(
                     )
                     if saw_403:
                         edge_blocked_in_session = True
+                        _set_edge_cooldown(_EDGE_COOLDOWN_SECONDS)
                     if audio_data:
                         edge_count += 1
                 except Exception as e:
