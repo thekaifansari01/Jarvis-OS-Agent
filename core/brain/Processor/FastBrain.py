@@ -132,15 +132,52 @@ def build_fast_brain_context(memory_instance=None, ephemeral: dict = None, curre
     return f"[IDENTITY] User Name: {USER_NAME}\n[RUNTIME] Time: {now_str}"
 
 
-def _active_provider_specs() -> List[Tuple[Any, str, str, bool]]:
+_TOOL_NAME_ALIASES = {
+    "fastgui": "fast_gui",
+    "fast_gui_controller": "fast_gui",
+    "guicontroller": "fast_gui",
+    "gui_controller": "fast_gui",
+    "systemcontroller": "system_controller",
+    "quickwebsearch": "quick_web_search",
+    "escalatetoagentic": "escalate_to_agentic",
+}
+
+
+def _normalize_fast_tool_name(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    compact = re.sub(r"[\s\-]+", "", raw).lower()
+    if compact in _TOOL_NAME_ALIASES:
+        return _TOOL_NAME_ALIASES[compact]
+    no_underscore = compact.replace("_", "")
+    if no_underscore in _TOOL_NAME_ALIASES:
+        return _TOOL_NAME_ALIASES[no_underscore]
+    return raw
+
+
+def _is_tool_validation_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    markers = (
+        "tool call validation failed",
+        "was not in request.tools",
+        "failed to call a function",
+        "tool_use_failed",
+        "invalid function",
+        "unknown tool",
+    )
+    return any(m in low for m in markers)
+
+
+def _active_provider_specs(force_fallback: bool = False) -> List[Tuple[Any, str, str, bool]]:
     specs: List[Tuple[Any, str, str, bool]] = []
     now = time.monotonic()
     with _STATE_LOCK:
         primary_cool = now < _PRIMARY_COOLDOWN_UNTIL
 
-    if primary_cool and fallback_fast_client is not None:
+    if (force_fallback or primary_cool) and fallback_fast_client is not None:
         specs.append((fallback_fast_client, FALLBACK_BASE_URL, FALLBACK_MODEL, False))
-        if fast_client is not None:
+        if fast_client is not None and not force_fallback:
             specs.append((fast_client, FAST_BRAIN_ENDPOINT, FAST_MODEL, True))
     else:
         if fast_client is not None:
@@ -476,8 +513,9 @@ def _create_stream_with_fallbacks(
     tools: Optional[list] = None,
     temperature: float = 0.35,
     max_tokens: Optional[int] = None,
+    force_fallback: bool = False,
 ):
-    specs = _active_provider_specs()
+    specs = _active_provider_specs(force_fallback=force_fallback)
     if not specs:
         raise RuntimeError("No Fast Brain provider client configured.")
 
@@ -1129,18 +1167,51 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     final_response_text = "[calm] Theek hai bhai, rok diya."
                     break
 
-            completion = _create_stream_with_fallbacks(
-                messages=messages,
-                tools=tools,
-                temperature=0.2 if is_proactive_reveal else 0.35,
-            )
+            final_text = ""
+            tool_calls_map = {}
+            stream_aborted = False
+            attempt_messages = messages
+            use_fallback_next = False
 
-            final_text, tool_calls_map, stream_aborted = _stream_completion(
-                completion,
-                is_remote_silent=is_remote_silent,
-                allow_live_popup=allow_live_popup,
-                check_abort=guard_started,
-            )
+            for stream_attempt in range(2):
+                try:
+                    completion = _create_stream_with_fallbacks(
+                        messages=attempt_messages,
+                        tools=tools,
+                        temperature=0.2 if is_proactive_reveal else (0.15 if stream_attempt > 0 else 0.35),
+                        force_fallback=use_fallback_next,
+                    )
+
+                    final_text, tool_calls_map, stream_aborted = _stream_completion(
+                        completion,
+                        is_remote_silent=is_remote_silent,
+                        allow_live_popup=allow_live_popup,
+                        check_abort=guard_started,
+                    )
+                    break
+                except Exception as stream_err:
+                    err_str = str(stream_err)
+                    if stream_attempt == 0 and _is_tool_validation_error(err_str):
+                        logger.warning(f"⚠️ Fast Brain tool validation error ({err_str[:140]}) — retrying with exact tool names.")
+                        attempt_messages = list(messages) + [{
+                            "role": "user",
+                            "content": (
+                                "[SYSTEM] Your previous tool call was rejected because of a misspelled tool name or invalid schema. "
+                                "Use ONLY these exact snake_case tool names: fast_gui, system_controller, quick_web_search, escalate_to_agentic. "
+                                "NEVER camelCase them (use fast_gui, NOT fastGui). Retry the tool call now."
+                            ),
+                        }]
+                        continue
+                    if stream_attempt == 0 and fallback_fast_client is not None and _is_failover_error(err_str):
+                        _mark_primary_cooldown(_PRIMARY_COOLDOWN_SECONDS)
+                        use_fallback_next = True
+                        logger.warning(f"⚡ Fast Brain mid-stream error ({err_str[:120]}) — retrying on {FALLBACK_MODEL}.")
+                        continue
+                    raise
+
+            for tc in tool_calls_map.values():
+                if tc.get("name"):
+                    tc["name"] = _normalize_fast_tool_name(tc["name"])
 
             if stream_aborted:
                 final_response_text = "[calm] Theek hai bhai, rok diya."
