@@ -72,19 +72,12 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
         terminal_ui.show_user_command(raw, source=display_source)
 
         try:
-            memory.add_message("USER", raw)
+            try:
+                memory.add_message("USER", raw, defer_force_verify=True)
+            except TypeError:
+                memory.add_message("USER", raw)
         except Exception as exc:
             logging.error("Memory add USER failed: %s", exc, exc_info=True)
-
-        extraction_warning = None
-        if hasattr(memory, "ephemeral") and memory.ephemeral.get("extraction_failed"):
-            extraction_warning = memory.ephemeral.pop("extraction_failed", None)
-            if extraction_warning:
-                logging.warning(
-                    "Extraction failed for USER message: '%s'",
-                    str(extraction_warning)[:80],
-                    extra={"ui_shown": True},
-                )
 
         result = process_command(raw, memory_instance=memory)
 
@@ -111,7 +104,21 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
         if "response" not in result:
             result["response"] = "Action executed."
 
+        extraction_warning = None
+        if hasattr(memory, "consume_deferred_extraction_warning"):
+            try:
+                extraction_warning = memory.consume_deferred_extraction_warning(timeout=1.5)
+            except Exception as exc:
+                logging.debug("Deferred extraction check failed: %s", exc)
+        elif hasattr(memory, "ephemeral") and memory.ephemeral.get("extraction_failed"):
+            extraction_warning = memory.ephemeral.pop("extraction_failed", None)
+
         if extraction_warning:
+            logging.warning(
+                "Extraction failed for USER message: '%s'",
+                str(extraction_warning)[:80],
+                extra={"ui_shown": True},
+            )
             base_response = str(result.get("response", "")).strip()
             warning_text = (
                 f" [sad] Sir, maine aapka message yaad rakhne ki koshish ki lekin save nahi ho payi. "

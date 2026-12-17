@@ -166,6 +166,19 @@ def run_popup_task(executor: ThreadPoolExecutor, memory: ContextMemory):
         _is_popup_open = True
 
     try:
+        try:
+            from core.brain.config import FAST_PREWARM_ENABLED
+            if FAST_PREWARM_ENABLED and not is_jarvis_busy():
+                from tools.SystemTools.GuiTools import capture_foreground_hwnd, prewarm_fast_snapshot
+                prev_hwnd = capture_foreground_hwnd()
+                prewarm_fast_snapshot(
+                    target_hwnd=prev_hwnd,
+                    capture_frame_sync=True,
+                    async_run=True,
+                )
+        except Exception as pre_err:
+            logging.debug("Hotkey GUI prewarm skipped: %s", pre_err)
+
         cmd = _spawn_and_capture_popup(question="", placeholder="")
 
         logging.info("InputPopup returned command length: %d chars", len(cmd))

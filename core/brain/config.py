@@ -57,9 +57,16 @@ FALLBACK_THINKING_ENABLED = _env_bool("FALLBACK_THINKING_ENABLED", True)
 GEMINI_EMBEDDING_MODEL = _env("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
 
 
-FAST_BRAIN_API_KEY  = _env("FAST_BRAIN_API_KEY")
-FAST_BRAIN_MODEL    = _env("FAST_BRAIN_MODEL", "gpt-4o-mini")
-FAST_BRAIN_ENDPOINT = _env("FAST_BRAIN_ENDPOINT", "https://api.openai.com/v1")
+FAST_BRAIN_API_KEY          = _env("FAST_BRAIN_API_KEY")
+FAST_BRAIN_MODEL            = _env("FAST_BRAIN_MODEL", "gpt-4o-mini")
+FAST_BRAIN_ENDPOINT         = _env("FAST_BRAIN_ENDPOINT", "https://api.openai.com/v1")
+FAST_BRAIN_THINKING_ENABLED = _env_bool("FAST_BRAIN_THINKING_ENABLED", False)
+FAST_GUI_ENABLED            = _env_bool("FAST_GUI_ENABLED", True)
+FAST_GUI_MAX_STEPS          = max(1, min(6, _env_int("FAST_GUI_MAX_STEPS", 4)))
+_raw_fast_gui_vision_mode   = _env("FAST_GUI_VISION_MODE", "auto").lower()
+FAST_GUI_VISION_MODE        = _raw_fast_gui_vision_mode if _raw_fast_gui_vision_mode in ("auto", "on", "off") else "auto"
+FAST_LOCAL_REFLEX_ENABLED   = _env_bool("FAST_LOCAL_REFLEX_ENABLED", True)
+FAST_PREWARM_ENABLED        = _env_bool("FAST_PREWARM_ENABLED", True)
 
 
 ROUTER_API_KEY  = _env("ROUTER_API_KEY")
@@ -113,8 +120,6 @@ DEEP_RESEARCH_TIMEOUT    = _env_int("DEEP_RESEARCH_TIMEOUT", 420)
 EMAIL_SUMMARY_MAX_TOKENS = _env_int("EMAIL_SUMMARY_MAX_TOKENS", 40)
 _raw_gui_vision_mode     = _env("GUI_VISION_MODE", "auto").lower()
 GUI_VISION_MODE          = _raw_gui_vision_mode if _raw_gui_vision_mode in ("auto", "on", "off") else "auto"
-_raw_gui_vision_mode     = _env("GUI_VISION_MODE", "auto").lower()
-GUI_VISION_MODE          = _raw_gui_vision_mode if _raw_gui_vision_mode in ("auto", "on", "off") else "auto"
 
 
 CONFIG = {
@@ -156,6 +161,8 @@ __all__ = [
     "FALLBACK_API_KEY", "FALLBACK_BASE_URL", "FALLBACK_MODEL", "FALLBACK_THINKING_ENABLED",
     "GEMINI_EMBEDDING_MODEL",
     "FAST_BRAIN_API_KEY", "FAST_BRAIN_MODEL", "FAST_BRAIN_ENDPOINT",
+    "FAST_BRAIN_THINKING_ENABLED", "FAST_GUI_ENABLED", "FAST_GUI_MAX_STEPS",
+    "FAST_GUI_VISION_MODE", "FAST_LOCAL_REFLEX_ENABLED", "FAST_PREWARM_ENABLED",
     "ROUTER_API_KEY", "ROUTER_MODEL", "ROUTER_ENDPOINT",
     "IMAGE_GEN_API_KEY", "IMAGE_GEN_MODEL", "IMAGE_GEN_ENDPOINT",
     "FLUX_IMAGE_MODEL", "AI_HORDE_IMAGE_MODEL",

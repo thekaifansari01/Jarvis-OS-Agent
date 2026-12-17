@@ -35,6 +35,8 @@ _file_lock = threading.Lock()
 _speak_lock = threading.Lock()
 _cache_lock = threading.Lock()
 _watcher_lock = threading.Lock()
+_http_session_lock = threading.Lock()
+_shared_http_session = None
 
 _audio_output_available = False
 _sound_supports_mp3 = True
@@ -246,11 +248,30 @@ def _next_sentence_id() -> int:
 
 def _create_http_session() -> requests.Session:
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
+    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     session.headers.update({"Connection": "keep-alive", "Content-Type": "application/json"})
     return session
+
+
+def _get_shared_http_session() -> requests.Session:
+    global _shared_http_session
+    with _http_session_lock:
+        if _shared_http_session is None:
+            _shared_http_session = _create_http_session()
+        return _shared_http_session
+
+
+def _close_shared_http_session():
+    global _shared_http_session
+    with _http_session_lock:
+        if _shared_http_session is not None:
+            try:
+                _shared_http_session.close()
+            except Exception:
+                pass
+            _shared_http_session = None
 
 
 def _get_cached_audio(engine_name: str, text_chunk: str):
@@ -718,7 +739,7 @@ def _producer_thread(
     sarvam_failed_in_session = False
     sarvam_timeouts_in_session = 0
     edge_blocked_in_session = False
-    http_session = _create_http_session()
+    http_session = _get_shared_http_session()
 
     try:
         for raw_sentence in sentences:
@@ -893,10 +914,6 @@ def _producer_thread(
         producer_done.set()
         try:
             utterance_queue.put_nowait((gen_id, None, "", None))
-        except Exception:
-            pass
-        try:
-            http_session.close()
         except Exception:
             pass
         if edge_loop is not None:
@@ -1260,6 +1277,7 @@ def cleanup_temp():
     global _tts_command_watcher_running, _audio_output_available
     _tts_command_watcher_running = False
     stop_speaking()
+    _close_shared_http_session()
     with _mixer_lock:
         if _audio_output_available or pygame.mixer.get_init() is not None:
             try:
@@ -1267,7 +1285,6 @@ def cleanup_temp():
             except Exception:
                 pass
         _audio_output_available = False
-
 
 if _ensure_mixer_ready():
     logger.info("Audio output enabled")

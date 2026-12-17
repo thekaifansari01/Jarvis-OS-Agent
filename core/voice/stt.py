@@ -1581,8 +1581,16 @@ class UnifiedVoiceAssistant:
                                 self._vosk_silence_frames = 15
                                 self._vosk_partial_matched = False
 
-                    if triggered:
-                        logger.info(f"🎯 Wake word detected | matched_text='{matched_text}'")
+                        if triggered:
+                            logger.info(f"🎯 Wake word detected | matched_text='{matched_text}'")
+
+                        try:
+                            from core.brain.config import FAST_PREWARM_ENABLED
+                            if FAST_PREWARM_ENABLED:
+                                from tools.SystemTools.GuiTools import prewarm_fast_snapshot
+                                prewarm_fast_snapshot(capture_frame_sync=False, async_run=True)
+                        except Exception:
+                            pass
 
                         try:
                             from core.voice import tts

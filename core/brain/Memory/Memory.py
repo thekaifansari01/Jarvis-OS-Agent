@@ -112,6 +112,9 @@ class ContextMemory:
         self._proactive_inbox_ttl = 1200
         self._proactive_inbox_max = 10
         self._summary_generation_lock = threading.Lock()
+        self._deferred_extract_lock = threading.Lock()
+        self._deferred_extract_state = None
+
 
         try:
             self.ltm_client = openai.OpenAI(
@@ -1276,7 +1279,7 @@ class ContextMemory:
             logger.error(f"Hybrid memory thread starting error: {e}")
             self._queue_for_retry(message, f"thread_error: {str(e)[:150]}")
 
-    def _sync_extract_and_verify(self, message):
+    def _sync_extract_and_verify(self, message, set_ephemeral_flag: bool = True):
         edges_before = -1
         patterns_before = -1
 
@@ -1300,13 +1303,15 @@ class ContextMemory:
             result = future.result(timeout=8.0)
         except concurrent.futures.TimeoutError:
             logger.warning(f"Force extraction timeout after 8s: '{message[:80]}'")
-            self.ephemeral["extraction_failed"] = message
+            if set_ephemeral_flag:
+                self.ephemeral["extraction_failed"] = message
             self._queue_for_retry(message, "force_timeout")
             future.add_done_callback(lambda f: self._on_late_extraction(f, message))
             return False
         except Exception as e:
             logger.error(f"Force extraction raised: {e}")
-            self.ephemeral["extraction_failed"] = message
+            if set_ephemeral_flag:
+                self.ephemeral["extraction_failed"] = message
             self._queue_for_retry(message, f"force_raised: {str(e)[:150]}")
             return False
         finally:
@@ -1339,7 +1344,8 @@ class ContextMemory:
         verified = (ltm_saved > 0) or (beh_saved > 0) or (edges_delta > 0) or (patterns_delta > 0)
 
         if verified:
-            self.ephemeral.pop("extraction_failed", None)
+            if set_ephemeral_flag:
+                self.ephemeral.pop("extraction_failed", None)
             logger.info(
                 f"Force extraction VERIFIED: ltm={ltm_saved} (delta_edges={edges_delta}) "
                 f"behavioral={beh_saved} (delta_patterns={patterns_delta})"
@@ -1347,7 +1353,8 @@ class ContextMemory:
             return True
 
         if is_task_only:
-            self.ephemeral.pop("extraction_failed", None)
+            if set_ephemeral_flag:
+                self.ephemeral.pop("extraction_failed", None)
             logger.info(
                 f"Force extraction evaluated as pure task instruction (no durable facts): '{message[:80]}'"
             )
@@ -1358,9 +1365,51 @@ class ContextMemory:
         else:
             logger.warning(f"Force extraction completed empty: '{message[:80]}'")
 
-        self.ephemeral["extraction_failed"] = message
+        if set_ephemeral_flag:
+            self.ephemeral["extraction_failed"] = message
         self._queue_for_retry(message, f"force_empty: {reason}")
         return False
+
+    def _start_deferred_force_extract(self, message: str):
+        state = {
+            "event": threading.Event(),
+            "message": message,
+            "failed": False,
+        }
+        with self._deferred_extract_lock:
+            self._deferred_extract_state = state
+
+        def _worker():
+            try:
+                ok = self._sync_extract_and_verify(message, set_ephemeral_flag=False)
+                if not ok:
+                    state["failed"] = True
+            except Exception as e:
+                logger.error(f"Deferred force extraction worker failed: {e}")
+                state["failed"] = True
+            finally:
+                state["event"].set()
+
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception as e:
+            logger.error(f"Failed to start deferred force extraction thread: {e}")
+            state["failed"] = True
+            state["event"].set()
+
+    def consume_deferred_extraction_warning(self, timeout: float = 1.5):
+        with self._deferred_extract_lock:
+            state = self._deferred_extract_state
+            self._deferred_extract_state = None
+
+        if state is not None:
+            completed = state["event"].wait(timeout=max(0.0, float(timeout)))
+            if completed and state["failed"]:
+                return state["message"]
+            return None
+
+        with self._lock:
+            return self.ephemeral.pop("extraction_failed", None)
 
     def _on_late_extraction(self, future, message):
         try:
@@ -1371,7 +1420,7 @@ class ContextMemory:
                 logger.info(f"Late extraction succeeded for: '{message[:80]}'")
                 if self.ephemeral.get("extraction_failed") == message:
                     self.ephemeral.pop("extraction_failed", None)
-                    self._remove_from_retry_queue(message)
+                self._remove_from_retry_queue(message)
         except Exception as e:
             logger.warning(f"Late extraction failed: {e}")
 
@@ -1693,7 +1742,7 @@ Return STRICT JSON:
         except Exception as e:
             logger.error(f"Session state error: {e}")
 
-    def add_message(self, role, message, metadata=None):
+    def add_message(self, role, message, metadata=None, defer_force_verify: bool = False):
         if not message or not message.strip():
             return
         try:
@@ -1745,8 +1794,12 @@ Return STRICT JSON:
                 if priority == "skip":
                     logger.debug(f"Memory extraction SKIP (hard filter): '{message[:80]}'")
                 elif priority == "force":
-                    logger.info(f"Memory extraction FORCE (sync + verify): '{message[:80]}'")
-                    self._sync_extract_and_verify(message)
+                    if defer_force_verify:
+                        logger.info(f"Memory extraction FORCE (parallel + deferred verify): '{message[:80]}'")
+                        self._start_deferred_force_extract(message)
+                    else:
+                        logger.info(f"Memory extraction FORCE (sync + verify): '{message[:80]}'")
+                        self._sync_extract_and_verify(message)
                 else:
                     self._async_extract_hybrid_memory(message)
         except Exception as e:

@@ -2,6 +2,8 @@ import os
 import re
 import json
 import time
+import tempfile
+import threading
 from typing import Any, Dict, List, Optional
 import requests
 from dotenv import load_dotenv
@@ -9,6 +11,8 @@ from dotenv import load_dotenv
 from core.logger.logger import logger
 from core.utils.utils import resolve_pronouns
 from core.ui.terminalUi import terminal_ui
+from core.ui.typing_status import update_typing_status, is_popup_running, launch_popup
+from core.ui.telegram_status import send_telegram_update, clear_telegram_context
 from core.brain.Processor.FastBrain import fetch_from_groq, make_result, clean_json_string
 from core.brain.Processor.AgenticBrain import run_agentic_loop
 from core.brain.prompts import (
@@ -24,6 +28,8 @@ from core.brain.config import (
     FAST_BRAIN_API_KEY,
     FAST_BRAIN_MODEL,
     FAST_BRAIN_ENDPOINT,
+    FAST_GUI_ENABLED,
+    FAST_LOCAL_REFLEX_ENABLED,
 )
 
 load_dotenv()
@@ -145,7 +151,8 @@ class GenericSemanticRouter:
             "- Simple app/web launching or closing: 'Open Chrome', 'Close Notepad', 'Launch YouTube'.\n"
             "- Direct media playback: 'Play [song/video] on YouTube'.\n"
             "- Simple real-time web lookups: weather forecasts, live scores, quick definitions, or breaking news.\n"
-            "- Simple factual 'How-to' queries: 'How to boil an egg', 'How to tie a tie'.\n\n"
+            "- Simple factual 'How-to' queries: 'How to boil an egg', 'How to tie a tie'.\n"
+            "- Quick 1-4 step active-screen GUI actions: clicking a visible button/link, typing into a search/input box, scrolling, pressing shortcuts/tabs, toggling a UI switch, or switching/focusing an open window.\n\n"
             "### AGENTIC BRAIN RULES (ROUTE TO 'AGENTIC' IF REQUIRED)\n"
             "- Technical/Complex 'How-to' queries: 'How does my database work', 'How to code this script'.\n"
             "- Mobile Device Control & File Transfers.\n"
@@ -154,7 +161,7 @@ class GenericSemanticRouter:
             "- Terminal commands, pip/npm, or git.\n"
             "- Long-term memory retrieval: searching personal facts, notes, vault, or calendar.\n"
             "- Advanced research: webpage scraping, arxiv search, YouTube transcript analysis, or deep research.\n"
-            "- GUI desktop/browser automation (clicking, typing, downloading/installing apps via UI, navigating Windows Settings or app menus), image generation/editing, or image/screen visual analysis.\n\n"
+            "- Complex GUI workflows (downloading/installing apps, setup wizards, long multi-page forms, multi-app pipelines), image generation/editing, or visual screen/image analysis/explanation.\n\n"
             "### FEW-SHOT EXAMPLES\n"
             "User: 'Hello Jarvis, tumhe kisne banaya hai?' -> {\"route\": \"FAST\", \"english_query\": \"who created jarvis\", \"domains\": [\"creator_identity\"]}\n"
             "User: 'Hi Jarvis, volume badha do' -> {\"route\": \"FAST\", \"english_query\": \"increase system volume\", \"domains\": [\"general_none\"]}\n"
@@ -286,8 +293,74 @@ def infer_local_domain(command: str) -> str:
     return select_behavioral_domain(domains)
 
 
-def get_local_fallback_route(command: str) -> str:
+_REFLEX_MULTI_INTENT_RE = re.compile(
+    r"\b(and|aur|then|phir|fir|baad\s+mein|uske\s+baad|bhi|also)\b|[,;&]",
+    re.IGNORECASE,
+)
+
+_REFLEX_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|please|plz|zara|ek\s+kaam\s+kar(?:o|na)?)\b[\s,!.:-]*)+",
+    re.IGNORECASE,
+)
+
+_REFLEX_EXCLUDE_SCREENSHOT_RE = re.compile(
+    r"\b(analyze|analyse|read|describe|explain|dekho|dikhao|send|bhejo|bhej|whatsapp|telegram|email|mail|edit|mobile|phone)\b",
+    re.IGNORECASE,
+)
+
+_TIER1_SENSITIVE_PATTERNS = [
+    r'\b(api\s*key|api_key|apikey)\b',
+    r'\b(password|passwd|passcode)\b',
+    r'\b(secret|token|credential|credentials)\b',
+    r'\b(meri|mera|my)\s+(key|token|password|secret|credential)\b',
+    r'\b(\.env|environment\s+variable)\b',
+    r'\b(vault|keychain|keyring)\s+(se|mein|from|me)\b',
+]
+
+_TIER1_AGENTIC_PATTERNS = [
+    r'\b(write|run|execute|create|make|generate|edit|banao|likho|chalao|build|fix|debug).{0,35}(python|rust|php|html|css|js|javascript|typescript|script|code|file|folder|dir|react|app|server|api|backend|dashboard|website|image|photo|picture|pic|wallpaper|logo|poster|art|illustration)\b',
+    r'\b(image|photo|picture|pic|wallpaper|logo|poster|art|illustration).{0,30}(generate|create|make|edit|banao|bana\s*do|bnado)\b',
+    r'\b(send|write|bhejo|bhej|read|check|fetch|draft|reply).{0,30}(email|mail|gmail|whatsapp|msg|message|telegram|inbox|chat)\b',
+    r'\b(email|mail|gmail|whatsapp|telegram).{0,30}(bhejo|bhej|send|check|padho|read|fetch|dikhao|history)\b',
+    r'\b(analyze|analyse|read|describe|explain|dekho|dikhao|batao).{0,30}(image|photo|picture|screenshot|screen\s+pe\s+kya|what\s+is\s+on\s+(?:my\s+)?screen)\b',
+    r'\b(search|find|check|yaad|recall|batao|kahan).{0,30}(memory|history|vault|notes|kal|parso|pichle|last\s+week)\b',
+    r'\b(mere|mera|meri|my)\s+(father|papa|mother|mummy|brother|bhai|sister|behen|friend|dost|college|school|number|phone|email|birthday|dob|city|address|laptop|project|bare\s+mein)\b',
+    r'\b(terminal|cmd|powershell|pip\s+install|npm\s+install|git\s+(?:clone|pull|push|commit|status)|subprocess)\b',
+    r'\b(arxiv|vault|deep\s+research|scrape|webpage|youtube\s+transcript|summarize\s+(?:this\s+)?(?:video|link|url|article))\b',
+    r'\b(calendar|reminder|event|schedule|timetable|time\s+table|study\s+plan)\b',
+    r'\b(read|send|check|search|find|ring|call|dial|set|open|record|dismiss|transfer|bhejo|lagao|dekho|batao).{0,30}(mobile|phone|smartphone|sms|otp|contact|contacts|call\s*log|missed\s*call|wallpaper|notification)\b',
+    r'\b(mobile|phone).{0,30}(control|connect|sms|call|contact|contacts|notification|wallpaper|battery|location|ring|find|transfer|file|photo|screenshot)\b',
+    r'\b(clipboard|copy\s+kar|copied)\b',
+    r'\b(download|install|installer|setup\s+wizard|uninstall)\b',
+    r'\b(how\s+to).{0,30}(code|build|fix|error|debug|install)\b',
+    r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b',
+    r'\bhttps?://\S+\b.{0,30}\b(read|summarize|scrape|explain|padho)\b',
+]
+
+_TIER1_FAST_PATTERNS = [
+    r'\b(volume|awaaz|sound|brightness|screenshot|lock\s*(?:pc|screen|computer)|sleep\s*(?:pc|computer)|mute|unmute)\b',
+    r'^\s*(?:please\s+|jarvis\s+|bhai\s+)?(open|kholo|khol\s*do|close|band\s*kar(?:o|do)?|start|launch)\b',
+    r'\b(play|chalao|bajao)\b.{0,45}\b(youtube|song|gana|music|video)\b',
+    r'\b(youtube)\b.{0,30}\b(play|chalao|pe\s+chalao|kholo)\b',
+    r'\b(weather|mausam|temperature|forecast|live\s+score|match\s+score|cricket\s+score|bitcoin\s+price|btc\s+price|gold\s+price|stock\s+price|breaking\s+news|latest\s+news)\b',
+    r'^\s*(?:jarvis\s+|bhai\s+)?(what(?:\'s|\s+is)\s+the\s+(?:time|date)|time\s+kya|kya\s+time|aaj\s+ki\s+date|date\s+kya|tell\s+me\s+a\s+joke|joke\s+sunao)\b',
+    r'^\s*(hi|hello|hey|namaste|salam|kaise\s+ho|kya\s+haal|what(?:\'s|\s+is)\s+up|good\s+(?:morning|evening|afternoon|night))[\s!?.,]*$',
+    r'\b(kisne\s+banaya|who\s+(?:made|created|built)\s+you|tumhara\s+creator|tera\s+creator)\b',
+    r'^\s*(what\s+is|kya\s+hai|kya\s+hota\s+hai|who\s+is|kaun\s+hai)\s+[\w\s]{2,35}\??\s*$',
+]
+
+_TIER1_FAST_GUI_PATTERNS = [
+    r'\b(click|double\s*click|right\s*click|tap\s+on|scroll\s*(?:down|up|neeche|niche|upar)|press\s+(?:enter|esc|escape|tab|space|f5)|hotkey|shortcut)\b',
+    r'\b(focus\s+window|switch\s+(?:window|to)|list\s+windows|minimize|maximize|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|reopen\s+tab|refresh\s+page|reload\s+page)\b',
+    r'\b(search\s+box|address\s+bar|input\s+box|button|checkbox|toggle|dropdown|dark\s+mode|light\s+mode)\b',
+    r'\b(type|likho|likh\s*do)\b.{0,45}\b(enter|search|box|bar|field|mein|me|par|pe)\b',
+]
+
+
+def _classify_local_route_confident(command: str) -> Optional[str]:
     cmd_lower = command.lower().strip()
+    if not cmd_lower:
+        return "FAST"
 
     try:
         from core.mcp.MCPManager import mcp_manager
@@ -296,62 +369,314 @@ def get_local_fallback_route(command: str) -> str:
     except Exception:
         pass
 
-    sensitive_patterns = [
-        r'\b(api\s*key|api_key|apikey)\b',
-        r'\b(password|passwd|passcode)\b',
-        r'\b(secret|token|credential|credentials)\b',
-        r'\b(meri|mera|my)\s+(key|token|password|secret|credential)\b',
-        r'\b(\.env|environment\s+variable)\b',
-        r'\b(vault|keychain|keyring)\s+(se|mein|from|me)\b',
-    ]
-
-    for pattern in sensitive_patterns:
+    for pattern in _TIER1_SENSITIVE_PATTERNS:
         if re.search(pattern, cmd_lower):
             return "AGENTIC"
 
-    absolute_fast_patterns = [
-        r'\b(volume|awaaz|sound|brightness|screenshot|lock|sleep|mute)\b',
-        r'\b(open|kholo|close|band|start|launch)\b',
-        r'\b(play|chalao|song|gana|music|youtube)\b',
-        r'\b(weather|mausam|time|date|score|news|joke)\b',
-        r'\b(hi|hello|hey|kaise ho|what is up|good morning|good evening)\b',
-        r'\b(kisne banaya|who made you|who created you|tumhara creator)\b',
-        r'^\s*(what is|kya hai|kya hota hai|who is|kaun hai)\s+\w+\s*$'
-    ]
-
-    agentic_strict_patterns = [
-        r'\b(write|run|execute|create|make|generate|edit|banao|likho|chalao).{0,30}(python|rust|php|html|css|js|script|code|file|folder|dir|react|app|server|image|photo|picture|pic|wallpaper|logo|poster|art|illustration)\b',
-        r'\b(image|photo|picture|pic|wallpaper|logo|poster|art|illustration).{0,30}(generate|create|make|edit|banao|bana do|bnado)\b',
-        r'\b(send|write|bhejo|read|check|karo).{0,30}(email|mail|gmail|whatsapp|msg|message|telegram)\b',
-        r'\b(analyze|analyse|read|describe|explain|dekho|dikhao).{0,30}(image|photo|picture|screenshot|screen)\b',
-        r'\b(search|find|check|yaad|recall|batao|kahan).{0,30}(memory|history|vault|notes|kal|aaj)\b',
-        r'\b(terminal|cmd|powershell|pip install|npm install|git clone|subprocess)\b',
-        r'\b(arxiv|vault|deep research|scrape|webpage)\b',
-        r'\b(calendar|reminder|event|schedule)\b',
-        r'\b(read|send|check|search|find|ring|call|dial|set|open|record|dismiss|transfer|bhejo|lagao|dekho|batao).{0,30}(mobile|phone|smartphone|sms|otp|contact|contacts|call\s*log|missed\s*call|wallpaper|notification)\b',
-        r'\b(mobile|phone).{0,30}(control|connect|sms|call|contact|contacts|notification|wallpaper|battery|location|ring|find|transfer|file|photo|screenshot)\b',
-        r'\b(click|double\s*click|right\s*click|scroll|drag|gui|button|dropdown|checkbox|toggle|cursor|mouse|focus\s+window|switch\s+window|windows\s+settings|settings\s+mein|dark\s+mode|light\s+mode|installer|setup\s+wizard)\b',
-        r'\b(download|install)\b',
-        r'\b(how to).{0,30}(code|build|fix|error|debug|install)\b',
-        r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b'
-    ]
-
-    for pattern in agentic_strict_patterns:
+    for pattern in _TIER1_AGENTIC_PATTERNS:
         if re.search(pattern, cmd_lower):
             return "AGENTIC"
 
+    has_chain = bool(re.search(r'\b(then|phir|fir|baad\s+mein|uske\s+baad)\b', cmd_lower))
+    if has_chain and len(cmd_lower) > 95:
+        return None
+
+    for pattern in _TIER1_FAST_PATTERNS:
+        if re.search(pattern, cmd_lower):
+            if not has_chain and len(cmd_lower) <= 130:
+                return "FAST"
+            return None
+
+    if FAST_GUI_ENABLED and len(cmd_lower) <= 130:
+        for pattern in _TIER1_FAST_GUI_PATTERNS:
+            if re.search(pattern, cmd_lower):
+                return "FAST"
+
+    return None
+
+
+def get_local_fallback_route(command: str) -> str:
+    confident = _classify_local_route_confident(command)
+    if confident:
+        return confident
+
+    cmd_lower = command.lower().strip()
     if re.search(r'\b(then|phir|baad\s+mein|uske\s+baad)\b', cmd_lower):
         return "AGENTIC"
 
-    for pattern in absolute_fast_patterns:
-        if re.search(pattern, cmd_lower):
-            return "FAST"
-
-    action_words = re.findall(r'\b(and|aur)\b', cmd_lower)
-    if len(action_words) > 0:
+    if len(re.findall(r'\b(and|aur)\b', cmd_lower)) > 0:
         return "AGENTIC"
 
     return "FAST"
+
+
+def _finalize_reflex_response(
+    reply: str,
+    start_ts: float,
+    tool_name: str,
+    tool_detail: str,
+    memory_instance=None,
+    metadata: Optional[dict] = None,
+    show_popup: bool = True,
+) -> Dict[str, Any]:
+    ephemeral = memory_instance.ephemeral if (memory_instance and hasattr(memory_instance, "ephemeral")) else {}
+    is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
+    cmd_source = str(ephemeral.get("command_source") or "").strip() if isinstance(ephemeral, dict) else ""
+    mute_voice = bool(ephemeral.get("command_mute_voice", False)) if isinstance(ephemeral, dict) else False
+    tags = ["reflex"]
+    if cmd_source == "telegram_bot":
+        tags.append("telegram")
+    if mute_voice:
+        tags.append("silent")
+
+    elapsed_s = time.perf_counter() - start_ts
+    terminal_ui.show_route("FAST", domains=["local_reflex"], latency_ms=elapsed_s * 1000.0, source="reflex")
+    terminal_ui.show_tool_event(tool_name, tool_detail, status="ok", duration_s=elapsed_s)
+    terminal_ui.show_response(reply, brain="FAST", elapsed_s=elapsed_s, tags=tags)
+
+    if not is_remote_silent:
+        if show_popup or is_popup_running():
+            if not is_popup_running():
+                launch_popup()
+            update_typing_status("completed", reply)
+
+    send_telegram_update(final_response=reply)
+    clear_telegram_context()
+
+    if memory_instance and hasattr(memory_instance, "get_and_clear_feedback"):
+        memory_instance.get_and_clear_feedback()
+
+    return make_result(
+        reply,
+        priority="high",
+        agent_executed=True,
+        metadata=metadata or {},
+    )
+
+
+def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, Any]]:
+    if not FAST_LOCAL_REFLEX_ENABLED:
+        return None
+
+    raw = (command or "").strip()
+    if not raw or len(raw) > 65:
+        return None
+
+    cleaned = _REFLEX_PREFIX_RE.sub("", raw.lower()).strip(" ?!.,")
+    if not cleaned or _REFLEX_MULTI_INTENT_RE.search(cleaned):
+        return None
+
+    start_ts = time.perf_counter()
+
+    if re.match(r"^(?:volume|awaaz|sound)\s+(?:mute|band(?:\s+kar(?:o|do)?)?|zero|0)$|^mute(?:\s+(?:volume|sound|awaaz))?$", cleaned):
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_volume(0, False)
+        return _finalize_reflex_response(
+            "[calm] Volume mute kar diya.",
+            start_ts,
+            "system_controller",
+            "volume mute",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Volume muted"]},
+        )
+
+    vol_set = re.match(
+        r"^(?:set\s+)?(?:volume|awaaz|sound)\s+(?:to\s+|set\s+|pe\s+|par\s+)?(\d{1,3})\s*%?(?:\s*(?:kar\s*do|kardo|karo|rakh\s*do|set\s*kar\s*do))?$",
+        cleaned,
+    )
+    if vol_set:
+        val = max(0, min(100, int(vol_set.group(1))))
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_volume(val, False)
+        return _finalize_reflex_response(
+            f"[calm] Volume {val}% set kar diya.",
+            start_ts,
+            "system_controller",
+            f"volume set {val}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Volume set {val}%"]},
+        )
+
+    vol_up = re.match(
+        r"^(?:(?:increase|raise|up|badha(?:o|\s*do)?)\s+(?:the\s+)?(?:volume|awaaz|sound)|(?:volume|awaaz|sound)\s+(?:up|increase|badha(?:o|\s*do)?|tez\s*kar(?:o|\s*do)?))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        cleaned,
+    )
+    if vol_up:
+        step = max(2, min(50, int(vol_up.group(1)))) if vol_up.group(1) else 10
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_volume(step, True)
+        return _finalize_reflex_response(
+            "[calm] Volume badha diya.",
+            start_ts,
+            "system_controller",
+            f"volume +{step}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Volume +{step}"]},
+        )
+
+    vol_down = re.match(
+        r"^(?:(?:decrease|lower|down|reduce|kam\s*kar(?:o|\s*do)?)\s+(?:the\s+)?(?:volume|awaaz|sound)|(?:volume|awaaz|sound)\s+(?:down|decrease|lower|kam\s*kar(?:o|\s*do)?|slow\s*kar(?:o|\s*do)?))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        cleaned,
+    )
+    if vol_down:
+        step = max(2, min(50, int(vol_down.group(1)))) if vol_down.group(1) else 10
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_volume(-step, True)
+        return _finalize_reflex_response(
+            "[calm] Volume kam kar diya.",
+            start_ts,
+            "system_controller",
+            f"volume -{step}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Volume -{step}"]},
+        )
+
+    br_set = re.match(
+        r"^(?:set\s+)?brightness\s+(?:to\s+|set\s+|pe\s+|par\s+)?(\d{1,3})\s*%?(?:\s*(?:kar\s*do|kardo|karo|rakh\s*do|set\s*kar\s*do))?$",
+        cleaned,
+    )
+    if br_set:
+        val = max(0, min(100, int(br_set.group(1))))
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_brightness(val, False)
+        return _finalize_reflex_response(
+            f"[calm] Brightness {val}% set kar di.",
+            start_ts,
+            "system_controller",
+            f"brightness set {val}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Brightness set {val}%"]},
+        )
+
+    br_up = re.match(
+        r"^(?:(?:increase|raise|up|badha(?:o|\s*do)?)\s+(?:the\s+)?brightness|brightness\s+(?:up|increase|badha(?:o|\s*do)?|full\s*kar(?:o|\s*do)?))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        cleaned,
+    )
+    if br_up:
+        if "full" in cleaned:
+            from tools.SystemTools.SystemTools import SystemController
+            SystemController.change_brightness(100, False)
+            return _finalize_reflex_response(
+                "[calm] Brightness full kar di.",
+                start_ts,
+                "system_controller",
+                "brightness set 100",
+                memory_instance=memory_instance,
+                metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Brightness 100%"]},
+            )
+        step = max(5, min(50, int(br_up.group(1)))) if br_up.group(1) else 15
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_brightness(step, True)
+        return _finalize_reflex_response(
+            "[calm] Brightness badha di.",
+            start_ts,
+            "system_controller",
+            f"brightness +{step}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Brightness +{step}"]},
+        )
+
+    br_down = re.match(
+        r"^(?:(?:decrease|lower|down|reduce|kam\s*kar(?:o|\s*do)?)\s+(?:the\s+)?brightness|brightness\s+(?:down|decrease|lower|kam\s*kar(?:o|\s*do)?))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        cleaned,
+    )
+    if br_down:
+        step = max(5, min(50, int(br_down.group(1)))) if br_down.group(1) else 15
+        from tools.SystemTools.SystemTools import SystemController
+        SystemController.change_brightness(-step, True)
+        return _finalize_reflex_response(
+            "[calm] Brightness kam kar di.",
+            start_ts,
+            "system_controller",
+            f"brightness -{step}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Brightness -{step}"]},
+        )
+
+    if (
+        re.match(r"^(?:take\s+(?:a\s+)?)?screenshot(?:\s+(?:le\s*lo|lo|lelo|capture\s*kar(?:o|do)?|khinch(?:o|\s*lo)?))?$", cleaned)
+        and not _REFLEX_EXCLUDE_SCREENSHOT_RE.search(cleaned)
+    ):
+        from tools.SystemTools.SystemTools import SystemController
+        shot_name = f"jarvis_screenshot_{int(time.time())}.png"
+        temp_dir = tempfile.gettempdir()
+        shot_full_path = os.path.join(temp_dir, shot_name)
+        SystemController.capture_screenshot(filename=shot_name, save_dir=temp_dir)
+        if memory_instance and hasattr(memory_instance, "set_last_artifact"):
+            memory_instance.set_last_artifact("last_screenshot", shot_full_path)
+        elif memory_instance and hasattr(memory_instance, "ephemeral"):
+            memory_instance.ephemeral["last_screenshot"] = shot_full_path
+        return _finalize_reflex_response(
+            "[cheerful] Screenshot save kar diya.",
+            start_ts,
+            "system_controller",
+            "screenshot",
+            memory_instance=memory_instance,
+            metadata={
+                "apps_opened": [],
+                "apps_closed": [],
+                "files_touched": [shot_full_path],
+                "system_events": ["System Action: screenshot"],
+            },
+        )
+
+    if re.match(r"^(?:lock\s+(?:the\s+)?(?:pc|screen|laptop|computer|system)|(?:pc|screen|laptop|system)\s+lock(?:\s+kar(?:o|\s*do)?)?)$", cleaned):
+        from tools.SystemTools.SystemTools import SystemController
+        timer = threading.Timer(0.8, SystemController.lock_pc)
+        timer.daemon = True
+        timer.start()
+        return _finalize_reflex_response(
+            "[calm] PC lock kar raha hoon.",
+            start_ts,
+            "system_controller",
+            "lock",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["System Action: lock"]},
+        )
+
+    if re.match(r"^(?:sleep\s+(?:the\s+)?(?:pc|laptop|computer|system)|(?:pc|laptop|computer|system)\s+sleep(?:\s+kar(?:o|\s*do)?)?)$", cleaned):
+        from tools.SystemTools.SystemTools import SystemController
+        timer = threading.Timer(0.8, SystemController.sleep_pc)
+        timer.daemon = True
+        timer.start()
+        return _finalize_reflex_response(
+            "[calm] System sleep mode mein daal raha hoon.",
+            start_ts,
+            "system_controller",
+            "sleep",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["System Action: sleep"]},
+        )
+
+    if FAST_GUI_ENABLED:
+        gui_reflex_map = [
+            (r"^(?:scroll\s+down|(?:neeche|niche)\s+scroll(?:\s+kar(?:o|\s*do)?)?)$", {"action": "scroll_down", "scroll_amount": 600, "is_final": True}, "scroll_down", "[calm] Neeche scroll kar diya."),
+            (r"^(?:scroll\s+up|upar\s+scroll(?:\s+kar(?:o|\s*do)?)?)$", {"action": "scroll_up", "scroll_amount": 600, "is_final": True}, "scroll_up", "[calm] Upar scroll kar diya."),
+            (r"^(?:close\s+(?:this\s+|current\s+)?tab|tab\s+band(?:\s+kar(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "w"], "is_final": True}, "hotkey ctrl+w", "[calm] Tab band kar diya."),
+            (r"^(?:(?:open\s+)?new\s+tab|naya\s+tab(?:\s+khol(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "t"], "is_final": True}, "hotkey ctrl+t", "[calm] Naya tab khol diya."),
+            (r"^(?:next\s+tab|agla\s+tab)$", {"action": "hotkey", "keys": ["ctrl", "tab"], "is_final": True}, "hotkey ctrl+tab", "[calm] Next tab pe shift kar diya."),
+            (r"^(?:previous\s+tab|prev\s+tab|pichla\s+tab)$", {"action": "hotkey", "keys": ["ctrl", "shift", "tab"], "is_final": True}, "hotkey ctrl+shift+tab", "[calm] Previous tab pe aa gaya."),
+            (r"^(?:reopen\s+(?:last\s+)?tab|last\s+tab\s+wapas(?:\s+khol(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "shift", "t"], "is_final": True}, "hotkey ctrl+shift+t", "[calm] Closed tab wapas khol diya."),
+            (r"^(?:refresh(?:\s+page)?|reload(?:\s+page)?|page\s+refresh(?:\s+kar(?:o|\s*do)?)?)$", {"action": "press_key", "key": "f5", "is_final": True}, "press f5", "[calm] Page refresh kar diya."),
+            (r"^(?:go\s+back|page\s+back|peeche\s+jao)$", {"action": "hotkey", "keys": ["alt", "left"], "is_final": True}, "hotkey alt+left", "[calm] Back chala gaya."),
+        ]
+        for pat, gui_cmd, detail, reply_msg in gui_reflex_map:
+            if re.match(pat, cleaned):
+                from tools.SystemTools.GuiTools import execute_fast_gui_action
+                res = execute_fast_gui_action(gui_cmd, allow_vision=False)
+                if res.get("ok"):
+                    return _finalize_reflex_response(
+                        reply_msg,
+                        start_ts,
+                        "fast_gui",
+                        detail,
+                        memory_instance=memory_instance,
+                        metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": [f"Fast GUI: {detail}"]},
+                        show_popup=False,
+                    )
+                break
+
+    return None
 
 
 _PROACTIVE_DECLINE_RE = re.compile(
@@ -539,6 +864,27 @@ def get_route_decision(command: str, memory_instance=None) -> str:
                 terminal_ui.show_route("FAST", domains=["proactive_reveal"], source="proactive_inbox")
                 return "FAST"
 
+    t_local = time.perf_counter()
+    local_confident_route = _classify_local_route_confident(command)
+    if local_confident_route:
+        local_ms = (time.perf_counter() - t_local) * 1000.0
+        local_domains = normalize_domains(None, command)
+        if memory_instance and hasattr(memory_instance, "ephemeral"):
+            memory_instance.ephemeral["current_english_query"] = command
+            memory_instance.ephemeral["current_domain"] = select_behavioral_domain(local_domains)
+            memory_instance.ephemeral["active_domains"] = local_domains
+        logger.info(
+            f"[ROUTER_TELEMETRY] source=local_tier1 | latency_ms={local_ms:.2f} | "
+            f"route={local_confident_route} | domains={local_domains} | cmd='{command[:80]}'"
+        )
+        terminal_ui.show_route(
+            local_confident_route,
+            domains=local_domains,
+            latency_ms=local_ms,
+            source="local",
+        )
+        return local_confident_route
+
     history_context = ""
     if memory_instance and hasattr(memory_instance, "get_fast_history_context"):
         try:
@@ -577,8 +923,17 @@ def get_route_decision(command: str, memory_instance=None) -> str:
 
 def fetch_hybrid_response(raw_command: str, memory_instance=None) -> Optional[Dict[str, any]]:
     try:
-        decision = get_route_decision(raw_command, memory_instance)
+        has_pending_confirm = bool(
+            memory_instance
+            and hasattr(memory_instance, "ephemeral")
+            and memory_instance.ephemeral.get("waiting_for_confirmation")
+        )
+        if not has_pending_confirm:
+            reflex_result = _try_local_reflex(raw_command, memory_instance)
+            if reflex_result is not None:
+                return reflex_result
 
+        decision = get_route_decision(raw_command, memory_instance)
         if decision == "AGENTIC":
             logger.info("Smart Router: AGENTIC (Deep Tasks, Memory, Comms & Visual Analysis)")
             context_blocks = []

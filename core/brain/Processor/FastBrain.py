@@ -3,9 +3,10 @@ import os
 import re
 import time
 import tempfile
+import threading
 import traceback
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import openai
 
 from core.logger.logger import logger
@@ -14,13 +15,26 @@ from core.brain.prompts import (
     normalize_domains,
     select_behavioral_domain,
 )
-from core.brain.config import FAST_BRAIN_API_KEY, FAST_BRAIN_MODEL, FAST_BRAIN_ENDPOINT
-from core.ui.typing_status import update_typing_status, launch_popup
+from core.brain.config import (
+    FAST_BRAIN_API_KEY,
+    FAST_BRAIN_MODEL,
+    FAST_BRAIN_ENDPOINT,
+    FAST_BRAIN_THINKING_ENABLED,
+    FAST_GUI_ENABLED,
+    FAST_GUI_MAX_STEPS,
+    FAST_GUI_VISION_MODE,
+    FAST_PREWARM_ENABLED,
+)
+from core.ui.typing_status import update_typing_status, launch_popup, is_popup_running
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
 from core.ui.terminalUi import terminal_ui
 
 USER_NAME = os.getenv("USER_NAME", "Sir")
 FAST_MODEL = FAST_BRAIN_MODEL
+
+_THINKING_OVERRIDE_UNSUPPORTED = False
+_FAST_VISION_SUPPORTED: Optional[bool] = None
+_STATE_LOCK = threading.Lock()
 
 FAST_SEARCH_SUMMARY_PROMPT = (
     "You are Jarvis, an ultra-fast, sharp, witty AI assistant built by Kaif Ansari (Mindly). "
@@ -30,6 +44,15 @@ FAST_SEARCH_SUMMARY_PROMPT = (
     "2. Start with EXACTLY ONE emotion tag (e.g., [cheerful], [calm], [focused]). "
     "3. Keep it ultra-crisp: strictly 2-3 short, voice-friendly lines with the exact key numbers/facts. "
     "4. No URLs, no markdown tables, no source tags, and never say you searched the web."
+)
+
+_SCREEN_NEED_RE = re.compile(
+    r"\b(click|double\s*click|right\s*click|tap|press|hotkey|shortcut|scroll|drag|"
+    r"button|link|tab|tabs|window|windows|focus|switch\s+to|minimize|maximize|"
+    r"search\s+box|search\s+bar|address\s+bar|input|checkbox|toggle|dropdown|menu|"
+    r"dark\s+mode|light\s+mode|settings|dialog|popup|screen|cursor|mouse|"
+    r"type|likho|likh\s*do|enter\s+maar|dabao|daba\s*do|band\s+kar|is\s+par|ispe|yahan)\b",
+    re.IGNORECASE,
 )
 
 fast_client = openai.OpenAI(
@@ -50,7 +73,7 @@ def make_result(response, **kwargs):
         "volume": {},
         "brightness": {},
         "system_action": "",
-        "priority": "high"
+        "priority": "high",
     }
     base.update(kwargs)
     return base
@@ -75,19 +98,118 @@ def build_fast_brain_context(memory_instance=None, ephemeral: dict = None, curre
     return f"[IDENTITY] User Name: {USER_NAME}\n[RUNTIME] Time: {now_str}"
 
 
+def _can_use_fast_vision() -> bool:
+    if FAST_GUI_VISION_MODE == "off":
+        return False
+    with _STATE_LOCK:
+        return _FAST_VISION_SUPPORTED is not False
+
+
+def _mark_fast_vision_unsupported() -> None:
+    global _FAST_VISION_SUPPORTED
+    with _STATE_LOCK:
+        _FAST_VISION_SUPPORTED = False
+
+
+def _is_vision_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    markers = (
+        "image_url",
+        "does not support image",
+        "does not support vision",
+        "vision is not supported",
+        "multimodal",
+        "cannot read image",
+        "invalid content type",
+        "content must be a string",
+        "expected string",
+        "unsupported image",
+    )
+    return any(m in low for m in markers)
+
+
+def _is_thinking_param_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    markers = (
+        "reasoning",
+        "thinking",
+        "chat_template_kwargs",
+        "extra_body",
+        "unrecognized",
+        "unknown field",
+        "unknown parameter",
+        "not permitted",
+        "unexpected keyword",
+    )
+    return any(m in low for m in markers)
+
+
+def _get_thinking_extra_body() -> Optional[dict]:
+    if FAST_BRAIN_THINKING_ENABLED:
+        return None
+    with _STATE_LOCK:
+        if _THINKING_OVERRIDE_UNSUPPORTED:
+            return None
+
+    endpoint_l = str(FAST_BRAIN_ENDPOINT or "").lower()
+    model_l = str(FAST_MODEL or "").lower()
+
+    if "generativelanguage.googleapis.com" in endpoint_l:
+        return {"google": {"thinking_config": {"thinking_budget": 0}}}
+    if "openrouter.ai" in endpoint_l:
+        return {"reasoning": {"effort": "none", "exclude": True}}
+    if "api.groq.com" in endpoint_l:
+        if "qwen" in model_l:
+            return {"reasoning_effort": "none"}
+        if "gpt-oss" in model_l:
+            return {"reasoning_effort": "low"}
+        return None
+    if any(tag in model_l for tag in ("gemma-4", "gemma4", "qwen3", "qwen-3")):
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return None
+
+
+def _needs_screen_context(command: str) -> bool:
+    if not FAST_GUI_ENABLED:
+        return False
+    return bool(_SCREEN_NEED_RE.search(command or ""))
+
+
+def _strip_images_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            text_parts = [
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            new_msg = dict(msg)
+            new_msg["content"] = "\n".join(p for p in text_parts if p).strip() or "Continue using the text element list."
+            cleaned.append(new_msg)
+        else:
+            cleaned.append(msg)
+    return cleaned
+
+
 def _build_fast_brain_tools() -> list:
-    return [
+    tools = [
         {
             "type": "function",
             "function": {
                 "name": "system_controller",
-                "description": "Use this tool to control system (volume, brightness, power, screenshot) or open/close apps and urls.",
+                "description": "Control system hardware (volume, brightness, lock, sleep, screenshot) or open/close desktop apps, open URLs, and play YouTube.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "A crisp natural reply starting with one emotion tag (e.g., '[cheerful] Chrome khol raha hoon.')."
+                            "description": "Crisp reply starting with one emotion tag (e.g., '[cheerful] Chrome khol raha hoon.').",
+                        },
+                        "is_final": {
+                            "type": "boolean",
+                            "description": "Default true. Set false only if you need to run fast_gui on the newly opened app in the next step.",
                         },
                         "apps_to_open": {"type": "array", "items": {"type": "string"}},
                         "apps_to_close": {"type": "array", "items": {"type": "string"}},
@@ -97,67 +219,194 @@ def _build_fast_brain_tools() -> list:
                             "type": "object",
                             "properties": {
                                 "action": {"type": "string", "description": "'set', 'increase', 'decrease'"},
-                                "value": {"type": "integer"}
-                            }
+                                "value": {"type": "integer"},
+                            },
                         },
                         "brightness": {
                             "type": "object",
                             "properties": {
                                 "action": {"type": "string", "description": "'set', 'increase', 'decrease'"},
-                                "value": {"type": "integer"}
-                            }
+                                "value": {"type": "integer"},
+                            },
                         },
-                        "system_action": {"type": "string", "description": "'lock', 'sleep', 'screenshot'"}
-                    }
-                }
-            }
+                        "system_action": {"type": "string", "description": "'lock', 'sleep', 'screenshot'"},
+                    },
+                },
+            },
         },
         {
             "type": "function",
             "function": {
                 "name": "quick_web_search",
-                "description": "Use this ONLY for simple, real-time facts like current weather, live sports scores, stock/crypto prices, or breaking news headlines.",
+                "description": "Use ONLY for simple real-time facts like current weather, live sports scores, stock/crypto prices, or breaking news headlines.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "A short acknowledgment (e.g., '[focused] Ek second, Mumbai ka weather check kar raha hoon...')."
+                            "description": "Short acknowledgment (e.g., '[focused] Ek second, weather check kar raha hoon...').",
                         },
                         "query": {
                             "type": "string",
-                            "description": "Clean, concise search keywords (e.g., 'Mumbai weather today', 'IND vs AUS live score')."
-                        }
+                            "description": "Clean concise search keywords.",
+                        },
                     },
-                    "required": ["query"]
-                }
-            }
+                    "required": ["query"],
+                },
+            },
         },
         {
             "type": "function",
             "function": {
                 "name": "escalate_to_agentic",
-                "description": "Use this tool when the user's task is outside Fast Brain's scope (code writing, file operations, terminal commands, emails, WhatsApp, Telegram, memory recall, calendar, image generation/analysis, mobile device control, deep research, or any complex multi-step workflow). This hands off the FULL command to the Agentic Brain which will execute it end-to-end. When calling this tool, your main text response MUST be empty and you must NOT call any other tool in the same response.",
+                "description": "Hand off the command to Agentic Brain for coding, files, terminal, email, WhatsApp, Telegram, memory recall, calendar, image gen/analysis, mobile control, deep research, installers, or workflows exceeding 4 fast UI steps. Keep main text EMPTY and call ALONE.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "A brief one-line acknowledgment starting with one emotion tag (e.g., '[focused] Bhai, ye task deep hai, Agentic Brain ko handoff kar raha hoon...')."
+                            "description": "Brief one-line acknowledgment starting with one emotion tag.",
                         },
                         "reason": {
                             "type": "string",
-                            "description": "Internal one-line reason for escalation (used for logging only, not shown to user)."
-                        }
+                            "description": "Internal one-line reason for logging.",
+                        },
                     },
-                    "required": ["agent_reply"]
-                }
-            }
-        }
+                    "required": ["agent_reply"],
+                },
+            },
+        },
     ]
 
+    if FAST_GUI_ENABLED:
+        tools.insert(
+            1,
+            {
+                "type": "function",
+                "function": {
+                    "name": "fast_gui",
+                    "description": (
+                        "Execute fast 1-4 step UI actions on the active desktop/browser window. "
+                        "Use element_id + expected_text directly from [ACTIVE_SCREEN]. "
+                        "Set is_final=true whenever this single action or sequence finishes the user's goal so post-scan is skipped."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "description": (
+                                    "One of: 'click_by_id', 'double_click_by_id', 'right_click_by_id', "
+                                    "'click', 'double_click', 'right_click', 'type', 'press_key', 'hotkey', "
+                                    "'scroll_down', 'scroll_up', 'focus_window', 'list_windows', "
+                                    "'sequence', 'wait', 're_observe'."
+                                ),
+                            },
+                            "element_id": {"type": "integer", "description": "Numbered element ID from [ACTIVE_SCREEN]."},
+                            "expected_text": {"type": "string", "description": "Exact label text of element_id for safety & auto-recovery."},
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"},
+                            "text": {"type": "string", "description": "Text to type for action='type'."},
+                            "clear_first": {"type": "boolean", "description": "Select all & clear field before typing."},
+                            "press_enter": {"type": "boolean", "description": "Press Enter right after typing."},
+                            "key": {"type": "string", "description": "Single key for press_key (e.g., 'enter', 'esc', 'tab', 'f5')."},
+                            "keys": {"type": "array", "items": {"type": "string"}, "description": "Keys for hotkey (e.g., ['ctrl', 'l'])."},
+                            "scroll_amount": {"type": "integer"},
+                            "window_title": {"type": "string", "description": "Partial window title or process name for focus_window."},
+                            "maximize": {"type": "boolean"},
+                            "wait_seconds": {"type": "number"},
+                            "scope": {"type": "string", "description": "'auto', 'window', or 'full'."},
+                            "ocr": {"type": "string", "description": "'auto', 'on', or 'off'."},
+                            "steps": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "action": {"type": "string"},
+                                        "element_id": {"type": "integer"},
+                                        "expected_text": {"type": "string"},
+                                        "x": {"type": "integer"},
+                                        "y": {"type": "integer"},
+                                        "text": {"type": "string"},
+                                        "clear_first": {"type": "boolean"},
+                                        "press_enter": {"type": "boolean"},
+                                        "key": {"type": "string"},
+                                        "keys": {"type": "array", "items": {"type": "string"}},
+                                        "scroll_amount": {"type": "integer"},
+                                    },
+                                    "required": ["action"],
+                                },
+                                "description": "2-5 deterministic micro-steps for action='sequence'.",
+                            },
+                            "is_final": {
+                                "type": "boolean",
+                                "description": "Set true when this action completes the user's request; false if another UI step is needed.",
+                            },
+                            "agent_reply": {
+                                "type": "string",
+                                "description": "Crisp reply starting with one emotion tag (spoken immediately when is_final=true).",
+                            },
+                        },
+                        "required": ["action"],
+                    },
+                },
+            },
+        )
 
-def _stream_completion(completion, is_remote_silent: bool = False) -> Tuple[str, Dict[int, Dict[str, str]]]:
+    return tools
+
+
+def _create_stream_with_fallbacks(
+    messages: List[Dict[str, Any]],
+    tools: Optional[list] = None,
+    temperature: float = 0.35,
+    max_tokens: Optional[int] = None,
+):
+    global _THINKING_OVERRIDE_UNSUPPORTED
+
+    working_messages = messages
+    for _ in range(3):
+        req_kwargs: Dict[str, Any] = {
+            "model": FAST_MODEL,
+            "messages": working_messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens is not None:
+            req_kwargs["max_tokens"] = max_tokens
+        if tools is not None:
+            req_kwargs["tools"] = tools
+            req_kwargs["tool_choice"] = "auto"
+            req_kwargs["parallel_tool_calls"] = True
+
+        extra_body = _get_thinking_extra_body()
+        if extra_body:
+            req_kwargs["extra_body"] = extra_body
+
+        try:
+            return fast_client.chat.completions.create(**req_kwargs)
+        except Exception as e:
+            err_str = str(e)
+            if extra_body and _is_thinking_param_error(err_str):
+                with _STATE_LOCK:
+                    _THINKING_OVERRIDE_UNSUPPORTED = True
+                logger.info("Fast Brain provider ignored thinking override — retrying cleanly.")
+                continue
+            if _is_vision_error(err_str) and any(isinstance(m.get("content"), list) for m in working_messages):
+                _mark_fast_vision_unsupported()
+                working_messages = _strip_images_from_messages(working_messages)
+                logger.info("Fast Brain model is text-only — switched Fast GUI to UIA+OCR text mode.")
+                continue
+            raise
+
+    raise RuntimeError("Fast Brain stream creation exhausted fallbacks.")
+
+
+def _stream_completion(
+    completion,
+    is_remote_silent: bool = False,
+    allow_live_popup: bool = True,
+) -> Tuple[str, Dict[int, Dict[str, str]]]:
     buffer = ""
     tool_calls_map: Dict[int, Dict[str, str]] = {}
     last_ui_update = time.time()
@@ -170,7 +419,7 @@ def _stream_completion(completion, is_remote_silent: bool = False) -> Tuple[str,
 
         if delta.content:
             buffer += delta.content
-            if not is_remote_silent:
+            if not is_remote_silent and allow_live_popup:
                 now = time.time()
                 if (now - last_ui_update) >= 0.08 or len(buffer) < 15:
                     update_typing_status("typing", buffer)
@@ -180,7 +429,9 @@ def _stream_completion(completion, is_remote_silent: bool = False) -> Tuple[str,
             for tc in delta.tool_calls:
                 idx = tc.index
                 if idx not in tool_calls_map:
-                    tool_calls_map[idx] = {"name": "", "arguments": ""}
+                    tool_calls_map[idx] = {"id": "", "name": "", "arguments": ""}
+                if getattr(tc, "id", None) and not tool_calls_map[idx]["id"]:
+                    tool_calls_map[idx]["id"] = str(tc.id)
                 if tc.function:
                     if tc.function.name and not tool_calls_map[idx]["name"]:
                         tool_calls_map[idx]["name"] = tc.function.name
@@ -199,7 +450,13 @@ def _merge_unique_list(target: list, additions: list) -> None:
             existing.add(val)
 
 
-def _handle_system_controller(tool_args_str: str, result: dict) -> Tuple[Optional[str], bool]:
+def _execute_system_controller_live(
+    tool_args_str: str,
+    result: dict,
+    metadata_tracker: dict,
+    memory_instance=None,
+    ephemeral: Optional[dict] = None,
+) -> Tuple[Optional[str], str, bool]:
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
@@ -213,10 +470,10 @@ def _handle_system_controller(tool_args_str: str, result: dict) -> Tuple[Optiona
             status="error",
             error_detail=str(e)[:140],
         )
-        return None, False
+        return None, f"Error parsing system_controller arguments: {e}", True
 
     if not isinstance(args, dict):
-        return None, False
+        return None, "Error: system_controller arguments must be a JSON object.", True
 
     open_apps = args.get("apps_to_open") or []
     close_apps = args.get("apps_to_close") or []
@@ -224,29 +481,48 @@ def _handle_system_controller(tool_args_str: str, result: dict) -> Tuple[Optiona
     yt_play = str(args.get("youtube_play") or "").strip()
     vol = args.get("volume") or {}
     bright = args.get("brightness") or {}
-    sys_act = str(args.get("system_action") or "").strip()
+    sys_act = str(args.get("system_action") or "").strip().lower()
+    is_final = bool(args.get("is_final", True))
 
     if isinstance(open_apps, list) and open_apps:
         _merge_unique_list(result["apps_to_open"], open_apps)
+        _merge_unique_list(metadata_tracker["apps_opened"], open_apps)
     if isinstance(close_apps, list) and close_apps:
         _merge_unique_list(result["apps_to_close"], close_apps)
+        _merge_unique_list(metadata_tracker["apps_closed"], close_apps)
     if isinstance(urls, list) and urls:
         _merge_unique_list(result["urls_to_open"], urls)
+        metadata_tracker["system_events"].append(f"Opened URLs: {', '.join(str(u) for u in urls)}")
     if yt_play:
         result["youtube_play"] = yt_play
+        metadata_tracker["system_events"].append(f"YouTube: {yt_play}")
     if isinstance(vol, dict) and vol:
         result["volume"] = vol
     if isinstance(bright, dict) and bright:
         result["brightness"] = bright
     if sys_act:
         result["system_action"] = sys_act
+        metadata_tracker["system_events"].append(f"System Action: {sys_act}")
 
-    logger.info(
-        f"✅ system_controller parsed | "
-        f"open={result['apps_to_open']} | close={result['apps_to_close']} | "
-        f"urls={result['urls_to_open']} | yt='{result['youtube_play']}' | "
-        f"vol={result['volume']} | bright={result['brightness']} | sys='{result['system_action']}'"
-    )
+    exec_payload = dict(args)
+    exec_payload.pop("agent_reply", None)
+    exec_payload.pop("is_final", None)
+
+    deferred_power_action = None
+    if sys_act in ("lock", "sleep"):
+        deferred_power_action = sys_act
+        exec_payload.pop("system_action", None)
+    elif sys_act == "screenshot":
+        shot_name = f"jarvis_screenshot_{int(time.time())}.png"
+        shot_full_path = os.path.join(tempfile.gettempdir(), shot_name)
+        result["screenshot_filename"] = shot_name
+        exec_payload["screenshot_filename"] = shot_name
+        if shot_full_path not in metadata_tracker["files_touched"]:
+            metadata_tracker["files_touched"].append(shot_full_path)
+        if memory_instance and hasattr(memory_instance, "set_last_artifact"):
+            memory_instance.set_last_artifact("last_screenshot", shot_full_path)
+        elif isinstance(ephemeral, dict):
+            ephemeral["last_screenshot"] = shot_full_path
 
     sys_parts = []
     if open_apps:
@@ -263,10 +539,35 @@ def _handle_system_controller(tool_args_str: str, result: dict) -> Tuple[Optiona
         sys_parts.append(f"brightness {bright.get('action', '')} {bright.get('value', '')}".strip())
     if sys_act:
         sys_parts.append(sys_act)
-    terminal_ui.show_tool_event("system_controller", " · ".join(sys_parts) or "executed", status="ok")
+
+    t_exec = time.perf_counter()
+    obs_parts = []
+
+    has_sync_payload = any(
+        exec_payload.get(k)
+        for k in ("apps_to_open", "apps_to_close", "urls_to_open", "youtube_play", "volume", "brightness", "system_action")
+    )
+    if has_sync_payload:
+        from core.brain.executor import handle_system_controller
+        obs_str = handle_system_controller(exec_payload)
+        obs_parts.append(str(obs_str))
+
+    if deferred_power_action:
+        from tools.SystemTools.SystemTools import SystemController
+        fn = SystemController.lock_pc if deferred_power_action == "lock" else SystemController.sleep_pc
+        timer = threading.Timer(0.8, fn)
+        timer.daemon = True
+        timer.start()
+        obs_parts.append(f"Scheduled PC {deferred_power_action} in 0.8s.")
+
+    elapsed = time.perf_counter() - t_exec
+    detail_str = " · ".join(sys_parts) or "executed"
+    terminal_ui.show_tool_event("system_controller", detail_str, status="ok", duration_s=elapsed)
+    logger.info(f"✅ system_controller live executed ({elapsed:.2f}s) | {detail_str}")
 
     agent_reply = str(args.get("agent_reply") or "").strip()
-    return (agent_reply if agent_reply else None), (sys_act == "screenshot")
+    observation = " | ".join(obs_parts) if obs_parts else f"Executed: {detail_str}"
+    return (agent_reply if agent_reply else None), observation, is_final
 
 
 def _handle_quick_web_search(
@@ -295,6 +596,8 @@ def _handle_quick_web_search(
     terminal_ui.show_tool_event("quick_web_search", query, status="running")
 
     if not is_remote_silent:
+        if not is_popup_running():
+            launch_popup()
         ack_display = f"{reply_prefix}\n\n{agent_reply}" if reply_prefix else agent_reply
         update_typing_status("typing", ack_display)
 
@@ -357,16 +660,15 @@ def _handle_quick_web_search(
     context_part = f"{runtime_context}\n\n" if runtime_context else ""
     summary_messages.append({
         "role": "user",
-        "content": f"{context_part}[USER QUERY]\n{raw_command}\n\n[LIVE FACTS]\n{search_text}"
+        "content": f"{context_part}[USER QUERY]\n{raw_command}\n\n[LIVE FACTS]\n{search_text}",
     })
 
     try:
-        final_completion = fast_client.chat.completions.create(
-            model=FAST_MODEL,
+        final_completion = _create_stream_with_fallbacks(
             messages=summary_messages,
+            tools=None,
             temperature=0.25,
             max_tokens=220,
-            stream=True,
         )
     except Exception as e:
         logger.error(f"❌ Quick search final completion failed: {e}\n{traceback.format_exc()}")
@@ -391,7 +693,12 @@ def _handle_quick_web_search(
     return final_answer.strip()
 
 
-def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_instance=None) -> Dict[str, any]:
+def _handle_escalate_to_agentic(
+    tool_args_str: str,
+    raw_command: str,
+    memory_instance=None,
+    handoff_steps: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
@@ -415,7 +722,18 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
     terminal_ui.show_tool_event("escalate_to_agentic", reason or "handing off to Agentic Brain", status="escalate")
 
     if not is_silent:
+        if not is_popup_running():
+            launch_popup()
         update_typing_status("typing", agent_reply)
+
+    handoff_context = ""
+    if handoff_steps:
+        handoff_context = (
+            "[FAST_BRAIN_HANDOFF]\n"
+            "Fast Brain already executed the following step(s) before handing off. "
+            "Do NOT repeat already completed steps; continue seamlessly from the current screen state:\n"
+            + "\n".join(f"- {s}" for s in handoff_steps)
+        )
 
     try:
         if memory_instance and hasattr(memory_instance, "ephemeral"):
@@ -427,7 +745,7 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
         from core.brain.Processor.AgenticBrain import run_agentic_loop
         agentic_result = run_agentic_loop(
             raw_command=raw_command,
-            context="",
+            context=handoff_context,
             memory_instance=memory_instance,
             silent=is_silent,
         )
@@ -440,7 +758,7 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
             update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
-        return make_result(err_msg, priority="high")
+        return make_result(err_msg, priority="high", agent_executed=True)
     except Exception as e:
         logger.error(
             f"❌ Escalation to Agentic failed: {e}\n{traceback.format_exc()}",
@@ -452,7 +770,7 @@ def _handle_escalate_to_agentic(tool_args_str: str, raw_command: str, memory_ins
             update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
-        return make_result(err_msg, priority="high")
+        return make_result(err_msg, priority="high", agent_executed=True)
 
 
 def _build_proactive_reveal_block(reveal_items: list) -> str:
@@ -498,7 +816,25 @@ def _build_proactive_reveal_block(reveal_items: list) -> str:
     )
 
 
-def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, any]]:
+def _describe_fast_gui_call(args: dict) -> str:
+    act = str(args.get("action") or "").strip()
+    if act in ("click_by_id", "double_click_by_id", "right_click_by_id"):
+        lbl = str(args.get("expected_text") or "").strip()
+        return f"{act} #{args.get('element_id', '?')}" + (f" '{lbl[:28]}'" if lbl else "")
+    if act == "type":
+        return f"type ({len(str(args.get('text') or ''))} chars)"
+    if act == "hotkey":
+        return f"hotkey {'+'.join(str(k) for k in (args.get('keys') or []))}"
+    if act == "press_key":
+        return f"press {args.get('key', '')}"
+    if act == "focus_window":
+        return f"focus {str(args.get('window_title') or '')[:30]}"
+    if act == "sequence":
+        return f"sequence ({len(args.get('steps') or [])} steps)"
+    return act or "gui"
+
+
+def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, Any]]:
     start_ts = time.perf_counter()
     is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
     cmd_source = str(ephemeral.get("command_source") or "").strip() if isinstance(ephemeral, dict) else ""
@@ -522,7 +858,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
         send_telegram_update(final_response=decline_msg)
         clear_telegram_context()
-        return make_result(decline_msg, priority="high")
+        return make_result(decline_msg, priority="high", agent_executed=True)
 
     if not fast_client:
         logger.error(
@@ -535,11 +871,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
-        return make_result(err_msg, priority="high")
+        return make_result(err_msg, priority="high", agent_executed=True)
 
     logger.info(f"⚡ Fast Brain invoked | command='{raw_command[:80]}'")
 
-    result = make_result("")
+    result = make_result("", agent_executed=True)
+    metadata_tracker = {
+        "apps_opened": [],
+        "apps_closed": [],
+        "files_touched": [],
+        "system_events": [],
+    }
+    guard_started = False
 
     try:
         reveal_items = (
@@ -559,88 +902,174 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 max_turns=6, max_chars=350, exclude_command=raw_command
             )
 
+        is_gui_likely = (not is_proactive_reveal) and _needs_screen_context(raw_command)
+        initial_screen_block = ""
+        initial_screen_img_b64 = None
+
+        if is_gui_likely:
+            try:
+                from tools.SystemTools.GuiTools import get_fast_snapshot
+                want_init_img = _can_use_fast_vision() and (FAST_GUI_VISION_MODE == "on")
+                snap = get_fast_snapshot(
+                    max_age_s=6.0 if FAST_PREWARM_ENABLED else 0.0,
+                    include_image=want_init_img,
+                    force_refresh=not FAST_PREWARM_ENABLED,
+                )
+                if snap:
+                    el_count = len(snap.get("elements") or [])
+                    if not want_init_img and _can_use_fast_vision() and el_count < 4:
+                        snap = get_fast_snapshot(max_age_s=6.0, include_image=True, force_refresh=False)
+                    initial_screen_block = (
+                        f"[ACTIVE_SCREEN]\n{snap['header']}\n"
+                        f"Detected Elements ({len(snap.get('elements') or [])}):\n{snap['listing']}"
+                    )
+                    if _can_use_fast_vision() and snap.get("img_b64"):
+                        initial_screen_img_b64 = snap["img_b64"]
+            except Exception as snap_err:
+                logger.warning(f"Fast snapshot pre-inject skipped: {snap_err}")
+
         user_block_parts = []
         if runtime_context:
             user_block_parts.append(runtime_context)
         if is_proactive_reveal:
             user_block_parts.append(_build_proactive_reveal_block(reveal_items))
+        if initial_screen_block:
+            user_block_parts.append(initial_screen_block)
         user_block_parts.append(f"[USER MESSAGE]\n{raw_command}")
 
-        messages: List[Dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT.strip()}]
+        user_text_payload = "\n\n".join(user_block_parts)
+        if initial_screen_img_b64:
+            first_user_content: Any = [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{initial_screen_img_b64}"}},
+                {"type": "text", "text": user_text_payload},
+            ]
+        else:
+            first_user_content = user_text_payload
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT.strip()}]
         messages.extend(recent_messages)
-        messages.append({"role": "user", "content": "\n\n".join(user_block_parts)})
+        messages.append({"role": "user", "content": first_user_content})
 
-        tools = _build_fast_brain_tools()
+        tools = None if is_proactive_reveal else _build_fast_brain_tools()
+        allow_live_popup = not is_gui_likely
 
-        if not is_remote_silent:
+        if not is_remote_silent and allow_live_popup:
             launch_popup()
             update_typing_status("typing", "...")
 
         logger.info(
-            f"📤 Sending to Fast Brain | model={FAST_MODEL} | history_turns={len(recent_messages)} | proactive_reveal={is_proactive_reveal}"
+            f"📤 Sending to Fast Brain | model={FAST_MODEL} | history_turns={len(recent_messages)} | "
+            f"gui_ctx={bool(initial_screen_block)} | img={bool(initial_screen_img_b64)} | proactive_reveal={is_proactive_reveal}"
         )
 
-        if is_proactive_reveal:
-            completion = fast_client.chat.completions.create(
-                model=FAST_MODEL,
+        max_reflex_steps = 1 if is_proactive_reveal else FAST_GUI_MAX_STEPS
+        handoff_steps: List[str] = []
+        final_response_text = ""
+
+        for step_idx in range(1, max_reflex_steps + 1):
+            completion = _create_stream_with_fallbacks(
                 messages=messages,
-                temperature=0.2,
-                stream=True,
-            )
-        else:
-            completion = fast_client.chat.completions.create(
-                model=FAST_MODEL,
-                messages=messages,
-                temperature=0.45,
                 tools=tools,
-                tool_choice="auto",
-                parallel_tool_calls=True,
-                stream=True,
+                temperature=0.2 if is_proactive_reveal else 0.35,
             )
 
-        final_text, tool_calls_map = _stream_completion(completion, is_remote_silent=is_remote_silent)
+            final_text, tool_calls_map = _stream_completion(
+                completion,
+                is_remote_silent=is_remote_silent,
+                allow_live_popup=allow_live_popup,
+            )
 
-        has_tool_calls = bool(tool_calls_map)
-        logger.info(
-            f"📥 Fast Brain stream complete | text_chars={len(final_text)} | tool_calls={len(tool_calls_map)}"
-        )
+            has_tool_calls = bool(tool_calls_map)
+            logger.info(
+                f"📥 Fast Brain step {step_idx}/{max_reflex_steps} | text_chars={len(final_text)} | tool_calls={len(tool_calls_map)}"
+            )
 
-        ordered_calls = [tool_calls_map[idx] for idx in sorted(tool_calls_map.keys())]
+            if not has_tool_calls:
+                final_response_text = final_text.strip() or "[calm] Done bhai."
+                break
 
-        for tc in ordered_calls:
-            if tc.get("name", "").strip() == "escalate_to_agentic":
-                logger.info("🔀 Escalation tool detected — handing off to Agentic Brain.")
-                escalate_args_str = (tc.get("arguments") or "").strip() or "{}"
-                return _handle_escalate_to_agentic(escalate_args_str, raw_command, memory_instance)
+            ordered_calls = [tool_calls_map[idx] for idx in sorted(tool_calls_map.keys())]
 
-        response_parts: List[str] = []
+            for tc in ordered_calls:
+                if tc.get("name", "").strip() == "escalate_to_agentic":
+                    logger.info("🔀 Escalation tool detected — handing off to Agentic Brain.")
+                    if guard_started:
+                        from tools.SystemTools.GuiTools import stop_fast_gui_guard
+                        stop_fast_gui_guard()
+                        guard_started = False
+                    escalate_args_str = (tc.get("arguments") or "").strip() or "{}"
+                    return _handle_escalate_to_agentic(
+                        escalate_args_str,
+                        raw_command,
+                        memory_instance,
+                        handoff_steps=handoff_steps,
+                    )
 
-        if has_tool_calls:
             sys_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "system_controller"]
-            other_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() != "system_controller"]
+            gui_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "fast_gui"]
+            other_calls = [
+                tc for tc in ordered_calls
+                if tc.get("name", "").strip() not in ("system_controller", "fast_gui")
+            ]
+            execution_order = sys_calls + other_calls + gui_calls
 
-            for idx, tool_call in enumerate(sys_calls + other_calls, 1):
+            assistant_tool_calls = []
+            for idx, tc in enumerate(execution_order, 1):
+                call_id = tc.get("id") or f"fast_call_{step_idx}_{idx}"
+                tc["id"] = call_id
+                assistant_tool_calls.append({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.get("name", "").strip(),
+                        "arguments": (tc.get("arguments") or "").strip() or "{}",
+                    },
+                })
+            messages.append({
+                "role": "assistant",
+                "content": final_text if final_text.strip() else None,
+                "tool_calls": assistant_tool_calls,
+            })
+
+            response_parts: List[str] = []
+            tool_result_messages: List[Dict[str, Any]] = []
+            needs_next_turn = False
+            latest_image_b64 = None
+            aborted_reply = None
+            safety_reply = None
+            opened_app_this_turn = False
+
+            for idx, tool_call in enumerate(execution_order, 1):
                 tool_name = tool_call.get("name", "").strip()
                 tool_args_str = (tool_call.get("arguments") or "").strip() or "{}"
+                call_id = tool_call["id"]
 
                 if not tool_name:
-                    logger.warning(f"⚠️ Empty tool name at position {idx}, skipping")
                     continue
 
-                logger.info(f"🛠️ Executing tool call [{idx}/{len(ordered_calls)}]: {tool_name}")
+                logger.info(f"🛠️ Fast Brain executing [{idx}/{len(execution_order)}]: {tool_name}")
 
                 if tool_name == "system_controller":
-                    agent_reply, is_screenshot = _handle_system_controller(tool_args_str, result)
-                    if is_screenshot:
-                        shot_name = f"jarvis_screenshot_{int(time.time())}.png"
-                        shot_full_path = os.path.join(tempfile.gettempdir(), shot_name)
-                        result["screenshot_filename"] = shot_name
-                        if memory_instance and hasattr(memory_instance, "set_last_artifact"):
-                            memory_instance.set_last_artifact("last_screenshot", shot_full_path)
-                        elif isinstance(ephemeral, dict):
-                            ephemeral["last_screenshot"] = shot_full_path
+                    agent_reply, obs_text, sys_is_final = _execute_system_controller_live(
+                        tool_args_str,
+                        result,
+                        metadata_tracker,
+                        memory_instance=memory_instance,
+                        ephemeral=ephemeral,
+                    )
+                    handoff_steps.append(f"system_controller -> {obs_text[:180]}")
+                    tool_result_messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": obs_text,
+                    })
+                    if result.get("apps_to_open"):
+                        opened_app_this_turn = True
                     if agent_reply:
                         response_parts.append(agent_reply)
+                    if not sys_is_final:
+                        needs_next_turn = True
 
                 elif tool_name == "quick_web_search":
                     prefix = "\n\n".join(response_parts)
@@ -652,20 +1081,168 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         reply_prefix=prefix,
                         is_remote_silent=is_remote_silent,
                     )
+                    handoff_steps.append(f"quick_web_search -> {search_response[:160]}")
+                    tool_result_messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": search_response,
+                    })
                     if search_response:
                         response_parts.append(search_response)
 
+                elif tool_name == "fast_gui" and FAST_GUI_ENABLED:
+                    if opened_app_this_turn:
+                        time.sleep(0.65)
+                        opened_app_this_turn = False
+
+                    try:
+                        gui_args = json.loads(tool_args_str)
+                    except Exception as e:
+                        err_obs = f"Invalid fast_gui JSON arguments: {e}"
+                        terminal_ui.show_tool_event("fast_gui", "invalid args", status="error", error_detail=str(e)[:120])
+                        tool_result_messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": tool_name,
+                            "content": err_obs,
+                        })
+                        needs_next_turn = True
+                        continue
+
+                    if not isinstance(gui_args, dict):
+                        tool_result_messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": tool_name,
+                            "content": "Error: fast_gui arguments must be an object.",
+                        })
+                        needs_next_turn = True
+                        continue
+
+                    from tools.SystemTools.GuiTools import (
+                        start_fast_gui_guard,
+                        execute_fast_gui_action,
+                    )
+                    if not guard_started:
+                        start_fast_gui_guard()
+                        guard_started = True
+
+                    gui_detail = _describe_fast_gui_call(gui_args)
+                    t_gui = time.perf_counter()
+                    gui_action_name = str(gui_args.get("action") or "").strip()
+                    want_vision = _can_use_fast_vision() and (
+                        FAST_GUI_VISION_MODE == "on" or gui_action_name in ("re_observe", "observe")
+                    )
+
+                    gui_res = execute_fast_gui_action(gui_args, allow_vision=want_vision)
+                    gui_dur = time.perf_counter() - t_gui
+                    gui_status = gui_res.get("status", "error")
+
+                    if gui_status == "aborted":
+                        terminal_ui.show_tool_event("fast_gui", gui_detail, status="cancelled", duration_s=gui_dur)
+                        aborted_reply = "[calm] Theek hai bhai, rok diya."
+                        break
+
+                    if gui_status == "safety_brake":
+                        s_label = gui_res.get("safety_label") or "ye action"
+                        terminal_ui.show_tool_event("fast_gui", f"safety brake: {s_label}", status="cancelled", duration_s=gui_dur)
+                        safety_reply = f"[focused] Bhai, '{s_label}' risky action lag raha hai — pakka click kar doon?"
+                        break
+
+                    if (
+                        not want_vision
+                        and _can_use_fast_vision()
+                        and not gui_args.get("is_final", False)
+                        and gui_res.get("ok")
+                        and gui_res.get("elements_count", 99) < 4
+                    ):
+                        from tools.SystemTools.GuiTools import get_fast_snapshot
+                        vis_snap = get_fast_snapshot(max_age_s=3.0, include_image=True, force_refresh=False)
+                        if vis_snap and vis_snap.get("img_b64"):
+                            latest_image_b64 = vis_snap["img_b64"]
+                    elif gui_res.get("image_b64") and _can_use_fast_vision():
+                        latest_image_b64 = gui_res["image_b64"]
+
+                    terminal_ui.show_tool_event(
+                        "fast_gui",
+                        gui_detail,
+                        status="ok" if gui_res.get("ok") else "error",
+                        duration_s=gui_dur,
+                        error_detail="" if gui_res.get("ok") else str(gui_res.get("summary") or "")[:120],
+                    )
+                    metadata_tracker["system_events"].append(f"Fast GUI: {gui_detail}")
+                    handoff_steps.append(f"fast_gui({gui_detail}) -> {str(gui_res.get('summary') or '')[:160]}")
+
+                    tool_result_messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": str(gui_res.get("observation") or gui_res.get("summary") or "Done"),
+                    })
+
+                    gui_reply = str(gui_args.get("agent_reply") or "").strip()
+                    gui_is_final = bool(gui_args.get("is_final", False))
+
+                    if gui_res.get("ok") and gui_is_final and gui_action_name not in ("re_observe", "observe", "list_windows"):
+                        if gui_reply:
+                            response_parts.append(gui_reply)
+                    else:
+                        needs_next_turn = True
+
                 else:
                     logger.warning(f"⚠️ Unknown tool call from Fast Brain: {tool_name}")
+                    tool_result_messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": f"Tool '{tool_name}' is not available in Fast Brain.",
+                    })
 
-        final_text_stripped = final_text.strip()
+            if aborted_reply:
+                final_response_text = aborted_reply
+                break
 
-        if response_parts:
-            result["response"] = "\n\n".join(response_parts)
-        elif has_tool_calls:
-            result["response"] = final_text_stripped or "[calm] Done bhai."
-        else:
-            result["response"] = final_text_stripped
+            if safety_reply:
+                final_response_text = safety_reply
+                break
+
+            if not needs_next_turn:
+                if response_parts:
+                    final_response_text = "\n\n".join(response_parts)
+                else:
+                    final_response_text = final_text.strip() or "[cheerful] Done bhai."
+                break
+
+            messages.extend(tool_result_messages)
+
+            if latest_image_b64 and _can_use_fast_vision():
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{latest_image_b64}"}},
+                        {"type": "text", "text": "[UPDATED_SCREEN] Continue the task using the latest screenshot and element list. Set is_final=true if the next action completes the task."},
+                    ],
+                })
+
+            if step_idx == max_reflex_steps:
+                logger.info(f"🔀 Fast Brain reached {max_reflex_steps}-step reflex cap — warm-escalating to Agentic Brain.")
+                if guard_started:
+                    from tools.SystemTools.GuiTools import stop_fast_gui_guard
+                    stop_fast_gui_guard()
+                    guard_started = False
+                return _handle_escalate_to_agentic(
+                    json.dumps({
+                        "agent_reply": "[focused] Bhai, isme thode aur steps lagenge — Agentic Brain se complete kar raha hoon...",
+                        "reason": f"Fast Brain reached {max_reflex_steps}-step cap",
+                    }),
+                    raw_command,
+                    memory_instance,
+                    handoff_steps=handoff_steps,
+                )
+
+        result["response"] = final_response_text
+        result["metadata"] = metadata_tracker
 
         if is_proactive_reveal and memory_instance:
             try:
@@ -713,13 +1290,16 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
 
         logger.info(
-            f"✅ Fast Brain final response ready | chars={len(result['response'])} | "
+            f"✅ Fast Brain final response ready ({time.perf_counter() - start_ts:.2f}s) | chars={len(result['response'])} | "
             f"open={len(result['apps_to_open'])} close={len(result['apps_to_close'])} "
             f"urls={len(result['urls_to_open'])} sys='{result['system_action']}'"
         )
 
         if not is_remote_silent:
-            update_typing_status("completed", result["response"])
+            if allow_live_popup or is_popup_running():
+                if not is_popup_running():
+                    launch_popup()
+                update_typing_status("completed", result["response"])
         send_telegram_update(final_response=result["response"])
         clear_telegram_context()
         return result
@@ -735,4 +1315,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
-        return make_result(err_msg, priority="high")
+        return make_result(err_msg, priority="high", agent_executed=True)
+
+    finally:
+        if guard_started:
+            try:
+                from tools.SystemTools.GuiTools import stop_fast_gui_guard
+                stop_fast_gui_guard()
+            except Exception:
+                pass
