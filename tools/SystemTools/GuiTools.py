@@ -2264,8 +2264,9 @@ _FAST_MOVE_DURATION = 0.01
 _FAST_MAX_ELEMENTS = 90
 _FAST_UIA_BUDGET_S = 0.38
 _FAST_BROWSER_UIA_BUDGET_S = 0.48
-_FAST_JPEG_MAX_WIDTH = 960
-_FAST_JPEG_QUALITY = 72
+_FAST_JPEG_MAX_WIDTH = 1280
+_FAST_JPEG_QUALITY = 84
+
 _VK_ESCAPE = 0x1B
 
 _FAST_SAFETY_STRONG_RE = re.compile(
@@ -2549,30 +2550,75 @@ def _encode_fast_jpeg(img, elements):
     scale = 1.0
     if orig_w > _FAST_JPEG_MAX_WIDTH:
         scale = _FAST_JPEG_MAX_WIDTH / float(orig_w)
-        marked = img.resize((int(orig_w * scale), int(orig_h * scale)), _RESAMPLE_BILINEAR).convert("RGB")
+        marked = img.resize((int(orig_w * scale), int(orig_h * scale)), _RESAMPLE_LANCZOS).convert("RGB")
     else:
         marked = img.copy().convert("RGB")
 
     draw = ImageDraw.Draw(marked, "RGBA")
-    font_small = _load_font(11)
+    font_small = _load_font(12)
     w, h = marked.size
-    for i, el in enumerate(elements, start=1):
+    placed_badges = []
+    scaled_boxes = []
+    centers = []
+
+    for el in elements:
         x1, y1, x2, y2 = el["bbox"]
-        rx1 = max(0, min(w - 1, int(round(x1 * scale))))
-        ry1 = max(0, min(h - 1, int(round(y1 * scale))))
-        rx2 = max(0, min(w - 1, int(round(x2 * scale))))
-        ry2 = max(0, min(h - 1, int(round(y2 * scale))))
+        sx1 = max(0, min(w - 1, int(round(x1 * scale))))
+        sy1 = max(0, min(h - 1, int(round(y1 * scale))))
+        sx2 = max(0, min(w - 1, int(round(x2 * scale))))
+        sy2 = max(0, min(h - 1, int(round(y2 * scale))))
+        scaled_boxes.append((sx1, sy1, sx2, sy2))
+        centers.append(((sx1 + sx2) // 2, (sy1 + sy2) // 2))
+
+    for i, el in enumerate(elements, start=1):
+        rx1, ry1, rx2, ry2 = scaled_boxes[i - 1]
         if rx2 <= rx1 or ry2 <= ry1:
             continue
-        outline_color = (255, 65, 65, 220) if el.get("source") == "ocr" else (0, 175, 255, 230)
+
+        outline_color = (255, 65, 65, 225) if el.get("source") == "ocr" else (0, 175, 255, 235)
         draw.rectangle([rx1, ry1, rx2, ry2], outline=outline_color, width=2)
+
         badge = str(i)
-        bx1 = rx1
-        by1 = max(0, ry1 - 14)
-        bx2 = min(w, bx1 + (len(badge) * 7) + 6)
-        by2 = min(h, by1 + 14)
-        draw.rectangle([bx1, by1, bx2, by2], fill=(255, 220, 0, 240), outline=(0, 0, 0, 255), width=1)
-        draw.text((bx1 + 2, by1 + 1), badge, fill=(0, 0, 0, 255), font=font_small)
+        try:
+            bbox = draw.textbbox((0, 0), badge, font=font_small)
+            bw = bbox[2] - bbox[0]
+            bh = bbox[3] - bbox[1]
+        except Exception:
+            bw, bh = 10, 12
+
+        pad_w = bw + 6
+        pad_h = bh + 4
+
+        candidates = [
+            (rx1, max(0, ry1 - pad_h - 1)),
+            (max(0, rx1 - pad_w - 1), ry1),
+            (rx1, min(h - pad_h, ry2 + 1)),
+            (min(w - pad_w, rx2 - pad_w), max(0, ry1 - pad_h - 1)),
+            (rx1 + 1, ry1 + 1),
+        ]
+
+        bx1, by1 = candidates[0]
+        for cx, cy in candidates:
+            cbx2 = min(w, cx + pad_w)
+            cby2 = min(h, cy + pad_h)
+            badge_overlap = any(
+                not (cbx2 < px1 or cx > px2 or cby2 < py1 or cy > py2)
+                for (px1, py1, px2, py2) in placed_badges
+            )
+            center_overlap = any(
+                idx != (i - 1) and (cx <= ecx <= cbx2 and cy <= ecy <= cby2)
+                for idx, (ecx, ecy) in enumerate(centers)
+            )
+            if not badge_overlap and not center_overlap:
+                bx1, by1 = cx, cy
+                break
+
+        bx2 = min(w, bx1 + pad_w)
+        by2 = min(h, by1 + pad_h)
+        placed_badges.append((bx1, by1, bx2, by2))
+
+        draw.rectangle([bx1, by1, bx2, by2], fill=(255, 220, 0, 245), outline=(0, 0, 0, 255), width=1)
+        draw.text((bx1 + 3, by1 + 1), badge, fill=(0, 0, 0, 255), font=font_small)
 
     buf = io.BytesIO()
     marked.save(buf, format="JPEG", quality=_FAST_JPEG_QUALITY)
@@ -3017,7 +3063,9 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
         if x is None or y is None:
             return False, f"action='{action}' requires integer 'x' and 'y'.", None
         try:
-            x, y = int(x), int(y)
+            sw, sh = _get_primary_screen_size()
+            x = max(1, min(sw - 2, int(x)))
+            y = max(1, min(sh - 2, int(y)))
         except (ValueError, TypeError):
             return False, "'x' and 'y' must be valid integers.", None
         with _suppress_fast_guard(), _dodge_overlays_for_points([(x, y)]):

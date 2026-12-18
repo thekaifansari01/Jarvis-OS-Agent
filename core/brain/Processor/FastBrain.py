@@ -70,6 +70,11 @@ _HALLUCINATED_ACTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GUI_FOLLOWUP_RE = re.compile(
+    r"\b(again|dobara|dubara|phir\s+se|fir\s+se|same|wahi|wohi|uspe|us\s+pe|usme|us\s+mein|uski|iska|it|that)\b",
+    re.IGNORECASE,
+)
+
 _STALE_ELEMENTS_RE = re.compile(
     r"(Detected Elements \(\d+[^\n]*\):)\n.*",
     re.DOTALL,
@@ -96,9 +101,9 @@ def _build_provider_pool() -> List[Tuple[Any, str, str, str]]:
     seen = set()
 
     candidates = [
-        ("fast", FAST_BRAIN_API_KEY, FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL, 12.0),
-        ("primary", PRIMARY_API_KEY, PRIMARY_BASE_URL, PRIMARY_MODEL, 14.0),
-        ("fallback", FALLBACK_API_KEY, FALLBACK_BASE_URL, FALLBACK_MODEL, 14.0),
+        ("fast", FAST_BRAIN_API_KEY, FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL, 18.0),
+        ("primary", PRIMARY_API_KEY, PRIMARY_BASE_URL, PRIMARY_MODEL, 18.0),
+        ("fallback", FALLBACK_API_KEY, FALLBACK_BASE_URL, FALLBACK_MODEL, 18.0),
     ]
 
     for label, api_key, base_url, model, timeout_s in candidates:
@@ -311,7 +316,7 @@ def _get_thinking_extra_body(endpoint: str, model: str) -> Optional[dict]:
         if "gpt-oss" in model_l:
             return {"reasoning_effort": "low"}
         return None
-    if any(tag in model_l for tag in ("gemma-4", "gemma4", "qwen3", "qwen-3", "deepseek")):
+    if any(tag in model_l for tag in ("gemma-4", "gemma4", "qwen3", "qwen-3", "qwen4", "qwen-4", "deepseek", "minicpm")):
         return {"chat_template_kwargs": {"enable_thinking": False}}
     return None
 
@@ -1205,13 +1210,16 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             )
 
         is_gui_likely = (not is_proactive_reveal) and _needs_screen_context(raw_command)
+        if is_gui_likely and not _GUI_FOLLOWUP_RE.search(raw_command):
+            recent_messages = []
+
         initial_screen_block = ""
         initial_screen_img_b64 = None
 
         if is_gui_likely:
             try:
                 from tools.SystemTools.GuiTools import get_fast_snapshot
-                want_init_img = _can_use_fast_vision() and (FAST_GUI_VISION_MODE == "on")
+                want_init_img = _can_use_fast_vision()
                 snap = get_fast_snapshot(
                     max_age_s=6.0 if FAST_PREWARM_ENABLED else 0.0,
                     include_image=want_init_img,
@@ -1219,9 +1227,6 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
                 if snap:
                     no_target_app = bool(snap.get("no_target_app", False))
-                    el_count = len(snap.get("elements") or [])
-                    if not no_target_app and not want_init_img and _can_use_fast_vision() and el_count < 4:
-                        snap = get_fast_snapshot(max_age_s=6.0, include_image=True, force_refresh=False)
                     screen_lines = [
                         "[ACTIVE_SCREEN]",
                         snap["header"],
@@ -1231,7 +1236,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     if snap.get("open_windows_hint"):
                         screen_lines.append(f"[OPEN_WINDOWS] {snap['open_windows_hint']}")
                     initial_screen_block = "\n".join(screen_lines)
-                    if not no_target_app and _can_use_fast_vision() and snap.get("img_b64"):
+                    if not no_target_app and want_init_img and snap.get("img_b64"):
                         initial_screen_img_b64 = snap["img_b64"]
             except Exception as snap_err:
                 logger.warning(f"Fast snapshot pre-inject skipped: {snap_err}")
@@ -1483,8 +1488,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     gui_detail = _describe_fast_gui_call(gui_args)
                     t_gui = time.perf_counter()
                     gui_action_name = str(gui_args.get("action") or "").strip()
+                    gui_is_final_req = bool(gui_args.get("is_final", False))
                     want_vision = _can_use_fast_vision() and (
-                        FAST_GUI_VISION_MODE == "on" or gui_action_name in ("re_observe", "observe")
+                        not gui_is_final_req or gui_action_name in ("re_observe", "observe")
                     )
 
                     gui_res = execute_fast_gui_action(gui_args, allow_vision=want_vision)
@@ -1571,13 +1577,16 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 time.sleep(0.65)
                 try:
                     from tools.SystemTools.GuiTools import get_fast_snapshot
-                    app_snap = get_fast_snapshot(max_age_s=0.0, include_image=False, force_refresh=True)
+                    want_app_img = _can_use_fast_vision()
+                    app_snap = get_fast_snapshot(max_age_s=0.0, include_image=want_app_img, force_refresh=True)
                     if app_snap and not app_snap.get("no_target_app"):
                         app_block = (
                             f"\n[ACTIVE_SCREEN]\n{app_snap['header']}\n"
                             f"Detected Elements ({len(app_snap.get('elements') or [])}):\n{app_snap['listing']}"
                         )
                         tool_result_messages[-1]["content"] = str(tool_result_messages[-1]["content"]) + app_block
+                        if want_app_img and app_snap.get("img_b64"):
+                            latest_image_b64 = app_snap["img_b64"]
                 except Exception:
                     pass
 

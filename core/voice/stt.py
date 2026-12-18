@@ -1581,8 +1581,8 @@ class UnifiedVoiceAssistant:
                                 self._vosk_silence_frames = 15
                                 self._vosk_partial_matched = False
 
-                        if triggered:
-                            logger.info(f"🎯 Wake word detected | matched_text='{matched_text}'")
+                    if triggered:
+                        logger.info(f"🎯 Wake word detected | matched_text='{matched_text}'")
 
                         try:
                             from core.brain.config import FAST_PREWARM_ENABLED
@@ -1653,7 +1653,6 @@ class UnifiedVoiceAssistant:
                             active_sid = self._dg_session_id
                         logger.info("👂 User command listening STARTED (max wait 4.0s, silence timeout 1.0s).")
                         self._set_status("listening", "Listening...", session_id=active_sid)
-
                 else:
                     if self._is_input_popup_active():
                         self._force_sleep_reset()
