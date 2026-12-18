@@ -2605,6 +2605,32 @@ def _build_fast_snapshot_sync(
 
     screen_size = screenshot.size
     fg_info = _get_hwnd_window_info(target_hwnd, screen_size) if target_hwnd else _get_foreground_window_info(screen_size)
+    fg_hwnd = int(fg_info.get("hwnd") or 0)
+
+    if scope != "full" and (not fg_hwnd or fg_info.get("is_overlay") or _is_jarvis_or_terminal_window(fg_hwnd)):
+        open_windows_hint = get_open_windows_hint(limit=8)
+        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+        logger.info(f"⚡ Fast GUI Snapshot (no-app-focused | {elapsed_ms}ms) | open_windows={bool(open_windows_hint)}")
+        snap = {
+            "ts": time.monotonic(),
+            "hwnd": 0,
+            "fg_info": fg_info,
+            "screen_size": screen_size,
+            "scope_label": "none",
+            "ocr_used": False,
+            "no_target_app": True,
+            "elements": [],
+            "header": f"Active Window: None (Jarvis console/overlay is focused) | Screen: {screen_size[0]}x{screen_size[1]}",
+            "listing": '(no target app focused — call gui(action="focus_window") using [OPEN_WINDOWS] or open the app via system_controller)',
+            "open_windows_hint": open_windows_hint,
+            "img": screenshot,
+            "img_b64": None,
+        }
+        with _FAST_LOCK:
+            _FAST_SNAPSHOT = snap
+            _FAST_ELEMENTS = []
+        return snap
+
     scope_label, crop_rect, include_taskbar = _resolve_capture_scope(scope, fg_info, screen_size)
     proc_lower = str(fg_info.get("process") or "").strip().lower()
     is_browser = proc_lower in _BROWSER_PROCESSES
@@ -2680,6 +2706,7 @@ def _build_fast_snapshot_sync(
         "screen_size": screen_size,
         "scope_label": scope_label,
         "ocr_used": ocr_used,
+        "no_target_app": False,
         "elements": elements,
         "header": header,
         "listing": listing,
@@ -3066,8 +3093,19 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
         enter_note = " + Enter" if press_enter else ""
         return True, f"Typed {len(text)} chars{enter_note}.", target_xy
 
+    _key_aliases = {
+        "windows": "win",
+        "super": "win",
+        "meta": "win",
+        "control": "ctrl",
+        "escape": "esc",
+        "return": "enter",
+        "del": "delete",
+    }
+
     if action == "press_key":
-        key = str(step_cmd.get("key") or "").strip()
+        raw_key = str(step_cmd.get("key") or "").strip().lower()
+        key = _key_aliases.get(raw_key, raw_key)
         if not key:
             return False, "'press_key' requires 'key'.", None
         with _suppress_fast_guard():
@@ -3075,13 +3113,39 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
         return True, f"Pressed key '{key}'.", None
 
     if action == "hotkey":
-        keys = step_cmd.get("keys") or []
-        clean_keys = [str(k) for k in keys if k] if isinstance(keys, list) else []
+        raw_keys = step_cmd.get("keys")
+        if isinstance(raw_keys, str):
+            raw_list = [k.strip() for k in re.split(r"[\s+,]+", raw_keys) if k.strip()]
+        elif isinstance(raw_keys, list):
+            raw_list = [str(k).strip() for k in raw_keys if str(k or "").strip()]
+        else:
+            raw_list = []
+        clean_keys = [_key_aliases.get(k.lower(), k.lower()) for k in raw_list]
         if not clean_keys:
             return False, "'hotkey' requires non-empty 'keys' array.", None
         with _suppress_fast_guard():
             pyautogui.hotkey(*clean_keys)
         return True, f"Pressed hotkey {clean_keys}.", None
+
+    if action == "wait":
+        try:
+            wait_sec = max(0.1, min(float(step_cmd.get("wait_seconds") or step_cmd.get("seconds") or 0.8), 4.0))
+        except (ValueError, TypeError):
+            wait_sec = 0.8
+        end_ts = time.perf_counter() + wait_sec
+        while time.perf_counter() < end_ts:
+            if is_fast_gui_aborted():
+                return False, f"Aborted: {get_fast_gui_abort_reason()}", None
+            time.sleep(min(0.05, max(0.01, end_ts - time.perf_counter())))
+        return True, f"Waited {wait_sec:.2f}s.", None
+
+    if action == "focus_window":
+        title = str(step_cmd.get("window_title") or step_cmd.get("text") or "").strip()
+        maximize = bool(step_cmd.get("maximize", False))
+        move_to_primary = bool(step_cmd.get("move_to_primary", True))
+        with _suppress_fast_guard():
+            ok, msg, _ = _focus_window_by_query(title, maximize=maximize, move_to_primary=move_to_primary)
+        return ok, msg, None
 
     if action in ("scroll_down", "scroll_up"):
         try:

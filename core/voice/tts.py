@@ -65,7 +65,7 @@ TTS_QUOTA_STATE_FILE = "Data/tts_quota_state.json"
 
 _SARVAM_COOLDOWN_SECONDS = 900.0
 _SARVAM_TRANSIENT_COOLDOWN_SECONDS = 120.0
-_EDGE_COOLDOWN_SECONDS = 900.0
+_EDGE_COOLDOWN_SECONDS = 1800.0
 _EDGE_STREAM_TIMEOUT = 7.5
 _MAX_CACHE_ITEMS = 32
 _MAX_CACHE_TEXT_LEN = 75
@@ -186,25 +186,36 @@ def _atomic_write_json(path: str, payload: dict):
 
 
 def _load_quota_state():
-    global _tts_limit_reached, _sarvam_cooldown_until
+    global _tts_limit_reached, _sarvam_cooldown_until, _edge_cooldown_until
     try:
         if os.path.exists(TTS_QUOTA_STATE_FILE):
             with open(TTS_QUOTA_STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            now = time.time()
             cooldown_until = float(data.get("cooldown_until", 0.0) or 0.0)
-            if cooldown_until > time.time():
-                with _state_lock:
+            edge_until = float(data.get("edge_cooldown_until", 0.0) or 0.0)
+            with _state_lock:
+                if cooldown_until > now:
                     _sarvam_cooldown_until = cooldown_until
                     _tts_limit_reached = True
+                if edge_until > now:
+                    _edge_cooldown_until = edge_until
     except Exception:
         pass
 
 
-def _save_quota_state(cooldown_until: float):
+def _save_quota_state(cooldown_until: float = None, edge_cooldown_until: float = None):
+    with _state_lock:
+        sarvam_val = _sarvam_cooldown_until if cooldown_until is None else float(cooldown_until)
+        edge_val = _edge_cooldown_until if edge_cooldown_until is None else float(edge_cooldown_until)
     with _file_lock:
         _atomic_write_json(
             TTS_QUOTA_STATE_FILE,
-            {"cooldown_until": float(cooldown_until), "ts": time.time()}
+            {
+                "cooldown_until": float(sarvam_val),
+                "edge_cooldown_until": float(edge_val),
+                "ts": time.time(),
+            }
         )
 
 
@@ -217,7 +228,7 @@ def _set_sarvam_cooldown(duration_seconds: float):
         _tts_limit_reached = True
         saved_until = _sarvam_cooldown_until
     if duration_seconds >= _SARVAM_COOLDOWN_SECONDS:
-        _save_quota_state(saved_until)
+        _save_quota_state(cooldown_until=saved_until)
 
 
 def _is_sarvam_available() -> bool:
@@ -240,6 +251,8 @@ def _set_edge_cooldown(duration_seconds: float):
         until = time.time() + float(duration_seconds)
         if until > _edge_cooldown_until:
             _edge_cooldown_until = until
+        saved_until = _edge_cooldown_until
+    _save_quota_state(edge_cooldown_until=saved_until)
 
 
 def _is_edge_available() -> bool:
@@ -687,8 +700,7 @@ async def _fetch_edge_tts_fallback(sentence: str, gen_id: int, cancel_event: thr
             err_str = str(e)
             if "403" in err_str:
                 saw_403 = True
-                if attempt == 0 and _try_repair_edge_clock_skew(e) and not _is_canceled(gen_id, cancel_event):
-                    continue
+                _try_repair_edge_clock_skew(e)
                 logger.warning("Edge-TTS returned 403 (blocked/clock-skew) — switching to Google TTS fallback")
                 break
             if attempt == 0 and not _is_canceled(gen_id, cancel_event):
