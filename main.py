@@ -66,6 +66,7 @@ _console_hwnd = None
 _tray_icon = None
 _tray_ready = False
 _hidden_to_tray = False
+_last_hidden_hwnd = None
 _executor = None
 _console_ctrl_handler_ref = None
 _restore_grace_until = 0.0
@@ -77,8 +78,11 @@ _close_hook_lock = threading.Lock()
 _swallow_lbuttonup_until = 0.0
 
 SW_HIDE = 0
+SW_SHOWNORMAL = 1
 SW_SHOW = 5
 SW_RESTORE = 9
+WM_SYSCOMMAND = 0x0112
+SC_RESTORE = 0xF120
 GA_ROOT = 2
 GA_ROOTOWNER = 3
 HWND_TOPMOST = wintypes.HWND(-1)
@@ -473,13 +477,56 @@ def lock_console_window(cols=96, rows=28, width_px=860, height_px=540, buffer_ro
     disable_quickedit()
 
 
+def _find_any_console_hwnd():
+    if platform.system() != "Windows" or not _user32 or not _kernel32:
+        return None
+    for cand in (_last_hidden_hwnd, _console_hwnd):
+        if cand and _user32.IsWindow(cand):
+            return cand
+    try:
+        raw_hwnd = _kernel32.GetConsoleWindow()
+        if raw_hwnd and _user32.IsWindow(raw_hwnd):
+            root = _user32.GetAncestor(raw_hwnd, GA_ROOTOWNER)
+            cand = root if (root and _user32.IsWindow(root)) else raw_hwnd
+            cls = _get_window_class(cand)
+            if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                return cand
+    except Exception:
+        pass
+    try:
+        wt_pids = _get_ancestor_wt_pids()
+        matched = []
+
+        def _enum_all(hwnd, lparam):
+            if not _user32.IsWindow(hwnd):
+                return True
+            cls = _get_window_class(hwnd)
+            if cls not in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"):
+                return True
+            title_l = _get_window_text(hwnd).lower()
+            w_pid = _get_window_pid(hwnd)
+            if "jarvis" in title_l or (wt_pids and w_pid in wt_pids):
+                matched.append(hwnd)
+            return True
+
+        cb = WNDENUMPROC(_enum_all)
+        _user32.EnumWindows(cb, 0)
+        if matched:
+            return matched[0]
+    except Exception:
+        pass
+    return get_console_hwnd(allow_probe=False)
+
+
 def hide_console_to_tray(hwnd=None):
-    global _hidden_to_tray
+    global _hidden_to_tray, _console_hwnd, _last_hidden_hwnd
     if platform.system() != "Windows" or not _user32 or not _tray_ready:
         return False
     try:
         target = hwnd or get_console_hwnd(allow_probe=False)
         if target and _user32.IsWindow(target):
+            _console_hwnd = target
+            _last_hidden_hwnd = target
             _hidden_to_tray = True
             _user32.ShowWindowAsync(target, SW_HIDE)
             return True
@@ -489,39 +536,60 @@ def hide_console_to_tray(hwnd=None):
 
 
 def restore_console():
-    global _restore_grace_until, _hidden_to_tray
-    if platform.system() == "Windows" and _user32 and _kernel32:
+    global _restore_grace_until, _hidden_to_tray, _console_hwnd, _last_hidden_hwnd
+    if platform.system() != "Windows" or not _user32 or not _kernel32:
+        return
+    try:
+        hwnd = _find_any_console_hwnd()
+        if not hwnd or not _user32.IsWindow(hwnd):
+            logger.warning("Tray restore skipped: console window handle not found.")
+            return
+
+        _console_hwnd = hwnd
+        _last_hidden_hwnd = hwnd
+        _restore_grace_until = time.time() + 2.5
+        _hidden_to_tray = False
+
+        _user32.ShowWindowAsync(hwnd, SW_RESTORE)
+        _user32.ShowWindow(hwnd, SW_SHOW)
+        if _user32.IsIconic(hwnd):
+            _user32.ShowWindow(hwnd, SW_RESTORE)
+            res = ctypes.c_size_t(0)
+            _user32.SendMessageTimeoutW(
+                hwnd,
+                WM_SYSCOMMAND,
+                SC_RESTORE,
+                0,
+                SMTO_ABORTIFHUNG,
+                100,
+                ctypes.byref(res),
+            )
+        else:
+            _user32.ShowWindow(hwnd, SW_SHOWNORMAL)
+
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+        fg_hwnd = _user32.GetForegroundWindow()
+        fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = _kernel32.GetCurrentThreadId()
+        target_tid = _user32.GetWindowThreadProcessId(hwnd, None)
+        attached_fg = False
+        attached_target = False
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+            attached_target = bool(_user32.AttachThreadInput(cur_tid, target_tid, True))
         try:
-            hwnd = _console_hwnd if (_console_hwnd and _user32.IsWindow(_console_hwnd)) else get_console_hwnd(allow_probe=False)
-            if hwnd:
-                _restore_grace_until = time.time() + 1.2
-                _hidden_to_tray = False
-                _user32.ShowWindow(hwnd, SW_SHOW)
-                if _user32.IsIconic(hwnd):
-                    _user32.ShowWindow(hwnd, SW_RESTORE)
-                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-                fg_hwnd = _user32.GetForegroundWindow()
-                fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-                cur_tid = _kernel32.GetCurrentThreadId()
-                target_tid = _user32.GetWindowThreadProcessId(hwnd, None)
-                attached_fg = False
-                attached_target = False
-                if fg_tid and fg_tid != cur_tid:
-                    attached_fg = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
-                if target_tid and target_tid != cur_tid and target_tid != fg_tid:
-                    attached_target = bool(_user32.AttachThreadInput(cur_tid, target_tid, True))
-                try:
-                    _user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
-                    _user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-                    _user32.BringWindowToTop(hwnd)
-                    _user32.SetForegroundWindow(hwnd)
-                finally:
-                    if attached_target:
-                        _user32.AttachThreadInput(cur_tid, target_tid, False)
-                    if attached_fg:
-                        _user32.AttachThreadInput(cur_tid, fg_tid, False)
-        except Exception:
-            pass
+            _user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+            _user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+            _user32.BringWindowToTop(hwnd)
+            _user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached_target:
+                _user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                _user32.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception as exc:
+        logger.warning(f"Failed to restore console from system tray: {exc}")
 
 
 def _set_thread_dpi_aware():
@@ -870,7 +938,10 @@ def start_tray_icon():
         return
 
     def show_window(icon, item):
-        restore_console()
+        def _do_restore():
+            time.sleep(0.05)
+            restore_console()
+        threading.Thread(target=_do_restore, daemon=True).start()
 
     def exit_app(icon, item):
         shutdown_jarvis(reason="System tray exit requested", exit_code=0)
