@@ -12,6 +12,7 @@ from core.logger.logger import logger
 from core.utils.utils import resolve_pronouns
 from core.ui.terminalUi import terminal_ui
 from core.ui.typing_status import update_typing_status, is_popup_running, launch_popup
+from core.ui.agent_status import update_fast_status
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
 from core.brain.Processor.FastBrain import fetch_from_groq, make_result, clean_json_string
 from core.brain.Processor.AgenticBrain import run_agentic_loop
@@ -435,6 +436,15 @@ def _finalize_reflex_response(
     terminal_ui.show_response(reply, brain="FAST", elapsed_s=elapsed_s, tags=tags)
 
     if not is_remote_silent:
+        update_fast_status(
+            "reflex",
+            "Reflex",
+            tool_detail,
+            elapsed_s=elapsed_s,
+            show_esc=False,
+            aura=False,
+            auto_hide_ms=950,
+        )
         if show_popup or is_popup_running():
             if not is_popup_running():
                 launch_popup()

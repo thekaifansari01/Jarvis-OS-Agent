@@ -35,6 +35,8 @@ from .net.ZmqListener import AgentZmqListener
 from .widgets.StatusOrb import StatusOrb
 from .widgets.IslandContainer import IslandContainer
 from .widgets.ObservationCard import ObservationCard
+from .widgets.FastHudPill import FastHudPill
+from .widgets.ScreenActionOverlay import ScreenActionOverlay
 from .core.FontRegistry import (
     install_substitutions, get_ui_font, get_hindi_font, get_code_font,
 )
@@ -310,8 +312,12 @@ class AgentPanel(QWidget):
         app.installEventFilter(self)
         app.aboutToQuit.connect(self._cleanup_resources)
 
+        self.fast_hud_pill = FastHudPill()
+        self.screen_overlay = ScreenActionOverlay()
+
         self.zmq_listener = AgentZmqListener()
         self.zmq_listener.status_received.connect(self.process_status_update)
+        self.zmq_listener.fast_status_received.connect(self.process_fast_status_update)
         self.zmq_listener.confirmation_requested.connect(self.show_confirmation_preview)
         self.zmq_listener.start()
 
@@ -337,6 +343,10 @@ class AgentPanel(QWidget):
             self.thought_render_timer.stop()
         if self._resize_relayout_timer.isActive():
             self._resize_relayout_timer.stop()
+        if hasattr(self, "fast_hud_pill"):
+            self.fast_hud_pill.stop_all()
+        if hasattr(self, "screen_overlay"):
+            self.screen_overlay.stop_all()
         if hasattr(self, "zmq_listener") and self.zmq_listener.isRunning():
             self.zmq_listener.stop()
 
@@ -1550,8 +1560,34 @@ class AgentPanel(QWidget):
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.show_panel()
 
+    def process_fast_status_update(self, data: dict):
+        if not isinstance(data, dict):
+            return
+        event_type = str(data.get("event") or "status")
+        if event_type == "hide":
+            self.fast_hud_pill.process_fast_update(data)
+            self.screen_overlay.process_fast_update(data)
+            return
+
+        if self.awaiting_confirmation:
+            return
+
+        if self.isVisible():
+            if self.current_step > 0:
+                return
+            self.hide_timer.stop()
+            self.hide_panel()
+
+        self.fast_hud_pill.process_fast_update(data)
+        self.screen_overlay.process_fast_update(data)
+
     def show_panel(self, animate=True):
         self.hide_timer.stop()
+
+        if hasattr(self, "fast_hud_pill"):
+            self.fast_hud_pill.hide_hud(immediate=True)
+        if hasattr(self, "screen_overlay"):
+            self.screen_overlay.hide_overlay(immediate=True)
 
         if self.hide_anim_group.state() == QPropertyAnimation.Running:
             self.hide_anim_group.stop()

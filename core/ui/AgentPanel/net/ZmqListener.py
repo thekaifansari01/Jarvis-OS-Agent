@@ -16,6 +16,7 @@ def _log_error(msg):
 
 class AgentZmqListener(QThread):
     status_received = pyqtSignal(dict)
+    fast_status_received = pyqtSignal(dict)
     confirmation_requested = pyqtSignal(dict)
 
     def __init__(self):
@@ -37,6 +38,7 @@ class AgentZmqListener(QThread):
         sub_socket.setsockopt(zmq.LINGER, 0)
         sub_socket.connect("tcp://127.0.0.1:5555")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "AGENT_UPDATE")
+        sub_socket.setsockopt_string(zmq.SUBSCRIBE, "FAST_UPDATE")
 
         confirm_pull = context.socket(zmq.PULL)
         confirm_pull.setsockopt(zmq.LINGER, 0)
@@ -72,29 +74,55 @@ class AgentZmqListener(QThread):
                 socks = dict(poller.poll(25))
 
                 if sub_socket in socks and socks[sub_socket] == zmq.POLLIN:
-                    latest_raw = None
-                    for _ in range(100):
+                    latest_agent_raw = None
+                    latest_fast_status = None
+
+                    for _ in range(120):
                         if not self._running:
                             break
                         try:
                             message = sub_socket.recv_string(flags=zmq.NOBLOCK)
-                            _, json_data = message.split(" ", 1)
-                            if '"step": 0' in json_data or '"step":0' in json_data or '"Initialized"' in json_data:
-                                parsed_special = json.loads(json_data)
-                                self.status_received.emit(parsed_special)
-                                latest_raw = None
-                            else:
-                                latest_raw = json_data
+                            if " " not in message:
+                                continue
+                            topic, json_data = message.split(" ", 1)
+
+                            if topic == "AGENT_UPDATE":
+                                if '"step": 0' in json_data or '"step":0' in json_data or '"Initialized"' in json_data:
+                                    parsed_special = json.loads(json_data)
+                                    self.status_received.emit(parsed_special)
+                                    latest_agent_raw = None
+                                else:
+                                    latest_agent_raw = json_data
+                            elif topic == "FAST_UPDATE":
+                                parsed_fast = json.loads(json_data)
+                                if not isinstance(parsed_fast, dict):
+                                    continue
+                                ev = parsed_fast.get("event", "status")
+                                st = parsed_fast.get("state", "")
+                                if ev in ("target", "hide") or st in ("done", "aborted", "warning", "error", "hide"):
+                                    if latest_fast_status is not None:
+                                        self.fast_status_received.emit(latest_fast_status)
+                                        latest_fast_status = None
+                                    self.fast_status_received.emit(parsed_fast)
+                                else:
+                                    latest_fast_status = parsed_fast
                         except zmq.Again:
                             break
                         except Exception as e:
                             _log_error(f"ZmqListener status decode error: {e}")
                             break
-                    if latest_raw is not None:
+
+                    if latest_agent_raw is not None:
                         try:
-                            self.status_received.emit(json.loads(latest_raw))
+                            self.status_received.emit(json.loads(latest_agent_raw))
                         except Exception as e:
                             _log_error(f"ZmqListener final decode error: {e}")
+
+                    if latest_fast_status is not None:
+                        try:
+                            self.fast_status_received.emit(latest_fast_status)
+                        except Exception as e:
+                            _log_error(f"ZmqListener fast decode error: {e}")
 
                 if confirm_pull in socks and socks[confirm_pull] == zmq.POLLIN:
                     for _ in range(100):

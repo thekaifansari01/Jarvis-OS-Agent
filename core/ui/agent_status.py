@@ -1,45 +1,130 @@
 import json
+import threading
 from datetime import datetime
 import zmq
 
-context = zmq.Context()
+_pub_lock = threading.Lock()
+context = zmq.Context.instance()
 socket = context.socket(zmq.PUB)
+socket.setsockopt(zmq.LINGER, 0)
 socket.bind("tcp://127.0.0.1:5555")
 
+
+def _publish(topic: str, payload: dict) -> None:
+    try:
+        wire = f"{topic} {json.dumps(payload, ensure_ascii=False)}"
+        with _pub_lock:
+            socket.send_string(wire)
+    except Exception:
+        pass
+
+
 def reset_agent_status():
-    """Boot time par call karna taaki purana stuck status clear ho jaye"""
     status = {
         "timestamp": datetime.now().isoformat(),
         "step": 0,
         "total_steps": 0,
-        "tokens": 0,  
+        "tokens": 0,
         "thought": "System Initialized...",
         "action": "idle",
         "action_detail": "",
-        "observation": ""
+        "observation": "",
     }
-    
-    socket.send_string(f"AGENT_UPDATE {json.dumps(status)}")
+    _publish("AGENT_UPDATE", status)
+    hide_fast_hud(immediate=True)
+
 
 def update_agent_status(
-    step: int, 
-    total_steps: int, 
-    thought: str, 
-    action: str = "", 
-    action_detail: str = "", 
-    observation: str = "", 
-    tokens: int = 0  # 
+    step: int,
+    total_steps: int,
+    thought: str,
+    action: str = "",
+    action_detail: str = "",
+    observation: str = "",
+    tokens: int = 0,
 ):
-    """Call this inside agent loop to update UI instantly via ZMQ"""
     status = {
         "timestamp": datetime.now().isoformat(),
         "step": step,
         "total_steps": total_steps,
-        "tokens": tokens,  
+        "tokens": tokens,
         "thought": thought,
         "action": action,
         "action_detail": action_detail,
-        "observation": observation[:200]
+        "observation": observation[:200],
     }
-    
-    socket.send_string(f"AGENT_UPDATE {json.dumps(status)}")
+    _publish("AGENT_UPDATE", status)
+
+
+def update_fast_status(
+    state: str,
+    title: str = "",
+    detail: str = "",
+    step: int = 0,
+    total_steps: int = 0,
+    elapsed_s: float = 0.0,
+    show_esc: bool = False,
+    aura=None,
+    auto_hide_ms: int = 0,
+):
+    payload = {
+        "event": "status",
+        "timestamp": datetime.now().isoformat(),
+        "state": str(state or "thinking"),
+        "title": str(title or "")[:48],
+        "detail": str(detail or "")[:120],
+        "step": int(step or 0),
+        "total_steps": int(total_steps or 0),
+        "elapsed_s": round(float(elapsed_s or 0.0), 2),
+        "show_esc": bool(show_esc),
+        "auto_hide_ms": int(auto_hide_ms or 0),
+    }
+    if aura is not None:
+        payload["aura"] = bool(aura)
+    _publish("FAST_UPDATE", payload)
+
+
+def emit_fast_target(
+    kind: str = "click",
+    x=None,
+    y=None,
+    bbox=None,
+    label: str = "",
+    accent: str = "gui",
+    duration_ms: int = 460,
+    screen_size=None,
+):
+    payload = {
+        "event": "target",
+        "timestamp": datetime.now().isoformat(),
+        "kind": str(kind or "click"),
+        "label": str(label or "")[:54],
+        "accent": str(accent or "gui"),
+        "duration_ms": int(duration_ms or 460),
+    }
+    if x is not None and y is not None:
+        try:
+            payload["x"] = int(x)
+            payload["y"] = int(y)
+        except (ValueError, TypeError):
+            pass
+    if bbox is not None and len(bbox) == 4:
+        try:
+            payload["bbox"] = [int(v) for v in bbox]
+        except (ValueError, TypeError):
+            pass
+    if screen_size is not None and len(screen_size) == 2:
+        try:
+            payload["screen_size"] = [int(screen_size[0]), int(screen_size[1])]
+        except (ValueError, TypeError):
+            pass
+    _publish("FAST_UPDATE", payload)
+
+
+def hide_fast_hud(immediate: bool = False):
+    payload = {
+        "event": "hide",
+        "timestamp": datetime.now().isoformat(),
+        "immediate": bool(immediate),
+    }
+    _publish("FAST_UPDATE", payload)

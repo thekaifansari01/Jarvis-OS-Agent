@@ -32,6 +32,7 @@ from core.brain.config import (
     FALLBACK_MODEL,
 )
 from core.ui.typing_status import update_typing_status, launch_popup, is_popup_running
+from core.ui.agent_status import update_fast_status, hide_fast_hud
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
 from core.ui.terminalUi import terminal_ui
 
@@ -771,6 +772,7 @@ def _execute_system_controller_live(
     metadata_tracker: dict,
     memory_instance=None,
     ephemeral: Optional[dict] = None,
+    is_remote_silent: bool = False,
 ) -> Tuple[Optional[str], str, bool]:
     try:
         args = json.loads(tool_args_str)
@@ -855,6 +857,10 @@ def _execute_system_controller_live(
     if sys_act:
         sys_parts.append(sys_act)
 
+    detail_preview = " · ".join(sys_parts) or "executing"
+    if not is_remote_silent:
+        update_fast_status("workspace", "System Control", detail_preview, aura=False)
+
     t_exec = time.perf_counter()
     obs_parts = []
 
@@ -909,6 +915,8 @@ def _handle_quick_web_search(
     t_search = time.perf_counter()
     logger.info(f"🔍 Quick web search initiated | query='{query}'")
     terminal_ui.show_tool_event("quick_web_search", query, status="running")
+    if not is_remote_silent:
+        update_fast_status("search", "Quick Search", query[:64], aura=False)
 
     if not is_remote_silent:
         if not is_popup_running():
@@ -1023,6 +1031,7 @@ def _handle_escalate_to_agentic(
         elif hasattr(memory_instance, "ephemeral") and isinstance(memory_instance.ephemeral, dict):
             is_silent = bool(memory_instance.ephemeral.pop("force_silent_agentic", False))
 
+    hide_fast_hud(immediate=True)
     logger.info(f"🔀 Escalation triggered | silent={is_silent} | reason: {reason or 'unspecified'} | command: '{raw_command[:80]}'")
     terminal_ui.show_tool_event("escalate_to_agentic", reason or "handing off to Agentic Brain", status="escalate")
 
@@ -1213,6 +1222,20 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         if is_gui_likely and not _GUI_FOLLOWUP_RE.search(raw_command):
             recent_messages = []
 
+        if not is_remote_silent:
+            if is_gui_likely:
+                update_fast_status(
+                    "gui",
+                    "Screen Control",
+                    "Inspecting active screen",
+                    step=1,
+                    total_steps=FAST_GUI_MAX_STEPS,
+                    show_esc=True,
+                    aura=True,
+                )
+            elif not is_proactive_reveal:
+                update_fast_status("thinking", "Fast Brain", raw_command[:64], aura=False)
+
         initial_screen_block = ""
         initial_screen_img_b64 = None
 
@@ -1282,11 +1305,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         final_response_text = ""
         executed_any_tool = False
         hallucination_retried = False
+        hud_terminal_emitted = False
 
         for step_idx in range(1, max_reflex_steps + 1):
             if guard_started:
                 from tools.SystemTools.GuiTools import is_fast_gui_aborted
                 if is_fast_gui_aborted():
+                    if not is_remote_silent:
+                        update_fast_status("aborted", "Stopped", "User override", show_esc=False, aura=False, auto_hide_ms=1200)
+                        hud_terminal_emitted = True
                     final_response_text = "[calm] Theek hai bhai, rok diya."
                     break
 
@@ -1305,6 +1332,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             )
 
             if stream_aborted:
+                if not is_remote_silent:
+                    update_fast_status("aborted", "Stopped", "User override", show_esc=False, aura=False, auto_hide_ms=1200)
+                    hud_terminal_emitted = True
                 final_response_text = "[calm] Theek hai bhai, rok diya."
                 break
 
@@ -1410,6 +1440,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         metadata_tracker,
                         memory_instance=memory_instance,
                         ephemeral=ephemeral,
+                        is_remote_silent=is_remote_silent,
                     )
                     handoff_steps.append(f"system_controller -> {obs_text[:180]}")
                     tool_result_messages.append({
@@ -1486,6 +1517,17 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         guard_started = True
 
                     gui_detail = _describe_fast_gui_call(gui_args)
+                    if not is_remote_silent:
+                        update_fast_status(
+                            "gui",
+                            "Screen Control",
+                            gui_detail,
+                            step=step_idx,
+                            total_steps=max_reflex_steps,
+                            show_esc=True,
+                            aura=True,
+                        )
+
                     t_gui = time.perf_counter()
                     gui_action_name = str(gui_args.get("action") or "").strip()
                     gui_is_final_req = bool(gui_args.get("is_final", False))
@@ -1499,12 +1541,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
                     if gui_status == "aborted":
                         terminal_ui.show_tool_event("gui", gui_detail, status="cancelled", duration_s=gui_dur)
+                        if not is_remote_silent:
+                            update_fast_status("aborted", "Stopped", "User override", show_esc=False, aura=False, auto_hide_ms=1200)
+                            hud_terminal_emitted = True
                         aborted_reply = "[calm] Theek hai bhai, rok diya."
                         break
 
                     if gui_status == "safety_brake":
                         s_label = gui_res.get("safety_label") or "ye action"
                         terminal_ui.show_tool_event("gui", f"safety brake: {s_label}", status="cancelled", duration_s=gui_dur)
+                        if not is_remote_silent:
+                            update_fast_status("warning", "Safety Brake", f"Confirm '{s_label}'", show_esc=False, aura=True, auto_hide_ms=4500)
+                            hud_terminal_emitted = True
                         safety_reply = f"[focused] Bhai, '{s_label}' risky action lag raha hai — pakka click kar doon?"
                         break
 
@@ -1673,6 +1721,20 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
 
         if not is_remote_silent:
+            if not hud_terminal_emitted:
+                if executed_any_tool:
+                    clean_done = re.sub(r"^\s*\[[^\]]+\]\s*", "", result["response"] or "").strip()
+                    update_fast_status(
+                        "done",
+                        "Done",
+                        clean_done[:64],
+                        elapsed_s=time.perf_counter() - start_ts,
+                        show_esc=False,
+                        aura=False,
+                        auto_hide_ms=1150,
+                    )
+                else:
+                    hide_fast_hud(immediate=False)
             if allow_live_popup or is_popup_running():
                 if not is_popup_running():
                     launch_popup()
@@ -1687,6 +1749,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 from tools.SystemTools.GuiTools import is_fast_gui_aborted
                 if is_fast_gui_aborted():
                     abort_msg = "[calm] Theek hai bhai, rok diya."
+                    if not is_remote_silent:
+                        update_fast_status("aborted", "Stopped", "User override", show_esc=False, aura=False, auto_hide_ms=1200)
                     terminal_ui.show_response(
                         abort_msg,
                         brain="FAST",
@@ -1708,6 +1772,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         err_msg = "[sad] Bhai, Fast Brain mein kuch gadbad ho gayi. Please dubara try karo."
         terminal_ui.show_notice("FastBrain", str(e)[:140], level="error")
         if not is_remote_silent:
+            update_fast_status("error", "Fast Brain Error", str(e)[:60], show_esc=False, aura=False, auto_hide_ms=1800)
             update_typing_status("completed", err_msg)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()

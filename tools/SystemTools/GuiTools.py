@@ -86,6 +86,8 @@ _JARVIS_OVERLAY_TITLES = {
     "jarvisresponsepopup",
     "jarvisinputpopup",
     "jarvissttpopup",
+    "jarvisfasthudpill",
+    "jarvisfastoverlay",
 }
 
 _BROWSER_PROCESSES = {
@@ -2995,6 +2997,63 @@ def _wait_for_fast_settle(
     return prev_img, changed
 
 
+def _emit_fast_overlay(kind: str, x=None, y=None, bbox=None, label: str = "", accent: str = "gui", duration_ms: int = 460):
+    try:
+        from core.ui.agent_status import emit_fast_target
+        emit_fast_target(
+            kind=kind,
+            x=x,
+            y=y,
+            bbox=bbox,
+            label=label,
+            accent=accent,
+            duration_ms=duration_ms,
+            screen_size=_get_primary_screen_size(),
+        )
+    except Exception:
+        pass
+
+
+def _emit_safety_brake_overlay(gui_cmd: dict, elements_snapshot: list, risky_label: str):
+    def _find_target(step_dict: dict):
+        eid = step_dict.get("element_id")
+        if eid is not None:
+            try:
+                eid_int = int(eid)
+                if 1 <= eid_int <= len(elements_snapshot):
+                    el = elements_snapshot[eid_int - 1]
+                    cx, cy = _element_center(el)
+                    return cx, cy, el.get("bbox")
+            except (ValueError, TypeError):
+                pass
+        rx, ry = step_dict.get("x"), step_dict.get("y")
+        if rx is not None and ry is not None:
+            try:
+                return int(rx), int(ry), None
+            except (ValueError, TypeError):
+                pass
+        return None, None, None
+
+    tx, ty, tbox = _find_target(gui_cmd)
+    if tx is None and str(gui_cmd.get("action") or "").strip() == "sequence":
+        for sub in gui_cmd.get("steps") or []:
+            if isinstance(sub, dict):
+                tx, ty, tbox = _find_target(sub)
+                if tx is not None:
+                    break
+
+    if tx is not None or tbox is not None:
+        _emit_fast_overlay(
+            kind="safety_brake",
+            x=tx,
+            y=ty,
+            bbox=tbox,
+            label=f"Safety Brake · {risky_label[:30]}",
+            accent="warning",
+            duration_ms=3400,
+        )
+
+
 def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
     if is_fast_gui_aborted():
         return False, f"Aborted: {get_fast_gui_abort_reason()}", None
@@ -3048,6 +3107,15 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
 
         x, y = _element_center(resolved_el)
         logger.info(f"⚡ {action} -> #{resolved_idx} '{resolved_el['text'][:45]}' @({x},{y})")
+        _emit_fast_overlay(
+            kind="click",
+            x=x,
+            y=y,
+            bbox=resolved_el.get("bbox"),
+            label=f"#{resolved_idx} · {resolved_el['text'][:30]}",
+            accent="gui",
+            duration_ms=480,
+        )
         with _suppress_fast_guard(), _dodge_overlays_for_points([(x, y)]):
             pyautogui.moveTo(x, y, duration=_FAST_MOVE_DURATION)
             if action == "click_by_id":
@@ -3068,6 +3136,14 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
             y = max(1, min(sh - 2, int(y)))
         except (ValueError, TypeError):
             return False, "'x' and 'y' must be valid integers.", None
+        _emit_fast_overlay(
+            kind="click",
+            x=x,
+            y=y,
+            label=action.replace("_", " ").title(),
+            accent="gui",
+            duration_ms=460,
+        )
         with _suppress_fast_guard(), _dodge_overlays_for_points([(x, y)]):
             pyautogui.moveTo(x, y, duration=_FAST_MOVE_DURATION)
             if action in ("click", "left_click"):
@@ -3089,6 +3165,7 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
         clear_first = bool(step_cmd.get("clear_first", False))
         press_enter = bool(step_cmd.get("press_enter", False))
         target_xy = None
+        target_bbox = None
 
         if (x is None or y is None) and eid is not None:
             try:
@@ -3113,14 +3190,26 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
             if el is None:
                 return False, f"element_id {eid} invalid (1-{len(elements_snapshot)}).", None
             x, y = _element_center(el)
+            target_bbox = el.get("bbox")
 
         with _suppress_fast_guard():
             if x is not None and y is not None:
                 try:
-                    x, y = int(x), int(y)
+                    sw, sh = _get_primary_screen_size()
+                    x = max(1, min(sw - 2, int(x)))
+                    y = max(1, min(sh - 2, int(y)))
                 except (ValueError, TypeError):
                     return False, "'x' and 'y' must be valid integers.", None
                 target_xy = (x, y)
+                _emit_fast_overlay(
+                    kind="type",
+                    x=x,
+                    y=y,
+                    bbox=target_bbox,
+                    label=f"Typing · {text[:24]}",
+                    accent="gui",
+                    duration_ms=540,
+                )
                 with _dodge_overlays_for_points([(x, y)]):
                     pyautogui.moveTo(x, y, duration=_FAST_MOVE_DURATION)
                     pyautogui.click()
@@ -3225,9 +3314,11 @@ def _execute_fast_primitive(step_cmd: dict, elements_snapshot: list):
             sx, sy, ex, ey = int(sx), int(sy), int(ex), int(ey)
         except (ValueError, TypeError):
             return False, "Coordinates must be valid integers.", None
+        _emit_fast_overlay(kind="click", x=sx, y=sy, label="Drag Start", accent="gui", duration_ms=420)
         with _suppress_fast_guard(), _dodge_overlays_for_points([(sx, sy), (ex, ey)]):
             pyautogui.moveTo(sx, sy, duration=_FAST_MOVE_DURATION)
             pyautogui.dragTo(ex, ey, duration=0.2, button="left")
+        _emit_fast_overlay(kind="click", x=ex, y=ey, label="Drop", accent="gui", duration_ms=420)
         return True, f"Dragged ({sx},{sy}) -> ({ex},{ey}).", (ex, ey)
 
     return False, f"Unsupported fast GUI action '{action}'.", None
@@ -3372,6 +3463,7 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
 
         risky_label = _check_fast_safety_brake(gui_cmd, elements_snapshot)
         if risky_label:
+            _emit_safety_brake_overlay(gui_cmd, elements_snapshot, risky_label)
             msg = f"SAFETY_BRAKE: Target '{risky_label}' looks destructive or high-stakes. Ask user for confirmation before clicking."
             logger.warning(f"🛡️ Fast GUI safety brake triggered on '{risky_label}'.")
             return _resp(False, "safety_brake", msg, safety_label=risky_label)
