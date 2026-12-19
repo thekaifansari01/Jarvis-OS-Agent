@@ -168,6 +168,7 @@ _FAST_UIA_BUDGET_S = 0.38
 _FAST_BROWSER_UIA_BUDGET_S = 0.48
 _FAST_JPEG_MAX_WIDTH = 1280
 _FAST_JPEG_QUALITY = 80
+_MAX_FAST_OCR_WIDTH = 640
 
 _VK_ESCAPE = 0x1B
 
@@ -674,9 +675,31 @@ def _get_foreground_window_info(screen_size=None):
         if not hwnd:
             return default_info
 
-        title = _get_hwnd_title(hwnd) or "Untitled"
+        raw_title = _get_hwnd_title(hwnd)
         cls_name = _get_hwnd_class(hwnd)
         proc = _get_hwnd_process_name(hwnd)
+        title = raw_title
+        if not title:
+            owner_title = ""
+            try:
+                owner_hwnd = int(user32.GetWindow(wintypes.HWND(hwnd), 4) or 0)
+                if owner_hwnd:
+                    owner_title = _get_hwnd_title(owner_hwnd)
+                if not owner_title:
+                    root_owner = int(user32.GetAncestor(wintypes.HWND(hwnd), 3) or 0)
+                    if root_owner and root_owner != hwnd:
+                        owner_title = _get_hwnd_title(root_owner)
+            except Exception:
+                owner_title = ""
+            if owner_title:
+                title = f"{owner_title} [Popup]"
+            elif proc.lower() in ("systemsettings.exe", "applicationframehost.exe"):
+                title = "Settings [Popup]"
+            elif proc:
+                stem = proc[:-4] if proc.lower().endswith(".exe") else proc
+                title = f"{stem} [Popup]"
+            else:
+                title = "Untitled"
         is_overlay = _is_jarvis_overlay_title(title)
         x1, y1, x2, y2 = _get_window_rect_win32(hwnd)
         w = max(0, x2 - x1)
@@ -881,7 +904,7 @@ def _resolve_capture_scope(scope_req, fg_info, screen_size):
     return "window", crop_rect, False
 
 
-def _list_visible_windows():
+def _list_visible_windows(include_cloaked: bool = False):
     if platform.system() != "Windows":
         return []
 
@@ -897,7 +920,7 @@ def _list_visible_windows():
             h_int = int(hwnd)
             if not user32.IsWindowVisible(hwnd):
                 return True
-            if _is_window_cloaked(h_int):
+            if not include_cloaked and _is_window_cloaked(h_int):
                 return True
             title = _get_hwnd_title(h_int)
             if not title or _is_jarvis_overlay_title(title):
@@ -945,37 +968,46 @@ def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: 
     if not q:
         return False, "Missing 'window_title' parameter.", None
 
-    windows = _list_visible_windows()
-    if not windows:
-        return False, "No visible desktop windows found.", None
+    def _pick_best(win_list):
+        chosen = None
+        top_score = -1
+        for win in win_list:
+            title_l = win["title"].lower()
+            proc_l = win["process"].lower()
+            proc_stem = proc_l[:-4] if proc_l.endswith(".exe") else proc_l
+            score = 0
+            if q == title_l or q == proc_l or q == proc_stem:
+                score = 100
+            elif q in proc_stem or (proc_stem and proc_stem in q):
+                score = 80
+            elif q in title_l:
+                score = 70
+            else:
+                ratio = max(
+                    difflib.SequenceMatcher(None, q, title_l).ratio(),
+                    difflib.SequenceMatcher(None, q, proc_stem).ratio() if proc_stem else 0.0,
+                )
+                if ratio >= 0.58:
+                    score = int(ratio * 60)
+            if score > 0 and not win["minimized"]:
+                score += 5
+            if score > top_score:
+                top_score = score
+                chosen = win
+        return chosen, top_score
 
-    best = None
-    best_score = -1
-    for win in windows:
-        title_l = win["title"].lower()
-        proc_l = win["process"].lower()
-        proc_stem = proc_l[:-4] if proc_l.endswith(".exe") else proc_l
-        score = 0
-        if q == title_l or q == proc_l or q == proc_stem:
-            score = 100
-        elif q in proc_stem or (proc_stem and proc_stem in q):
-            score = 80
-        elif q in title_l:
-            score = 70
-        else:
-            ratio = max(
-                difflib.SequenceMatcher(None, q, title_l).ratio(),
-                difflib.SequenceMatcher(None, q, proc_stem).ratio() if proc_stem else 0.0,
-            )
-            if ratio >= 0.58:
-                score = int(ratio * 60)
-        if score > 0 and not win["minimized"]:
-            score += 5
-        if score > best_score:
-            best_score = score
-            best = win
+    windows = _list_visible_windows(include_cloaked=False)
+    best, best_score = _pick_best(windows) if windows else (None, -1)
 
     if not best or best_score <= 0:
+        all_windows = _list_visible_windows(include_cloaked=True)
+        best, best_score = _pick_best(all_windows) if all_windows else (None, -1)
+        if not windows:
+            windows = all_windows
+
+    if not best or best_score <= 0:
+        if not windows:
+            return False, "No visible desktop windows found.", None
         avail = ", ".join(f"'{w['title'][:45]}' ({w['process']})" for w in windows[:12])
         return False, f"No open window matching '{query}'. Open windows: {avail}", None
 
@@ -1014,9 +1046,9 @@ def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: 
             user32.ShowWindow(wintypes.HWND(hwnd), _SW_MAXIMIZE)
             time.sleep(0.08)
 
-        fg_hwnd = user32.GetForegroundWindow()
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
         cur_tid = kernel32.GetCurrentThreadId()
-        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), None) if fg_hwnd else 0
         target_tid = user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
         attached_fg = False
         attached_target = False
@@ -1041,7 +1073,7 @@ def _focus_window_by_query(query: str, maximize: bool = False, move_to_primary: 
         return False, f"Failed to focus window '{best['title']}': {e}", None
 
 
-def _detect_text_elements(img, crop_rect=None, upscale=1.0, exclude_rects=None):
+def _detect_text_elements(img, crop_rect=None, upscale=1.0, exclude_rects=None, max_width=_MAX_OCR_WIDTH):
     ocr = _get_ocr()
     if not ocr or img is None:
         return []
@@ -1064,8 +1096,8 @@ def _detect_text_elements(img, crop_rect=None, upscale=1.0, exclude_rects=None):
     if upscale > 1.0:
         scale = float(upscale)
         work_img = work_img.resize((int(w_w * scale), int(w_h * scale)), _RESAMPLE_LANCZOS)
-    elif w_w > _MAX_OCR_WIDTH:
-        scale = _MAX_OCR_WIDTH / float(w_w)
+    elif w_w > max_width:
+        scale = max_width / float(w_w)
         work_img = work_img.resize((int(w_w * scale), int(w_h * scale)), _RESAMPLE_BILINEAR)
 
     arr = np.array(work_img)
@@ -1134,7 +1166,7 @@ def _extract_uia_label_and_value(ctrl, role, deadline=None):
     if not label and val_text:
         label = val_text
 
-    if not label:
+    if not label and (deadline is None or time.perf_counter() < deadline):
         try:
             legacy = ctrl.GetLegacyIAccessiblePattern()
             if legacy:
@@ -1144,7 +1176,7 @@ def _extract_uia_label_and_value(ctrl, role, deadline=None):
         except Exception:
             pass
 
-    if not label:
+    if not label and (deadline is None or time.perf_counter() < deadline):
         try:
             help_text = (ctrl.HelpText or "").strip()
             if help_text:
@@ -1293,8 +1325,8 @@ def _detect_uia_elements_impl(
             except Exception:
                 continue
 
-            if len(children) > 70:
-                children = children[:70]
+            if len(children) > 45:
+                children = children[:45]
 
             for child in children:
                 if time.perf_counter() > deadline or len(elements) >= max_count:
@@ -1804,6 +1836,13 @@ def get_last_prewarmed_hwnd(max_age_s: float = 90.0) -> int:
     return 0
 
 
+def clear_prewarmed_hwnd() -> None:
+    global _FAST_HOTKEY_TARGET_HWND, _FAST_HOTKEY_TARGET_TS
+    with _FAST_LOCK:
+        _FAST_HOTKEY_TARGET_HWND = 0
+        _FAST_HOTKEY_TARGET_TS = 0.0
+
+
 def focus_hwnd_direct(hwnd: int) -> bool:
     if platform.system() != "Windows" or not hwnd:
         return False
@@ -1817,9 +1856,9 @@ def focus_hwnd_direct(hwnd: int) -> bool:
             return True
         if user32.IsIconic(h_win):
             user32.ShowWindow(h_win, _SW_RESTORE)
-        fg_hwnd = user32.GetForegroundWindow()
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
         cur_tid = kernel32.GetCurrentThreadId()
-        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), None) if fg_hwnd else 0
         target_tid = user32.GetWindowThreadProcessId(h_win, None)
         attached_fg = False
         attached_target = False
@@ -3260,7 +3299,7 @@ def _build_fast_snapshot_sync(
             target_hwnd=fg_hwnd or target_hwnd,
         )
 
-    run_ocr = (ocr_req == "on") or (ocr_req == "auto" and len(uia_els) < 4)
+    run_ocr = (ocr_req == "on") or (ocr_req == "auto" and len(uia_els) == 0 and not encode_image)
     text_els = []
     ocr_used = False
     if run_ocr:
@@ -3268,7 +3307,13 @@ def _build_fast_snapshot_sync(
         unexcluded_overlay_rects = [
             ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
         ]
-        text_els = _detect_text_elements(screenshot, crop_rect, 1.0, unexcluded_overlay_rects)
+        text_els = _detect_text_elements(
+            screenshot,
+            crop_rect,
+            1.0,
+            unexcluded_overlay_rects,
+            max_width=_MAX_FAST_OCR_WIDTH,
+        )
 
     elements = _merge_elements(text_els, uia_els, screen_size, fg_info)[:_FAST_MAX_ELEMENTS]
     header = _format_window_header(fg_info, screen_size, scope_label=scope_label, ocr_used=ocr_used)

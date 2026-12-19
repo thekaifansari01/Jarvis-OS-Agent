@@ -300,12 +300,32 @@ _REFLEX_MULTI_INTENT_RE = re.compile(
 )
 
 _REFLEX_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|please|plz|zara|ek\s+kaam\s+kar(?:o|na)?)\b[\s,!.:-]*)+",
+    r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|please|plz|zara|ek\s+kaam\s+k(?:a)?r(?:o|na)?)\b[\s,!.:-]*)+",
     re.IGNORECASE,
 )
 
 _REFLEX_EXCLUDE_SCREENSHOT_RE = re.compile(
     r"\b(analyze|analyse|read|describe|explain|dekho|dikhao|send|bhejo|bhej|whatsapp|telegram|email|mail|edit|mobile|phone)\b",
+    re.IGNORECASE,
+)
+
+_REFLEX_APP_COMPLEX_RE = re.compile(
+    r"\b(then|phir|fir|baad\s+mein|uske\s+baad|type|likho|click|search|play|scroll|"
+    r"youtube|google|github|gmail|instagram|facebook|twitter|reddit|amazon|flipkart|netflix|"
+    r"weather|email|mail|whatsapp|telegram|file|folder|code|script|url|http|www\.|"
+    r"about|dark\s+mode|light\s+mode|volume|brightness|screenshot)\b|\.[a-z]{2,4}\b",
+    re.IGNORECASE,
+)
+
+_REFLEX_APP_BLOCKLIST = {
+    "tab", "new tab", "last tab", "this tab", "current tab", "window", "this window",
+    "menu", "link", "button", "video", "page", "file", "folder", "dialog", "popup",
+    "screen", "pc", "laptop", "system", "computer", "volume", "sound", "brightness",
+    "it", "this", "that", "ye", "wo", "app", "apps", "all", "sab", "everything",
+}
+
+_REFLEX_APP_FILLER_RE = re.compile(
+    r"^(?:the|my|mera|meri|mere|app|apps|application|ko)\s+|\s+(?:app|apps|dono|both|ko|please|pls|plz)$",
     re.IGNORECASE,
 )
 
@@ -464,6 +484,105 @@ def _finalize_reflex_response(
     )
 
 
+def _parse_reflex_app_targets(raw_segment: str) -> Optional[List[str]]:
+    parts = [p.strip() for p in re.split(r"\s*(?:,|\band\b|\baur\b|&)\s*", raw_segment) if p.strip()]
+    if not parts or len(parts) > 4:
+        return None
+    apps: List[str] = []
+    seen = set()
+    for part in parts:
+        token = _REFLEX_APP_FILLER_RE.sub("", part).strip()
+        token = _REFLEX_APP_FILLER_RE.sub("", token).strip()
+        if not token or token in _REFLEX_APP_BLOCKLIST:
+            return None
+        if len(token.split()) > 3 or not re.match(r"^[a-z0-9][a-z0-9 +._-]{0,28}$", token):
+            return None
+        if token not in seen:
+            apps.append(token)
+            seen.add(token)
+    return apps if apps else None
+
+
+def _try_reflex_open_close_apps(
+    cleaned: str,
+    start_ts: float,
+    memory_instance=None,
+) -> Optional[Dict[str, Any]]:
+    if len(cleaned) > 58 or len(cleaned.split()) > 8 or _REFLEX_APP_COMPLEX_RE.search(cleaned):
+        return None
+
+    mode = None
+    target_segment = ""
+
+    m_open_en = re.match(r"^(?:open|launch|start)\s+(.+)$", cleaned)
+    m_open_hi = re.match(r"^(.+?)\s+(?:kholo|khol\s*do|kholdo|open\s*k(?:a)?r(?:o|do)?|chalu\s*k(?:a)?r(?:o|do)?)$", cleaned)
+    m_close_en = re.match(r"^(?:close|quit|exit|kill)\s+(.+)$", cleaned)
+    m_close_hi = re.match(r"^(.+?)\s+(?:band\s*k(?:a)?r(?:o|do)?|close\s*k(?:a)?r(?:o|do)?)$", cleaned)
+
+    if m_open_en:
+        mode, target_segment = "open", m_open_en.group(1)
+    elif m_open_hi:
+        mode, target_segment = "open", m_open_hi.group(1)
+    elif m_close_en:
+        mode, target_segment = "close", m_close_en.group(1)
+    elif m_close_hi:
+        mode, target_segment = "close", m_close_hi.group(1)
+    else:
+        return None
+
+    apps = _parse_reflex_app_targets(target_segment)
+    if not apps:
+        return None
+
+    if mode == "open":
+        from tools.OpenCloseApps.open_any import open_any_app
+        opened = open_any_app(apps)
+        if not opened:
+            return None
+        try:
+            from tools.SystemTools.GuiTools import clear_prewarmed_hwnd
+            clear_prewarmed_hwnd()
+        except Exception:
+            pass
+        names_str = ", ".join(opened)
+        reply = f"[cheerful] {names_str} khol diya." if len(opened) == 1 else f"[cheerful] {names_str} khol diye."
+        return _finalize_reflex_response(
+            reply,
+            start_ts,
+            "system_controller",
+            f"open {names_str}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": list(opened), "apps_closed": [], "files_touched": [], "system_events": []},
+            show_popup=False,
+        )
+
+    from tools.OpenCloseApps.close_any import close_any_app
+    closed = close_any_app(apps)
+    if closed:
+        names_str = ", ".join(closed)
+        reply = f"[calm] {names_str} band kar diya." if len(closed) == 1 else f"[calm] {names_str} band kar diye."
+        return _finalize_reflex_response(
+            reply,
+            start_ts,
+            "system_controller",
+            f"close {names_str}",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": list(closed), "files_touched": [], "system_events": []},
+            show_popup=False,
+        )
+
+    req_str = ", ".join(apps)
+    return _finalize_reflex_response(
+        f"[calm] {req_str} abhi open nahi tha.",
+        start_ts,
+        "system_controller",
+        f"close {req_str} (not running)",
+        memory_instance=memory_instance,
+        metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": []},
+        show_popup=False,
+    )
+
+
 def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, Any]]:
     if not FAST_LOCAL_REFLEX_ENABLED:
         return None
@@ -473,10 +592,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
         return None
 
     cleaned = _REFLEX_PREFIX_RE.sub("", raw.lower()).strip(" ?!.,")
-    if not cleaned or _REFLEX_MULTI_INTENT_RE.search(cleaned):
+    if not cleaned:
         return None
 
     start_ts = time.perf_counter()
+
+    app_reflex = _try_reflex_open_close_apps(cleaned, start_ts, memory_instance)
+    if app_reflex is not None:
+        return app_reflex
+
+    if _REFLEX_MULTI_INTENT_RE.search(cleaned):
+        return None
 
     if re.match(r"^(?:volume|awaaz|sound)\s+(?:mute|band(?:\s+kar(?:o|do)?)?|zero|0)$|^mute(?:\s+(?:volume|sound|awaaz))?$", cleaned):
         from tools.SystemTools.SystemTools import SystemController

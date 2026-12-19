@@ -65,9 +65,19 @@ _SCREEN_NEED_RE = re.compile(
 )
 
 _HALLUCINATED_ACTION_RE = re.compile(
-    r"\b(ho\s+gaya|kar\s+diya|kardiya|kar\s+di|maar\s+diya|de\s+diya|khol\s+diya|"
-    r"band\s+kar\s+diya|type\s+kar|click\s+kar|clicked|typed|pressed|scrolled|"
-    r"switched|opened|closed|submitted|done\s+bhai|done\s+sir)\b",
+    r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|maar\s+diy[ae]|de\s+diy[ae]|"
+    r"khol\s+diy[ae]|khol\s+di|band\s+kar\s+diy[ae]|band\s+kar\s+di|chala\s+diy[ae]|"
+    r"set\s+kar\s+diy[ae]|badha\s+diy[ae]|kam\s+kar\s+diy[ae]|mute\s+kar\s+diy[ae]|"
+    r"type\s+kar|click\s+kar|clicked|typed|pressed|scrolled|launched|muted|unmuted|"
+    r"switched|opened|closed|submitted|locked|saved|captured|done\s+bhai|done\s+sir)\b",
+    re.IGNORECASE,
+)
+
+_ACTION_INTENT_RE = re.compile(
+    r"\b(open|launch|start|close|quit|exit|kholo|khol\s*do|khol\s*ke|khol\s*kar|band\s*k(?:a)?r(?:o|do)?|"
+    r"volume|awaaz|sound|mute|unmute|brightness|screenshot|lock\s*(?:pc|screen|laptop|computer)|"
+    r"sleep\s*(?:pc|laptop|computer)|play|chalao|bajao|youtube|weather|mausam|temperature|"
+    r"live\s+score|match\s+score|price|latest\s+news|breaking\s+news)\b",
     re.IGNORECASE,
 )
 
@@ -77,10 +87,14 @@ _GUI_FOLLOWUP_RE = re.compile(
 )
 
 _APP_LAUNCH_FIRST_RE = re.compile(
-    r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|please|plz|zara)\b[\s,!.:-]*)*"
-    r"(?:open|launch|start|kholo|khol\s*do|khol\s*ke|khol\s*kar|kholkar)\s+"
+    r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|please|plz|zara|ek\s+kaam\s+k(?:a)?r(?:o|na)?|ki)\b[\s,!.:-]*)*"
+    r"(?:(?:open|launch|start|kholo|khol\s*do|khol\s*ke|khol\s*kar|kholkar)\s+"
     r"(?!(?:new\s+tab|tab|link|this|that|it|menu|button|video|result|first|second|third|dropdown|popup|ye|wo)\b)"
-    r"[a-z0-9_. -]{2,32}?\s+(?:and|aur|then|phir|fir|ke|kar|karke|pe|par|mein|me)\b",
+    r"[a-z0-9_. -]{2,32}?\s+(?:and|aur|then|phir|fir|ke|kar|karke|pe|par|mein|me)\b|"
+    r"(?!(?:new\s+tab|tab|link|this|that|it|menu|button|video|result|first|second|third|dropdown|popup|ye|wo|is|us|yahan)\b)"
+    r"[a-z0-9_. -]{2,32}?\s+(?:(?:open|launch|start)\s+k(?:a)?r(?:ke|kar)|khol\s*(?:ke|kar)|kholkar|"
+    r"(?:open|launch|start|kholo|khol)\s*(?:k(?:a)?r(?:o|do)?|do)?\s+"
+    r"(?:and|aur|then|phir|fir|uske|usme|us\s+mein|us\s+ke|pe|par|mein|me))\b)",
     re.IGNORECASE,
 )
 
@@ -346,6 +360,10 @@ def _needs_screen_context(command: str) -> bool:
 
 def _is_app_launch_first(command: str) -> bool:
     return bool(_APP_LAUNCH_FIRST_RE.search(command or ""))
+
+
+def _needs_action_tool(command: str) -> bool:
+    return bool(_ACTION_INTENT_RE.search(command or ""))
 
 
 def _strip_images_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1339,7 +1357,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.append({"role": "user", "content": first_user_content})
 
         tools = None if is_proactive_reveal else _build_fast_brain_tools()
-        allow_live_popup = not is_gui_likely
+        is_action_likely = (not is_proactive_reveal) and (is_gui_likely or _needs_action_tool(raw_command))
+        allow_live_popup = not is_action_likely
 
         if not is_remote_silent and allow_live_popup:
             launch_popup()
@@ -1369,13 +1388,14 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     final_response_text = "[calm] Theek hai bhai, rok diya."
                     break
 
-            use_stream = is_proactive_reveal or (not is_gui_likely and step_idx == 1)
+            use_stream = is_proactive_reveal or (not is_action_likely and step_idx == 1)
             step_max_tokens = 700 if use_stream else 512
+            step_temp = 0.0 if hallucination_retried else (0.2 if is_proactive_reveal else (0.15 if not use_stream else 0.35))
 
             final_text, tool_calls_map, stream_aborted = _invoke_fast_llm(
                 messages=messages,
                 tools=tools,
-                temperature=0.2 if is_proactive_reveal else (0.2 if not use_stream else 0.35),
+                temperature=step_temp,
                 max_tokens=step_max_tokens,
                 use_stream=use_stream,
                 is_remote_silent=is_remote_silent,
@@ -1398,7 +1418,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             if not has_tool_calls:
                 stripped_reply = final_text.strip()
                 if (
-                    is_gui_likely
+                    is_action_likely
                     and not executed_any_tool
                     and not hallucination_retried
                     and step_idx < max_reflex_steps
@@ -1406,17 +1426,28 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     and _HALLUCINATED_ACTION_RE.search(stripped_reply)
                 ):
                     hallucination_retried = True
-                    logger.warning("⚠️ Fast Brain claimed GUI completion with 0 tool calls — running corrective turn.")
+                    ordered_cur = _get_ordered_providers()
+                    if len(ordered_cur) > 1:
+                        _mark_provider_cooldown(ordered_cur[0][1], ordered_cur[0][2], _PROVIDER_COOLDOWN_SECONDS)
+                        logger.warning(
+                            f"⚠️ Fast Brain ({ordered_cur[0][2]}) claimed action completion with 0 tool calls — "
+                            f"cooling down and retrying on {ordered_cur[1][2]}."
+                        )
+                    else:
+                        logger.warning("⚠️ Fast Brain claimed action completion with 0 tool calls — running corrective turn.")
                     messages.append({"role": "assistant", "content": stripped_reply})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui. "
-                            "NOTHING was executed! You MUST invoke gui now (call focus_window first if the target app "
-                            "is in [OPEN_WINDOWS], or click_by_id/type if visible), OR call escalate_to_agentic, "
-                            "OR honestly tell the user the target is not visible on screen."
-                        ),
-                    })
+                    correction_prompt = (
+                        "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui or system_controller. "
+                        "NOTHING was executed! You MUST invoke gui (call focus_window first if the target app is in [OPEN_WINDOWS]) "
+                        "or system_controller now, OR call escalate_to_agentic, OR honestly tell the user the target is not visible."
+                        if is_gui_likely
+                        else (
+                            "[SYSTEM CORRECTION] You claimed you completed the action WITHOUT calling any tool! "
+                            "NOTHING was executed on the system. Invoke 'system_controller', 'quick_web_search', 'gui', "
+                            "or 'escalate_to_agentic' RIGHT NOW."
+                        )
+                    )
+                    messages.append({"role": "user", "content": correction_prompt})
                     continue
 
                 final_response_text = stripped_reply or "[calm] Done bhai."
@@ -1502,8 +1533,13 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         "name": tool_name,
                         "content": obs_text,
                     })
-                    if result.get("apps_to_open"):
+                    if result.get("apps_to_open") or result.get("urls_to_open"):
                         opened_app_this_turn = True
+                        try:
+                            from tools.SystemTools.GuiTools import clear_prewarmed_hwnd
+                            clear_prewarmed_hwnd()
+                        except Exception:
+                            pass
                     if agent_reply:
                         response_parts.append(agent_reply)
                     if not sys_is_final:
@@ -1683,12 +1719,26 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 break
 
             if opened_app_this_turn and not ran_gui_this_turn and FAST_GUI_ENABLED and tool_result_messages:
-                time.sleep(0.65)
+                time.sleep(0.45)
                 try:
                     from tools.SystemTools.GuiTools import get_fast_snapshot, sync_gui_aura_for_foreground
                     want_app_img = _can_use_fast_vision()
-                    app_snap = get_fast_snapshot(max_age_s=0.0, include_image=want_app_img, force_refresh=True)
+                    app_snap = None
+                    for poll_idx in range(3):
+                        cand_snap = get_fast_snapshot(
+                            max_age_s=0.0,
+                            include_image=False,
+                            force_refresh=True,
+                            ocr_mode="off",
+                        )
+                        app_snap = cand_snap
+                        if cand_snap and not cand_snap.get("no_target_app") and len(cand_snap.get("elements") or []) >= 5:
+                            break
+                        if poll_idx < 2:
+                            time.sleep(0.55)
                     if app_snap and not app_snap.get("no_target_app"):
+                        if want_app_img:
+                            app_snap = get_fast_snapshot(max_age_s=5.0, include_image=True, force_refresh=False) or app_snap
                         if not is_remote_silent:
                             sync_gui_aura_for_foreground(
                                 active=True,
@@ -1808,7 +1858,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     )
                 else:
                     hide_fast_hud(immediate=False)
-            if allow_live_popup or is_popup_running():
+            if allow_live_popup or is_popup_running() or (not executed_any_tool and bool(result["response"])):
                 if not is_popup_running():
                     launch_popup()
                 update_typing_status("completed", result["response"])
