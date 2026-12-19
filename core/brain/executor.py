@@ -1452,8 +1452,15 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
                     sub_data["auto_observe"] = False
                 res_name, res_val = run_tool(t_name, sub_data)
                 _collect_result(res_name, res_val)
-                if isinstance(res_val, str) and "Observation: Error" in res_val[:120]:
-                    break
+                if isinstance(res_val, str):
+                    head_slice = res_val[:220]
+                    if (
+                        "Observation: Error" in head_slice
+                        or "[SAFETY_BRAKE]" in head_slice
+                        or "[GUI_ABORTED]" in head_slice
+                        or "[USER_CANCELLED]" in head_slice
+                    ):
+                        break
             except Exception as e:
                 observations.append(f"Observation Error: {e}")
                 break

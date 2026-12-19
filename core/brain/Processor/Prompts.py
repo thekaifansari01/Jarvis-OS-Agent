@@ -660,7 +660,8 @@ def get_native_tools():
                         "5. Use 'type' with 'clear_first=true' and 'press_enter=true' to replace field text and submit in one call; long and Unicode text are handled automatically.\n"
                         "6. Use 'list_windows' / 'focus_window' to switch windows or pull a window from a secondary monitor, 'wait' for slow page loads/installers, and 'zoom_region' to inspect small or dense UI regions.\n"
                         "7. Scope control: default 'scope=\"auto\"' focuses fast perception on the active app/dialog; pass 'scope=\"full\"' whenever you need taskbar, system tray, desktop icons, or another visible window.\n"
-                        "8. Fast UIA-first OCR gate: default 'ocr=\"auto\"' skips heavy OCR whenever Windows UIA detects controls; pass 'ocr=\"on\"' (or use 'zoom_region') if a visible target lacks a numbered box."
+                        "8. Fast UIA-first OCR gate: default 'ocr=\"auto\"' skips heavy OCR whenever Windows UIA detects controls; pass 'ocr=\"on\"' (or use 'zoom_region') if a visible target lacks a numbered box.\n"
+                        "9. Safety Brake: destructive/high-stakes clicks (Delete, Uninstall, Format, Pay, Send, Logout) return '[SAFETY_BRAKE]'. Call 'ask_user' for confirmation first, then retry with 'confirmed_risky=true' only if approved."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -714,7 +715,7 @@ def get_native_tools():
                                 items=types.Schema(
                                     type=types.Type.OBJECT,
                                     properties={
-                                        "action": types.Schema(type=types.Type.STRING, description="Sub-step action: click_by_id, double_click_by_id, right_click_by_id, click, type, press_key, hotkey, scroll_down, scroll_up, drag_and_drop."),
+                                        "action": types.Schema(type=types.Type.STRING, description="Sub-step action: click_by_id, double_click_by_id, right_click_by_id, click, type, press_key, hotkey, scroll_down, scroll_up, drag_and_drop, wait, focus_window."),
                                         "element_id": types.Schema(type=types.Type.INTEGER),
                                         "expected_text": types.Schema(type=types.Type.STRING),
                                         "x": types.Schema(type=types.Type.INTEGER),
@@ -725,6 +726,8 @@ def get_native_tools():
                                         "key": types.Schema(type=types.Type.STRING),
                                         "keys": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING)),
                                         "scroll_amount": types.Schema(type=types.Type.INTEGER),
+                                        "wait_seconds": types.Schema(type=types.Type.NUMBER),
+                                        "window_title": types.Schema(type=types.Type.STRING),
                                         "wait_after_action": types.Schema(type=types.Type.NUMBER)
                                     },
                                     required=["action"]
@@ -746,6 +749,10 @@ def get_native_tools():
                             "auto_observe": types.Schema(
                                 type=types.Type.BOOLEAN,
                                 description="Optional (default true). Set false only if you do not need the updated screen returned."
+                            ),
+                            "confirmed_risky": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Optional (default false). Set true ONLY after '[SAFETY_BRAKE]' fired and the user explicitly approved the risky click via 'ask_user'."
                             )
                         },
                         required=["action"]

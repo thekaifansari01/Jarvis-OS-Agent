@@ -318,6 +318,7 @@ class AgentPanel(QWidget):
         self.zmq_listener = AgentZmqListener()
         self.zmq_listener.status_received.connect(self.process_status_update)
         self.zmq_listener.fast_status_received.connect(self.process_fast_status_update)
+        self.zmq_listener.gui_overlay_received.connect(self.process_gui_overlay_update)
         self.zmq_listener.confirmation_requested.connect(self.show_confirmation_preview)
         self.zmq_listener.start()
 
@@ -1290,6 +1291,8 @@ class AgentPanel(QWidget):
     def _orb_mode(self):
         if self.awaiting_confirmation:
             return "hitl"
+        if self.current_action_type == "agentic_gui":
+            return "gui"
         return self.current_action_type
 
     def reset_island_style(self):
@@ -1560,13 +1563,18 @@ class AgentPanel(QWidget):
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.show_panel()
 
+    def process_gui_overlay_update(self, data: dict):
+        if not isinstance(data, dict):
+            return
+        if hasattr(self, "screen_overlay"):
+            self.screen_overlay.process_overlay_event(data)
+
     def process_fast_status_update(self, data: dict):
         if not isinstance(data, dict):
             return
         event_type = str(data.get("event") or "status")
         if event_type == "hide":
             self.fast_hud_pill.process_fast_update(data)
-            self.screen_overlay.process_fast_update(data)
             return
 
         if self.awaiting_confirmation:
@@ -1579,15 +1587,12 @@ class AgentPanel(QWidget):
             self.hide_panel()
 
         self.fast_hud_pill.process_fast_update(data)
-        self.screen_overlay.process_fast_update(data)
 
     def show_panel(self, animate=True):
         self.hide_timer.stop()
 
         if hasattr(self, "fast_hud_pill"):
             self.fast_hud_pill.hide_hud(immediate=True)
-        if hasattr(self, "screen_overlay"):
-            self.screen_overlay.hide_overlay(immediate=True)
 
         if self.hide_anim_group.state() == QPropertyAnimation.Running:
             self.hide_anim_group.stop()
@@ -1733,7 +1738,7 @@ class AgentPanel(QWidget):
             "file_operations": ("Files & Code", "file_ops"),
             "file_transfer_action": ("Wi-Fi Transfer", "file_transfer"),
             "mobile_action": ("Mobile Bridge", "mobile"),
-            "gui_controller": ("Screen Control", "gui"),
+            "gui_controller": ("Screen Control", "agentic_gui"),
             "system_controller": ("System Control", "workspace"),
             "memory_actions": ("Memory Graph", "memory"),
             "calendar_action": ("Calendar", "calendar"),

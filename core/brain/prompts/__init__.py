@@ -19,6 +19,7 @@ BEHAVIORAL_DOMAINS = {
 
 VALID_PROMPT_DOMAINS = {
     "coding",
+    "ui_design",
     "gui_automation",
     "communication",
     "scheduling",
@@ -32,6 +33,7 @@ VALID_PROMPT_DOMAINS = {
 DOMAIN_PROMPT_REGISTRY = {
     "creator_identity": CREATOR_IDENTITY_PROMPT,
     "coding": CODING_ARCHITECT_PROMPT,
+    "ui_design": CODING_ARCHITECT_PROMPT,
     "gui_automation": GUI_AUTOMATION_PROMPT,
     "communication": COMMUNICATION_SCHEDULE_PROMPT,
     "scheduling": COMMUNICATION_SCHEDULE_PROMPT,
@@ -67,7 +69,7 @@ def infer_domains_from_command(command: str) -> List[str]:
         detected.append("coding")
 
     if re.search(
-        r"\b(click|double\s*click|right\s*click|scroll|drag|gui|on\s+screen|screen\s+p(?:ar|e)|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard)\b",
+        r"\b(click|double\s*click|right\s*click|scroll|drag|gui|on\s+screen|screen\s+p(?:ar|e)|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key))\b",
         cmd,
     ) or (
         re.search(r"\b(download|install)\b", cmd)

@@ -41,7 +41,8 @@ GUI_AUTOMATION_PROMPT = """<domain_module name="gui_interaction_protocol">
 
   <risk_tiered_speed_and_recovery>
     - FAST NAVIGATION: For low-risk actions (search, open tab, scroll, Next, Settings browse, download click), keep thought concise (1 short line) and act immediately.
-    - CAREFUL ON DESTRUCTIVE ACTIONS: Before Delete, Uninstall, Format, Send, Payment, or System Reset, verify the exact target and state (or call 'ask_user' if ambiguous).
+    - SAFETY BRAKE & DESTRUCTIVE ACTIONS: High-stakes clicks (Delete, Uninstall, Format, Send, Payment, Logout, System Reset) trigger '[SAFETY_BRAKE]'. NEVER bypass or retry blindly — call 'ask_user' to confirm with the user first, and only if explicitly approved, retry that exact call with confirmed_risky=true.
+    - USER ABORT: If any observation contains '[GUI_ABORTED]', stop all GUI actions immediately and call 'complete_task' to acknowledge.
     - TWO-STRIKE RECOVERY: If an action returns a REJECTED hint or "Screen looks IDENTICAL" warning, do NOT repeat the exact same call. Pick the hinted element, try a keyboard shortcut ('enter'/'tab'/hotkey), scroll, or use 'zoom_region'.
     - TEXT-ONLY MODE: If the observation indicates Mode: TEXT_ONLY_GUI (no screenshot attached), rely strictly on element IDs, roles, states, val="...", zones, and keyboard shortcuts. Never guess raw x,y coordinates on unlabeled canvases; use 'zoom_region' or 'ask_user' if stuck on a purely visual element.
     - COMPLETION: Confirm the desired end state is visible in the latest Auto-Observe output (e.g., download started/completed, setting toggled, installer finished) before calling 'complete_task'.

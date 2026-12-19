@@ -17,6 +17,7 @@ def _log_error(msg):
 class AgentZmqListener(QThread):
     status_received = pyqtSignal(dict)
     fast_status_received = pyqtSignal(dict)
+    gui_overlay_received = pyqtSignal(dict)
     confirmation_requested = pyqtSignal(dict)
 
     def __init__(self):
@@ -39,6 +40,7 @@ class AgentZmqListener(QThread):
         sub_socket.connect("tcp://127.0.0.1:5555")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "AGENT_UPDATE")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "FAST_UPDATE")
+        sub_socket.setsockopt_string(zmq.SUBSCRIBE, "GUI_OVERLAY")
 
         confirm_pull = context.socket(zmq.PULL)
         confirm_pull.setsockopt(zmq.LINGER, 0)
@@ -76,6 +78,7 @@ class AgentZmqListener(QThread):
                 if sub_socket in socks and socks[sub_socket] == zmq.POLLIN:
                     latest_agent_raw = None
                     latest_fast_status = None
+                    latest_gui_aura = None
 
                     for _ in range(120):
                         if not self._running:
@@ -106,6 +109,18 @@ class AgentZmqListener(QThread):
                                     self.fast_status_received.emit(parsed_fast)
                                 else:
                                     latest_fast_status = parsed_fast
+                            elif topic == "GUI_OVERLAY":
+                                parsed_overlay = json.loads(json_data)
+                                if not isinstance(parsed_overlay, dict):
+                                    continue
+                                ev = parsed_overlay.get("event", "")
+                                if ev == "aura":
+                                    latest_gui_aura = parsed_overlay
+                                else:
+                                    if latest_gui_aura is not None:
+                                        self.gui_overlay_received.emit(latest_gui_aura)
+                                        latest_gui_aura = None
+                                    self.gui_overlay_received.emit(parsed_overlay)
                         except zmq.Again:
                             break
                         except Exception as e:
@@ -123,6 +138,12 @@ class AgentZmqListener(QThread):
                             self.fast_status_received.emit(latest_fast_status)
                         except Exception as e:
                             _log_error(f"ZmqListener fast decode error: {e}")
+
+                    if latest_gui_aura is not None:
+                        try:
+                            self.gui_overlay_received.emit(latest_gui_aura)
+                        except Exception as e:
+                            _log_error(f"ZmqListener gui overlay decode error: {e}")
 
                 if confirm_pull in socks and socks[confirm_pull] == zmq.POLLIN:
                     for _ in range(100):

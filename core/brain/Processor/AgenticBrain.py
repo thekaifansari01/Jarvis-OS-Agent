@@ -428,9 +428,74 @@ def _sync_gui_vision_mode(provider) -> bool:
     return enabled
 
 
+def _describe_agentic_gui_action(value: dict) -> str:
+    if not isinstance(value, dict):
+        return "GUI"
+    gui_action = value.get("action", "")
+    if gui_action == "observe":
+        return "Observing Screen"
+    if gui_action in ["click_by_id", "double_click_by_id", "right_click_by_id"]:
+        return f"Clicking #{value.get('element_id', '?')}"
+    if gui_action == "type":
+        return "Typing Text"
+    if gui_action == "sequence":
+        seq_steps = value.get("steps") or []
+        return f"GUI Sequence ({len(seq_steps)} steps)"
+    if gui_action == "focus_window":
+        return f"Focus: {str(value.get('window_title') or '')[:35]}"
+    if gui_action == "list_windows":
+        return "Listing Open Windows"
+    if gui_action == "wait":
+        return f"Waiting {value.get('wait_seconds') or value.get('wait_after_action') or 2}s"
+    if gui_action == "zoom_region":
+        return f"Zooming {value.get('region') or 'region'}"
+    if gui_action == "drag_and_drop":
+        return "Dragging"
+    if gui_action in ["press_key", "hotkey"]:
+        return "Pressing Keys"
+    if gui_action in ["scroll_down", "scroll_up"]:
+        return "Scrolling"
+    return f"GUI: {gui_action}"
+
+
 def run_agentic_loop(
     raw_command: str, context: str, memory_instance=None, silent: bool = False
 ) -> Dict[str, any]:
+    gui_session_state = {"guard_started": False, "aura_active": False}
+    try:
+        return _run_agentic_loop_core(
+            raw_command=raw_command,
+            context=context,
+            memory_instance=memory_instance,
+            silent=silent,
+            gui_session_state=gui_session_state,
+        )
+    finally:
+        if gui_session_state.get("guard_started"):
+            try:
+                from tools.SystemTools.GuiTools import stop_gui_abort_guard
+                stop_gui_abort_guard()
+            except Exception:
+                pass
+            gui_session_state["guard_started"] = False
+        if gui_session_state.get("aura_active"):
+            try:
+                from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+                sync_gui_aura_for_foreground(active=False, owner="agentic")
+            except Exception:
+                pass
+            gui_session_state["aura_active"] = False
+
+
+def _run_agentic_loop_core(
+    raw_command: str,
+    context: str,
+    memory_instance=None,
+    silent: bool = False,
+    gui_session_state: Optional[Dict[str, bool]] = None,
+) -> Dict[str, any]:
+    if gui_session_state is None:
+        gui_session_state = {"guard_started": False, "aura_active": False}
     logger.info("🤖 AGENTIC LOOP INITIATED (Primary: PrimaryProvider | Fallback: FallbackProvider)...")
     try:
         primary_provider = get_primary_provider()
@@ -1243,32 +1308,17 @@ If the <Mission> is fully complete, call 'complete_task'.
                         elif key == "file_operations" and isinstance(value, dict):
                             current_detail = value.get("action", "File operation")
                         elif key == "gui_controller" and isinstance(value, dict):
-                            gui_action = value.get("action", "")
-                            if gui_action == "observe":
-                                current_detail = "Observing Screen"
-                            elif gui_action in ["click_by_id", "double_click_by_id", "right_click_by_id"]:
-                                current_detail = f"Clicking #{value.get('element_id', '?')}"
-                            elif gui_action == "type":
-                                current_detail = "Typing Text"
-                            elif gui_action == "sequence":
-                                seq_steps = value.get("steps") or []
-                                current_detail = f"GUI Sequence ({len(seq_steps)} steps)"
-                            elif gui_action == "focus_window":
-                                current_detail = f"Focus: {str(value.get('window_title') or '')[:35]}"
-                            elif gui_action == "list_windows":
-                                current_detail = "Listing Open Windows"
-                            elif gui_action == "wait":
-                                current_detail = f"Waiting {value.get('wait_seconds') or value.get('wait_after_action') or 2}s"
-                            elif gui_action == "zoom_region":
-                                current_detail = f"Zooming {value.get('region') or 'region'}"
-                            elif gui_action == "drag_and_drop":
-                                current_detail = "Dragging"
-                            elif gui_action in ["press_key", "hotkey"]:
-                                current_detail = "Pressing Keys"
-                            elif gui_action in ["scroll_down", "scroll_up"]:
-                                current_detail = "Scrolling"
+                            ordered_gui_vals = [
+                                o_args
+                                for o_name, o_args in (ai_response.get("_ordered_tool_calls") or [])
+                                if o_name == "gui_controller" and isinstance(o_args, dict)
+                            ]
+                            if len(ordered_gui_vals) > 1:
+                                current_detail = " -> ".join(
+                                    _describe_agentic_gui_action(gv) for gv in ordered_gui_vals[:4]
+                                )
                             else:
-                                current_detail = f"GUI: {gui_action}"
+                                current_detail = _describe_agentic_gui_action(value)
                         elif key == "mobile_action" and isinstance(value, dict):
                             mob_act = str(value.get("action") or "").strip()
                             if mob_act == "raw_command" or (not mob_act and value.get("termux_command")):
@@ -1369,6 +1419,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                     metadata=metadata_tracker,
                     **ai_response,
                 )
+
+            if executed_tools and "gui_controller" not in executed_tools and gui_session_state.get("aura_active"):
+                try:
+                    from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+                    sync_gui_aura_for_foreground(active=False, owner="agentic")
+                except Exception:
+                    pass
+                gui_session_state["aura_active"] = False
 
             observation = None
             step_failed = False
@@ -1491,7 +1549,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 )
                                 return
                             res_str = str(t_res or "")
-                            if "[USER_CANCELLED]" in res_str:
+                            if "[USER_CANCELLED]" in res_str or "[SAFETY_BRAKE]" in res_str:
                                 if t_name != "ask_user":
                                     terminal_ui.show_tool_event(
                                         t_name,
@@ -1515,11 +1573,40 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 error_detail=_extract_error_summary(res_str) if failed else "",
                             )
 
-                        observation = execute_tools_parallel(
-                            ai_response,
-                            on_tool_start=_on_tool_start,
-                            on_tool_done=_on_tool_done,
-                        )
+                        has_gui_tool = "gui_controller" in executed_tools
+                        if has_gui_tool:
+                            from tools.SystemTools.GuiTools import (
+                                start_gui_abort_guard,
+                                stop_gui_abort_guard,
+                                sync_gui_aura_for_foreground,
+                            )
+                            gui_val = ai_response.get("gui_controller")
+                            gui_scope = str(gui_val.get("scope") or "auto") if isinstance(gui_val, dict) else "auto"
+                            if not silent:
+                                sync_gui_aura_for_foreground(
+                                    active=True,
+                                    mode="agentic_gui",
+                                    owner="agentic",
+                                    scope=gui_scope,
+                                )
+                                gui_session_state["aura_active"] = True
+                            start_gui_abort_guard()
+                            gui_session_state["guard_started"] = True
+                            try:
+                                observation = execute_tools_parallel(
+                                    ai_response,
+                                    on_tool_start=_on_tool_start,
+                                    on_tool_done=_on_tool_done,
+                                )
+                            finally:
+                                stop_gui_abort_guard()
+                                gui_session_state["guard_started"] = False
+                        else:
+                            observation = execute_tools_parallel(
+                                ai_response,
+                                on_tool_start=_on_tool_start,
+                                on_tool_done=_on_tool_done,
+                            )
                         per_tool_reported = True
                         start_time += consume_confirmation_wait_time()
 
@@ -1533,6 +1620,53 @@ If the <Mission> is fully complete, call 'complete_task'.
                             observation = observation.get("observation", "Observation: [Media Loaded Inline] -> Images ready for inspection.")
 
                         obs_full_str = str(observation)
+                        if "[GUI_ABORTED]" in obs_full_str:
+                            had_user_cancel = True
+                            if gui_session_state.get("aura_active"):
+                                try:
+                                    from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+                                    sync_gui_aura_for_foreground(active=False, owner="agentic")
+                                except Exception:
+                                    pass
+                                gui_session_state["aura_active"] = False
+                            abort_msg = "[calm] Theek hai bhai, GUI automation rok diya."
+                            if not silent:
+                                update_agent_status(
+                                    step=0,
+                                    total_steps=max_steps,
+                                    thought="Stopped by user override",
+                                    action="ABORT",
+                                    action_detail="",
+                                    tokens=total_loop_tokens,
+                                )
+                                launch_popup()
+                                update_typing_status("completed", abort_msg)
+                            terminal_ui.show_response(
+                                abort_msg,
+                                brain="AGENTIC",
+                                steps=step + 1,
+                                tokens=total_loop_tokens,
+                                elapsed_s=time.time() - start_time,
+                                tags=response_tags,
+                            )
+                            send_telegram_update(final_response=abort_msg)
+                            clear_telegram_context()
+                            return make_result(
+                                abort_msg,
+                                priority="high",
+                                is_agentic=True,
+                                agent_executed=True,
+                                metadata=metadata_tracker,
+                            )
+
+                        if "[SAFETY_BRAKE]" in obs_full_str and not silent:
+                            try:
+                                from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+                                sync_gui_aura_for_foreground(active=True, mode="warning", owner="agentic")
+                                gui_session_state["aura_active"] = True
+                            except Exception:
+                                pass
+
                         if "ACTION_REQUIRED:" in obs_full_str:
                             obs_clean = obs_full_str
                             if obs_clean.startswith("Observation:"):

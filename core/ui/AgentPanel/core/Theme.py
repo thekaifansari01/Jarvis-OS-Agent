@@ -8,7 +8,8 @@ ACCENT_PALETTE = {
     "confirm_whatsapp": [37, 211, 102],
     "confirm_telegram": [0, 152, 234],
     "confirm_email": [255, 159, 10],
-    "gui": [244, 63, 94],
+    "gui": [0, 229, 255],
+    "agentic_gui": [168, 85, 247],
     "mobile": [20, 184, 166],
     "file_transfer": [6, 182, 212],
     "file_ops": [245, 158, 11],
@@ -101,9 +102,14 @@ MORPH_STATES = {
         "sheen_opacity": 0.58,
     },
     "gui": {
-        "colors": ((244, 63, 94), (251, 113, 133), (168, 85, 247)),
-        "sheen_speed": 0.42,
-        "sheen_opacity": 0.42,
+        "colors": ((0, 229, 255), (56, 189, 248), (14, 165, 233)),
+        "sheen_speed": 0.46,
+        "sheen_opacity": 0.48,
+    },
+    "agentic_gui": {
+        "colors": ((168, 85, 247), (99, 102, 241), (0, 212, 255)),
+        "sheen_speed": 0.44,
+        "sheen_opacity": 0.50,
     },
     "memory": {
         "colors": ((168, 85, 247), (192, 132, 252), (56, 189, 248)),

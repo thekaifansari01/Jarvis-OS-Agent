@@ -76,6 +76,20 @@ _GUI_FOLLOWUP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_APP_LAUNCH_FIRST_RE = re.compile(
+    r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|please|plz|zara)\b[\s,!.:-]*)*"
+    r"(?:open|launch|start|kholo|khol\s*do|khol\s*ke|khol\s*kar|kholkar)\s+"
+    r"(?!(?:new\s+tab|tab|link|this|that|it|menu|button|video|result|first|second|third|dropdown|popup|ye|wo)\b)"
+    r"[a-z0-9_. -]{2,32}?\s+(?:and|aur|then|phir|fir|ke|kar|karke|pe|par|mein|me)\b",
+    re.IGNORECASE,
+)
+
+_FAST_TEXT_ONLY_NOTICE = (
+    "[TEXT_ONLY_GUI] Active model is text-only (no screenshot attached). "
+    "Rely strictly on element_id + expected_text from Detected Elements, states, zones, and keyboard shortcuts. "
+    "Do NOT guess raw x,y coordinates. Call gui(action='re_observe', ocr='on') if a target label is missing."
+)
+
 _STALE_ELEMENTS_RE = re.compile(
     r"(Detected Elements \(\d+[^\n]*\):)\n.*",
     re.DOTALL,
@@ -221,6 +235,8 @@ def _can_use_fast_vision(endpoint: Optional[str] = None, model: Optional[str] = 
 
 
 def _mark_fast_vision_unsupported(endpoint: str, model: str) -> None:
+    if FAST_GUI_VISION_MODE == "on":
+        return
     with _STATE_LOCK:
         _VISION_UNSUPPORTED_KEYS.add(_provider_key(endpoint, model))
 
@@ -328,6 +344,10 @@ def _needs_screen_context(command: str) -> bool:
     return bool(_SCREEN_NEED_RE.search(command or ""))
 
 
+def _is_app_launch_first(command: str) -> bool:
+    return bool(_APP_LAUNCH_FIRST_RE.search(command or ""))
+
+
 def _strip_images_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     cleaned: List[Dict[str, Any]] = []
     for msg in messages:
@@ -338,8 +358,11 @@ def _strip_images_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str
                 for part in content
                 if isinstance(part, dict) and part.get("type") == "text"
             ]
+            merged = "\n".join(p for p in text_parts if p).strip() or "Continue using the text element list."
+            if "[TEXT_ONLY_GUI]" not in merged and ("[ACTIVE_SCREEN]" in merged or "[UPDATED_SCREEN]" in merged):
+                merged = f"{merged}\n{_FAST_TEXT_ONLY_NOTICE}"
             new_msg = dict(msg)
-            new_msg["content"] = "\n".join(p for p in text_parts if p).strip() or "Continue using the text element list."
+            new_msg["content"] = merged
             cleaned.append(new_msg)
         else:
             cleaned.append(msg)
@@ -1011,6 +1034,7 @@ def _handle_escalate_to_agentic(
     raw_command: str,
     memory_instance=None,
     handoff_steps: Optional[List[str]] = None,
+    from_gui: bool = False,
 ) -> Dict[str, Any]:
     try:
         args = json.loads(tool_args_str)
@@ -1040,18 +1064,34 @@ def _handle_escalate_to_agentic(
             launch_popup()
         update_typing_status("typing", agent_reply)
 
+    transferred_count = 0
+    if from_gui:
+        try:
+            from tools.SystemTools.GuiTools import transfer_fast_snapshot_to_agentic
+            transferred_count = transfer_fast_snapshot_to_agentic()
+        except Exception:
+            transferred_count = 0
+
     handoff_context = ""
     if handoff_steps:
+        cache_note = (
+            f"\nLatest Fast GUI screen grounding ({transferred_count} elements) has been transferred to gui_controller cache."
+            if transferred_count > 0
+            else ""
+        )
         handoff_context = (
             "[FAST_BRAIN_HANDOFF]\n"
             "Fast Brain already executed the following step(s) before handing off. "
             "Do NOT repeat already completed steps; continue seamlessly from the current screen state:\n"
             + "\n".join(f"- {s}" for s in handoff_steps)
+            + cache_note
         )
 
     try:
         if memory_instance and hasattr(memory_instance, "ephemeral"):
-            existing_domains = memory_instance.ephemeral.get("active_domains")
+            existing_domains = list(memory_instance.ephemeral.get("active_domains") or [])
+            if from_gui and "gui_automation" not in existing_domains:
+                existing_domains.append("gui_automation")
             merged_domains = normalize_domains(existing_domains, raw_command)
             memory_instance.ephemeral["active_domains"] = merged_domains
             memory_instance.ephemeral["current_domain"] = select_behavioral_domain(merged_domains)
@@ -1219,6 +1259,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             )
 
         is_gui_likely = (not is_proactive_reveal) and _needs_screen_context(raw_command)
+        skip_init_snapshot = is_gui_likely and _is_app_launch_first(raw_command)
         if is_gui_likely and not _GUI_FOLLOWUP_RE.search(raw_command):
             recent_messages = []
 
@@ -1227,11 +1268,11 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 update_fast_status(
                     "gui",
                     "Screen Control",
-                    "Inspecting active screen",
+                    "Launching target app" if skip_init_snapshot else "Inspecting active screen",
                     step=1,
                     total_steps=FAST_GUI_MAX_STEPS,
-                    show_esc=True,
-                    aura=True,
+                    show_esc=not skip_init_snapshot,
+                    aura=None,
                 )
             elif not is_proactive_reveal:
                 update_fast_status("thinking", "Fast Brain", raw_command[:64], aura=False)
@@ -1239,9 +1280,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         initial_screen_block = ""
         initial_screen_img_b64 = None
 
-        if is_gui_likely:
+        if is_gui_likely and not skip_init_snapshot:
             try:
-                from tools.SystemTools.GuiTools import get_fast_snapshot
+                from tools.SystemTools.GuiTools import get_fast_snapshot, sync_gui_aura_for_foreground
                 want_init_img = _can_use_fast_vision()
                 snap = get_fast_snapshot(
                     max_age_s=6.0 if FAST_PREWARM_ENABLED else 0.0,
@@ -1250,6 +1291,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
                 if snap:
                     no_target_app = bool(snap.get("no_target_app", False))
+                    if not is_remote_silent and not no_target_app:
+                        sync_gui_aura_for_foreground(
+                            active=True,
+                            mode="gui",
+                            owner="fast",
+                            scope="auto",
+                            fg_info=snap.get("fg_info"),
+                            screen_size=snap.get("screen_size"),
+                        )
                     screen_lines = [
                         "[ACTIVE_SCREEN]",
                         snap["header"],
@@ -1258,9 +1308,11 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     ]
                     if snap.get("open_windows_hint"):
                         screen_lines.append(f"[OPEN_WINDOWS] {snap['open_windows_hint']}")
-                    initial_screen_block = "\n".join(screen_lines)
                     if not no_target_app and want_init_img and snap.get("img_b64"):
                         initial_screen_img_b64 = snap["img_b64"]
+                    elif not no_target_app:
+                        screen_lines.append(_FAST_TEXT_ONLY_NOTICE)
+                    initial_screen_block = "\n".join(screen_lines)
             except Exception as snap_err:
                 logger.warning(f"Fast snapshot pre-inject skipped: {snap_err}")
 
@@ -1385,6 +1437,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         raw_command,
                         memory_instance,
                         handoff_steps=handoff_steps,
+                        from_gui=(is_gui_likely or any(s.startswith("gui(") for s in handoff_steps)),
                     )
 
             sys_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "system_controller"]
@@ -1511,6 +1564,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     from tools.SystemTools.GuiTools import (
                         start_fast_gui_guard,
                         execute_fast_gui_action,
+                        sync_gui_aura_for_foreground,
                     )
                     if not guard_started:
                         start_fast_gui_guard()
@@ -1525,7 +1579,13 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                             step=step_idx,
                             total_steps=max_reflex_steps,
                             show_esc=True,
-                            aura=True,
+                            aura=None,
+                        )
+                        sync_gui_aura_for_foreground(
+                            active=True,
+                            mode="gui",
+                            owner="fast",
+                            scope=str(gui_args.get("scope") or "auto"),
                         )
 
                     t_gui = time.perf_counter()
@@ -1551,7 +1611,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         s_label = gui_res.get("safety_label") or "ye action"
                         terminal_ui.show_tool_event("gui", f"safety brake: {s_label}", status="cancelled", duration_s=gui_dur)
                         if not is_remote_silent:
-                            update_fast_status("warning", "Safety Brake", f"Confirm '{s_label}'", show_esc=False, aura=True, auto_hide_ms=4500)
+                            update_fast_status("warning", "Safety Brake", f"Confirm '{s_label}'", show_esc=False, aura=None, auto_hide_ms=4500)
+                            sync_gui_aura_for_foreground(active=True, mode="warning", owner="fast")
                             hud_terminal_emitted = True
                         safety_reply = f"[focused] Bhai, '{s_label}' risky action lag raha hai — pakka click kar doon?"
                         break
@@ -1624,17 +1685,28 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             if opened_app_this_turn and not ran_gui_this_turn and FAST_GUI_ENABLED and tool_result_messages:
                 time.sleep(0.65)
                 try:
-                    from tools.SystemTools.GuiTools import get_fast_snapshot
+                    from tools.SystemTools.GuiTools import get_fast_snapshot, sync_gui_aura_for_foreground
                     want_app_img = _can_use_fast_vision()
                     app_snap = get_fast_snapshot(max_age_s=0.0, include_image=want_app_img, force_refresh=True)
                     if app_snap and not app_snap.get("no_target_app"):
+                        if not is_remote_silent:
+                            sync_gui_aura_for_foreground(
+                                active=True,
+                                mode="gui",
+                                owner="fast",
+                                scope="auto",
+                                fg_info=app_snap.get("fg_info"),
+                                screen_size=app_snap.get("screen_size"),
+                            )
                         app_block = (
                             f"\n[ACTIVE_SCREEN]\n{app_snap['header']}\n"
                             f"Detected Elements ({len(app_snap.get('elements') or [])}):\n{app_snap['listing']}"
                         )
-                        tool_result_messages[-1]["content"] = str(tool_result_messages[-1]["content"]) + app_block
                         if want_app_img and app_snap.get("img_b64"):
                             latest_image_b64 = app_snap["img_b64"]
+                        else:
+                            app_block += f"\n{_FAST_TEXT_ONLY_NOTICE}"
+                        tool_result_messages[-1]["content"] = str(tool_result_messages[-1]["content"]) + app_block
                 except Exception:
                     pass
 
@@ -1664,6 +1736,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     raw_command,
                     memory_instance,
                     handoff_steps=handoff_steps,
+                    from_gui=(is_gui_likely or any(s.startswith("gui(") for s in handoff_steps)),
                 )
 
         result["response"] = final_response_text

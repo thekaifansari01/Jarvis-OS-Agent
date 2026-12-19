@@ -32,6 +32,7 @@ def reset_agent_status():
     }
     _publish("AGENT_UPDATE", status)
     hide_fast_hud(immediate=True)
+    hide_gui_overlay(immediate=True)
 
 
 def update_agent_status(
@@ -56,46 +57,51 @@ def update_agent_status(
     _publish("AGENT_UPDATE", status)
 
 
-def update_fast_status(
-    state: str,
-    title: str = "",
-    detail: str = "",
-    step: int = 0,
-    total_steps: int = 0,
-    elapsed_s: float = 0.0,
-    show_esc: bool = False,
-    aura=None,
-    auto_hide_ms: int = 0,
+def emit_gui_aura(
+    active: bool,
+    mode: str = "gui",
+    window_rect=None,
+    screen_size=None,
+    owner: str = "fast",
 ):
     payload = {
-        "event": "status",
+        "event": "aura",
         "timestamp": datetime.now().isoformat(),
-        "state": str(state or "thinking"),
-        "title": str(title or "")[:48],
-        "detail": str(detail or "")[:120],
-        "step": int(step or 0),
-        "total_steps": int(total_steps or 0),
-        "elapsed_s": round(float(elapsed_s or 0.0), 2),
-        "show_esc": bool(show_esc),
-        "auto_hide_ms": int(auto_hide_ms or 0),
+        "active": bool(active),
+        "mode": str(mode or "gui"),
+        "owner": str(owner or ""),
     }
-    if aura is not None:
-        payload["aura"] = bool(aura)
-    _publish("FAST_UPDATE", payload)
+    if window_rect is not None and len(window_rect) == 4:
+        try:
+            payload["window_rect"] = [int(v) for v in window_rect]
+        except (ValueError, TypeError):
+            pass
+    if screen_size is not None and len(screen_size) == 2:
+        try:
+            payload["screen_size"] = [int(screen_size[0]), int(screen_size[1])]
+        except (ValueError, TypeError):
+            pass
+    _publish("GUI_OVERLAY", payload)
 
 
-def emit_fast_target(
+def emit_gui_effect(
     kind: str = "click",
     x=None,
     y=None,
+    from_x=None,
+    from_y=None,
+    end_x=None,
+    end_y=None,
     bbox=None,
     label: str = "",
+    keys=None,
+    direction: str = "",
     accent: str = "gui",
     duration_ms: int = 460,
     screen_size=None,
 ):
     payload = {
-        "event": "target",
+        "event": "effect",
         "timestamp": datetime.now().isoformat(),
         "kind": str(kind or "click"),
         "label": str(label or "")[:54],
@@ -108,17 +114,108 @@ def emit_fast_target(
             payload["y"] = int(y)
         except (ValueError, TypeError):
             pass
+    if from_x is not None and from_y is not None:
+        try:
+            payload["from_x"] = int(from_x)
+            payload["from_y"] = int(from_y)
+        except (ValueError, TypeError):
+            pass
+    if end_x is not None and end_y is not None:
+        try:
+            payload["end_x"] = int(end_x)
+            payload["end_y"] = int(end_y)
+        except (ValueError, TypeError):
+            pass
     if bbox is not None and len(bbox) == 4:
         try:
             payload["bbox"] = [int(v) for v in bbox]
         except (ValueError, TypeError):
             pass
+    if keys:
+        if isinstance(keys, (list, tuple)):
+            clean_keys = [str(k).strip() for k in keys if str(k or "").strip()]
+            if clean_keys:
+                payload["keys"] = clean_keys[:6]
+        elif isinstance(keys, str) and keys.strip():
+            payload["keys"] = [keys.strip()]
+    if direction:
+        payload["direction"] = str(direction).strip().lower()
     if screen_size is not None and len(screen_size) == 2:
         try:
             payload["screen_size"] = [int(screen_size[0]), int(screen_size[1])]
         except (ValueError, TypeError):
             pass
+    _publish("GUI_OVERLAY", payload)
+
+
+def hide_gui_overlay(immediate: bool = False, owner: str = ""):
+    payload = {
+        "event": "hide",
+        "timestamp": datetime.now().isoformat(),
+        "immediate": bool(immediate),
+        "owner": str(owner or ""),
+    }
+    _publish("GUI_OVERLAY", payload)
+
+
+def update_fast_status(
+    state: str,
+    title: str = "",
+    detail: str = "",
+    step: int = 0,
+    total_steps: int = 0,
+    elapsed_s: float = 0.0,
+    show_esc: bool = False,
+    aura=None,
+    auto_hide_ms: int = 0,
+):
+    state_str = str(state or "thinking")
+    payload = {
+        "event": "status",
+        "timestamp": datetime.now().isoformat(),
+        "state": state_str,
+        "title": str(title or "")[:48],
+        "detail": str(detail or "")[:120],
+        "step": int(step or 0),
+        "total_steps": int(total_steps or 0),
+        "elapsed_s": round(float(elapsed_s or 0.0), 2),
+        "show_esc": bool(show_esc),
+        "auto_hide_ms": int(auto_hide_ms or 0),
+    }
+    if aura is not None:
+        payload["aura"] = bool(aura)
     _publish("FAST_UPDATE", payload)
+
+    state_l = state_str.lower()
+    if aura is not None:
+        aura_mode = "warning" if state_l == "warning" else "gui"
+        emit_gui_aura(active=bool(aura), mode=aura_mode, owner="fast")
+    elif state_l in ("done", "aborted", "error", "idle", "hide"):
+        emit_gui_aura(active=False, owner="fast")
+    elif state_l == "warning":
+        emit_gui_aura(active=True, mode="warning", owner="fast")
+
+
+def emit_fast_target(
+    kind: str = "click",
+    x=None,
+    y=None,
+    bbox=None,
+    label: str = "",
+    accent: str = "gui",
+    duration_ms: int = 460,
+    screen_size=None,
+):
+    emit_gui_effect(
+        kind=kind,
+        x=x,
+        y=y,
+        bbox=bbox,
+        label=label,
+        accent=accent,
+        duration_ms=duration_ms,
+        screen_size=screen_size,
+    )
 
 
 def hide_fast_hud(immediate: bool = False):
@@ -128,3 +225,4 @@ def hide_fast_hud(immediate: bool = False):
         "immediate": bool(immediate),
     }
     _publish("FAST_UPDATE", payload)
+    hide_gui_overlay(immediate=immediate, owner="fast")
