@@ -1,6 +1,7 @@
 import ctypes
 import math
 import platform
+import re
 from ctypes import wintypes
 
 from PyQt5.QtCore import (
@@ -15,8 +16,7 @@ from PyQt5.QtGui import (
     QPainterPath, QFont, QFontMetrics
 )
 
-from .StatusOrb import StatusOrb
-from ..core.Theme import get_tri_colors, MOTION
+from ..core.Theme import get_tri_colors
 from ..core.FontRegistry import install_substitutions, get_ui_font, get_code_font
 
 
@@ -32,73 +32,97 @@ _SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
 
 
-class _StepDotsWidget(QWidget):
+class _LiquidDot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setFixedSize(16, 16)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.step = 0
-        self.total = 0
-        self.accent = (244, 63, 94)
-        self.phase = 0.0
-        self.setFixedHeight(16)
-        self.hide()
+        self._rgb = (0, 229, 255)
+        self._phase = 0.0
+        self._active = True
 
-    def set_progress(self, step: int, total: int, accent, phase: float = 0.0):
-        s = max(0, int(step))
-        t = max(0, min(6, int(total)))
-        self.step = s
-        self.total = t
-        self.accent = tuple(max(0, min(255, int(round(c)))) for c in accent)
-        self.phase = float(phase)
-        if t > 1 and s > 0:
-            self.setFixedWidth(t * 10 + 4)
-            if not self.isVisible():
-                self.show()
-            self.update()
-        else:
-            if self.isVisible():
-                self.hide()
+    def set_visual(self, rgb, phase: float, active: bool = True):
+        self._rgb = tuple(max(0, min(255, int(round(c)))) for c in rgb)
+        self._phase = float(phase)
+        self._active = bool(active)
+        self.update()
 
     def paintEvent(self, event):
-        if self.total <= 1 or self.step <= 0:
-            return
+        r, g, b = self._rgb
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        center = QPointF(cx, cy)
+        pulse = (0.5 + 0.5 * math.sin(self._phase * 2.3)) if self._active else 0.25
+
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(Qt.NoPen)
 
-        r, g, b = self.accent
-        cy = self.height() * 0.5
-        pulse = 0.5 + 0.5 * math.sin(self.phase * 2.6)
+        halo_r = 6.2 + pulse * 1.6
+        halo = QRadialGradient(center, halo_r)
+        halo.setColorAt(0.0, QColor(r, g, b, int(115 + 70 * pulse)))
+        halo.setColorAt(0.55, QColor(r, g, b, int(35 + 25 * pulse)))
+        halo.setColorAt(1.0, QColor(r, g, b, 0))
+        painter.setBrush(halo)
+        painter.drawEllipse(center, halo_r, halo_r)
 
-        for idx in range(1, self.total + 1):
-            cx = 6.0 + (idx - 1) * 10.0
-            if idx < self.step:
-                painter.setBrush(QColor(r, g, b, 210))
-                painter.drawEllipse(QPointF(cx, cy), 2.5, 2.5)
-            elif idx == self.step:
-                halo = QRadialGradient(QPointF(cx, cy), 5.6)
-                halo.setColorAt(0.0, QColor(r, g, b, int(115 + 75 * pulse)))
-                halo.setColorAt(1.0, QColor(r, g, b, 0))
-                painter.setBrush(halo)
-                painter.drawEllipse(QPointF(cx, cy), 5.6, 5.6)
-                painter.setBrush(QColor(r, g, b, 255))
-                painter.drawEllipse(QPointF(cx, cy), 2.9, 2.9)
-                painter.setBrush(QColor(255, 255, 255, 190))
-                painter.drawEllipse(QPointF(cx - 0.5, cy - 0.5), 1.0, 1.0)
-            else:
-                painter.setBrush(QColor(255, 255, 255, 38))
-                painter.drawEllipse(QPointF(cx, cy), 2.1, 2.1)
-
+        core_r = 3.2 + pulse * 0.45
+        body = QRadialGradient(QPointF(cx - 1.0, cy - 1.0), core_r * 1.5)
+        body.setColorAt(0.0, QColor(255, 255, 255, 240))
+        body.setColorAt(0.45, QColor(r, g, b, 245))
+        body.setColorAt(1.0, QColor(r, g, b, 210))
+        painter.setBrush(body)
+        painter.drawEllipse(center, core_r, core_r)
         painter.end()
 
 
+def _humanize_whisper(state: str, title: str, detail: str) -> str:
+    raw = (detail or "").strip()
+    if state == "done":
+        return raw if raw and len(raw) <= 44 else "Done"
+    if state == "aborted":
+        return "Stopped"
+    if state == "warning":
+        return raw or "Confirmation needed"
+    if state == "error":
+        return raw or "Something went wrong"
+
+    if not raw:
+        return title or "Working..."
+
+    low = raw.lower()
+    m_click = re.match(r"^(?:double_|right_)?click_by_id\s+#\d+(?:\s+'([^']+)')?", raw, re.IGNORECASE)
+    if m_click:
+        lbl = (m_click.group(1) or "").strip()
+        return f"Clicking {lbl}" if lbl else "Clicking"
+    if low.startswith("type ("):
+        return "Typing..."
+    if low.startswith("focus "):
+        return f"Focusing {raw[6:].strip()}"
+    if low.startswith("hotkey "):
+        return f"Pressing {raw[7:].strip().upper()}"
+    if low.startswith("press "):
+        return f"Pressing {raw[6:].strip().upper()}"
+    if low.startswith("sequence "):
+        return "Running steps..."
+    if low == "scroll_down":
+        return "Scrolling down"
+    if low == "scroll_up":
+        return "Scrolling up"
+    if low.startswith("open "):
+        return f"Opening {raw[5:].strip()}"
+    if low.startswith("close "):
+        return f"Closing {raw[6:].strip()}"
+    return raw
+
+
 class FastHudPill(QWidget):
-    PAD_X = 16
-    PAD_TOP = 10
-    PAD_BOTTOM = 16
-    PILL_HEIGHT = 44
-    MIN_PILL_W = 228
-    MAX_PILL_W = 540
+    PAD_X = 14
+    PAD_TOP = 8
+    PAD_BOTTOM = 12
+    PILL_HEIGHT = 34
+    MIN_PILL_W = 132
+    MAX_PILL_W = 420
 
     def __init__(self):
         super().__init__()
@@ -110,11 +134,7 @@ class FastHudPill(QWidget):
         self.font_code = get_code_font()
 
         self._state = "idle"
-        self._title = "Fast Brain"
-        self._detail = ""
-        self._step = 0
-        self._total_steps = 0
-        self._elapsed_s = 0.0
+        self._whisper_text = ""
         self._show_esc = False
         self._phase = 0.0
 
@@ -122,7 +142,6 @@ class FastHudPill(QWidget):
         self._current_tri = [[float(c) for c in col] for col in init_tri]
         self._target_tri = [list(col) for col in init_tri]
         self._target_geom = None
-        self._last_styled_state = None
 
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(36)
@@ -133,25 +152,25 @@ class FastHudPill(QWidget):
         self._auto_hide_timer.timeout.connect(lambda: self.hide_hud(immediate=False))
 
         self._resize_anim = QPropertyAnimation(self, b"anim_geometry")
-        self._resize_anim.setDuration(165)
+        self._resize_anim.setDuration(175)
         self._resize_anim.setEasingCurve(QEasingCurve.OutQuart)
 
         self._show_group = QParallelAnimationGroup(self)
         self._fade_in = QPropertyAnimation(self, b"windowOpacity")
-        self._fade_in.setDuration(175)
+        self._fade_in.setDuration(180)
         self._fade_in.setEasingCurve(QEasingCurve.OutCubic)
         self._slide_in = QPropertyAnimation(self, b"anim_geometry")
-        self._slide_in.setDuration(200)
-        self._slide_in.setEasingCurve(QEasingCurve.OutQuint)
+        self._slide_in.setDuration(240)
+        self._slide_in.setEasingCurve(QEasingCurve.OutBack)
         self._show_group.addAnimation(self._fade_in)
         self._show_group.addAnimation(self._slide_in)
 
         self._hide_group = QParallelAnimationGroup(self)
         self._fade_out = QPropertyAnimation(self, b"windowOpacity")
-        self._fade_out.setDuration(165)
+        self._fade_out.setDuration(155)
         self._fade_out.setEasingCurve(QEasingCurve.InQuad)
         self._slide_out = QPropertyAnimation(self, b"anim_geometry")
-        self._slide_out.setDuration(175)
+        self._slide_out.setDuration(165)
         self._slide_out.setEasingCurve(QEasingCurve.InCubic)
         self._hide_group.addAnimation(self._fade_out)
         self._hide_group.addAnimation(self._slide_out)
@@ -188,55 +207,31 @@ class FastHudPill(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(
             self.PAD_X + 12,
-            self.PAD_TOP + 6,
+            self.PAD_TOP + 4,
             self.PAD_X + 12,
-            self.PAD_BOTTOM + 6,
+            self.PAD_BOTTOM + 4,
         )
         layout.setSpacing(8)
 
-        self.orb = StatusOrb(self)
-        self.orb.setFixedSize(22, 22)
-        layout.addWidget(self.orb, 0, Qt.AlignVCenter)
+        self.dot = _LiquidDot(self)
+        layout.addWidget(self.dot, 0, Qt.AlignVCenter)
 
-        self.title_label = QLabel("Fast Brain", self)
-        title_font = QFont(self.font_ui, 9, QFont.Bold)
-        title_font.setLetterSpacing(QFont.PercentageSpacing, 101)
-        self.title_label.setFont(title_font)
-        self.title_label.setStyleSheet("color: #F8FAFC; background: transparent; border: none;")
-        self.title_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        layout.addWidget(self.title_label, 0, Qt.AlignVCenter)
+        self.whisper_label = QLabel("", self)
+        whisper_font = QFont(self.font_ui, 8, QFont.Medium)
+        whisper_font.setLetterSpacing(QFont.PercentageSpacing, 101)
+        self.whisper_label.setFont(whisper_font)
+        self.whisper_label.setStyleSheet("color: rgba(244, 247, 255, 0.92); background: transparent; border: none;")
+        self.whisper_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        layout.addWidget(self.whisper_label, 1, Qt.AlignVCenter)
 
-        self.sep_dot = QLabel("·", self)
-        self.sep_dot.setFont(QFont(self.font_ui, 10, QFont.Bold))
-        self.sep_dot.setStyleSheet("color: rgba(203, 213, 225, 0.36); background: transparent; border: none;")
-        self.sep_dot.hide()
-        layout.addWidget(self.sep_dot, 0, Qt.AlignVCenter)
-
-        self.detail_label = QLabel("", self)
-        detail_font = QFont(self.font_ui, 8, QFont.Medium)
-        self.detail_label.setFont(detail_font)
-        self.detail_label.setStyleSheet("color: rgba(226, 232, 240, 0.82); background: transparent; border: none;")
-        self.detail_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.detail_label.hide()
-        layout.addWidget(self.detail_label, 1, Qt.AlignVCenter)
-
-        self.step_dots = _StepDotsWidget(self)
-        layout.addWidget(self.step_dots, 0, Qt.AlignVCenter)
-
-        self.badge_label = QLabel("FAST", self)
-        badge_font = QFont(self.font_code, 7, QFont.Bold)
-        self.badge_label.setFont(badge_font)
-        self.badge_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        layout.addWidget(self.badge_label, 0, Qt.AlignVCenter)
-
-        self.esc_label = QLabel("ESC", self)
+        self.esc_label = QLabel("Esc", self)
         esc_font = QFont(self.font_code, 7, QFont.Bold)
         self.esc_label.setFont(esc_font)
         self.esc_label.setStyleSheet("""
             QLabel {
-                color: rgba(248, 250, 252, 0.72);
-                background-color: rgba(255, 255, 255, 0.065);
-                border: 1px solid rgba(255, 255, 255, 0.14);
+                color: rgba(226, 232, 240, 0.56);
+                background-color: rgba(255, 255, 255, 0.055);
+                border: 1px solid rgba(255, 255, 255, 0.10);
                 border-radius: 5px;
                 padding: 1px 5px;
             }
@@ -245,7 +240,6 @@ class FastHudPill(QWidget):
         self.esc_label.hide()
         layout.addWidget(self.esc_label, 0, Qt.AlignVCenter)
 
-        self._apply_badge_style("thinking")
         self.setWindowOpacity(0.0)
         self.hide()
 
@@ -295,73 +289,31 @@ class FastHudPill(QWidget):
         super().showEvent(event)
         self._apply_win32_flags()
 
-    def _map_orb_mode(self, state: str) -> str:
-        mapping = {
-            "thinking": "thinking",
-            "gui": "gui",
-            "workspace": "workspace",
-            "reflex": "workspace",
-            "search": "search",
-            "warning": "hitl",
-            "aborted": "idle",
-            "done": "done",
-            "error": "deep_task",
-            "escalate": "thinking",
-        }
-        return mapping.get(state, "thinking")
-
     def _map_theme_key(self, state: str) -> str:
         mapping = {
             "thinking": "thinking",
             "gui": "gui",
             "workspace": "workspace",
-            "reflex": "workspace",
+            "reflex": "gui",
             "search": "search",
             "warning": "warning",
             "aborted": "warning",
             "done": "done",
             "error": "error",
-            "escalate": "thinking",
+            "escalate": "agentic_gui",
         }
-        return mapping.get(state, "thinking")
-
-    def _apply_badge_style(self, state: str):
-        if state == self._last_styled_state:
-            return
-        self._last_styled_state = state
-        tri = get_tri_colors(self._map_theme_key(state))
-        r, g, b = tri[0]
-        self.badge_label.setStyleSheet(f"""
-            QLabel {{
-                color: rgb({r}, {g}, {b});
-                background-color: rgba({r}, {g}, {b}, 0.13);
-                border: 1px solid rgba({r}, {g}, {b}, 0.34);
-                border-radius: 6px;
-                padding: 1px 7px;
-                letter-spacing: 0.6px;
-            }}
-        """)
+        return mapping.get(state, "gui")
 
     def _compute_target_geometry(self) -> QRect:
-        fm_title = QFontMetrics(self.title_label.font())
-        fm_detail = QFontMetrics(self.detail_label.font())
-        fm_badge = QFontMetrics(self.badge_label.font())
+        fm = QFontMetrics(self.whisper_label.font())
+        esc_w = 34 if self._show_esc else 0
+        chrome_w = 24 + 16 + 8 + esc_w + (8 if self._show_esc else 0)
+        max_text_w = max(80, self.MAX_PILL_W - chrome_w)
+        elided = fm.elidedText(self._whisper_text, Qt.ElideRight, max_text_w)
+        self.whisper_label.setText(elided)
+        text_w = min(fm.horizontalAdvance(elided) + 6, max_text_w)
 
-        title_w = fm_title.horizontalAdvance(self.title_label.text()) + 6
-        badge_w = fm_badge.horizontalAdvance(self.badge_label.text()) + 18
-        dots_w = (self._total_steps * 10 + 12) if (self._total_steps > 1 and self._step > 0) else 0
-        esc_w = 36 if self._show_esc else 0
-
-        base_chrome = 24 + 22 + title_w + badge_w + dots_w + esc_w + 34
-        detail_w = 0
-        if self._detail:
-            raw_detail_w = fm_detail.horizontalAdvance(self._detail) + 12
-            max_detail_w = max(80, self.MAX_PILL_W - base_chrome - 14)
-            elided = fm_detail.elidedText(self._detail, Qt.ElideRight, max_detail_w)
-            self.detail_label.setText(elided)
-            detail_w = min(raw_detail_w, max_detail_w) + 18
-
-        pill_w = max(self.MIN_PILL_W, min(self.MAX_PILL_W, base_chrome + detail_w))
+        pill_w = max(self.MIN_PILL_W, min(self.MAX_PILL_W, chrome_w + text_w))
         total_w = int(pill_w + self.PAD_X * 2)
         total_h = int(self.PILL_HEIGHT + self.PAD_TOP + self.PAD_BOTTOM)
 
@@ -369,9 +321,9 @@ class FastHudPill(QWidget):
         if screen is not None:
             avail = screen.availableGeometry()
             x = avail.x() + (avail.width() - total_w) // 2
-            y = avail.top() + 8
+            y = avail.bottom() - total_h - 10
         else:
-            x, y = 400, 8
+            x, y = 400, 720
 
         return QRect(x, y, total_w, total_h)
 
@@ -394,7 +346,7 @@ class FastHudPill(QWidget):
 
             self._target_geom = new_geom
             if not self.isVisible():
-                start_geom = QRect(new_geom.x(), new_geom.y() - 18, new_geom.width(), new_geom.height())
+                start_geom = QRect(new_geom.x(), new_geom.y() + 18, new_geom.width(), new_geom.height())
                 self.setGeometry(start_geom)
                 self.setWindowOpacity(0.0)
             else:
@@ -438,38 +390,11 @@ class FastHudPill(QWidget):
 
         self._auto_hide_timer.stop()
         self._state = state
-        self._title = str(data.get("title") or "Fast Brain").strip() or "Fast Brain"
-        self._detail = str(data.get("detail") or "").strip()
-        self._step = int(data.get("step") or 0)
-        self._total_steps = int(data.get("total_steps") or 0)
-        self._elapsed_s = float(data.get("elapsed_s") or 0.0)
+        title = str(data.get("title") or "").strip()
+        detail = str(data.get("detail") or "").strip()
+        self._whisper_text = _humanize_whisper(state, title, detail)
         self._show_esc = bool(data.get("show_esc", False))
         auto_hide_ms = int(data.get("auto_hide_ms") or 0)
-
-        self.title_label.setText(self._title)
-        if self._detail:
-            self.sep_dot.show()
-            self.detail_label.show()
-        else:
-            self.sep_dot.hide()
-            self.detail_label.clear()
-            self.detail_label.hide()
-
-        if state == "done" and self._elapsed_s > 0.0:
-            if self._elapsed_s < 1.0:
-                self.badge_label.setText(f"{int(self._elapsed_s * 1000)}ms")
-            else:
-                self.badge_label.setText(f"{self._elapsed_s:.1f}s")
-        elif state == "reflex":
-            self.badge_label.setText("REFLEX")
-        elif state == "warning":
-            self.badge_label.setText("BRAKE")
-        elif state == "aborted":
-            self.badge_label.setText("STOP")
-        elif state == "error":
-            self.badge_label.setText("ERR")
-        else:
-            self.badge_label.setText("FAST")
 
         if self._show_esc:
             self.esc_label.show()
@@ -478,9 +403,7 @@ class FastHudPill(QWidget):
 
         tri = get_tri_colors(self._map_theme_key(state))
         self._target_tri = [list(col) for col in tri]
-        self._apply_badge_style(state)
-        self.step_dots.set_progress(self._step, self._total_steps, tri[0], self._phase)
-        self.orb.set_state(list(tri[0]), self._phase, self._map_orb_mode(state))
+        self.dot.set_visual(tri[0], self._phase, active=(state not in ("done", "aborted")))
 
         self._show_or_morph()
         self.update()
@@ -488,13 +411,13 @@ class FastHudPill(QWidget):
         if auto_hide_ms > 0:
             self._auto_hide_timer.start(auto_hide_ms)
         elif state == "done":
-            self._auto_hide_timer.start(1100)
+            self._auto_hide_timer.start(950)
         elif state == "aborted":
-            self._auto_hide_timer.start(1250)
+            self._auto_hide_timer.start(1050)
         elif state == "error":
-            self._auto_hide_timer.start(1800)
+            self._auto_hide_timer.start(1600)
         elif state == "warning":
-            self._auto_hide_timer.start(4500)
+            self._auto_hide_timer.start(4200)
 
     def hide_hud(self, immediate: bool = False):
         self._auto_hide_timer.stop()
@@ -518,7 +441,7 @@ class FastHudPill(QWidget):
             return
 
         curr = self.geometry()
-        end_geom = QRect(curr.x(), curr.y() - 16, curr.width(), curr.height())
+        end_geom = QRect(curr.x(), curr.y() + 14, curr.width(), curr.height())
         self._fade_out.setStartValue(self.windowOpacity())
         self._fade_out.setEndValue(0.0)
         self._slide_out.setStartValue(curr)
@@ -527,17 +450,14 @@ class FastHudPill(QWidget):
 
     def _on_hide_finished(self):
         self.hide()
-        self.orb.stop_animation()
         if self._tick_timer.isActive():
             self._tick_timer.stop()
         self._state = "idle"
-        self._step = 0
-        self._total_steps = 0
         self._show_esc = False
         self._target_geom = None
 
     def _on_tick(self):
-        self._phase += MOTION.get("phase_increment", 0.03) * 1.15
+        self._phase += 0.045
         if self._phase >= math.pi * 2:
             self._phase -= math.pi * 2
 
@@ -550,15 +470,13 @@ class FastHudPill(QWidget):
                     self._current_tri[idx][c_i] += diff * 0.22
 
         c0 = [self._current_tri[0][0], self._current_tri[0][1], self._current_tri[0][2]]
-        self.orb.set_state(c0, self._phase, self._map_orb_mode(self._state))
-        if self.step_dots.isVisible():
-            self.step_dots.set_progress(self._step, self._total_steps, c0, self._phase)
+        self.dot.set_visual(c0, self._phase, active=(self._state not in ("done", "aborted")))
         self.update()
 
     def paintEvent(self, event):
         w = float(self.width())
         h = float(self.height())
-        if w <= 20.0 or h <= 20.0:
+        if w <= 20.0 or h <= 18.0:
             return
 
         pill_rect = QRectF(
@@ -568,101 +486,53 @@ class FastHudPill(QWidget):
             max(10.0, h - float(self.PAD_TOP + self.PAD_BOTTOM)),
         )
         radius = pill_rect.height() * 0.5
-
         c0 = [max(0, min(255, int(round(c)))) for c in self._current_tri[0]]
-        c1 = [max(0, min(255, int(round(c)))) for c in self._current_tri[1]]
-        c2 = [max(0, min(255, int(round(c)))) for c in self._current_tri[2]]
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(Qt.NoPen)
 
-        shadow_specs = (
-            (-9.0, -3.0, 9.0, 10.0, 6),
-            (-6.0, -2.0, 6.0, 7.0, 11),
-            (-3.5, -1.0, 3.5, 4.5, 18),
-            (-1.2, 0.0, 1.2, 2.0, 28),
-        )
-        for dl, dt, dr, db, alpha in shadow_specs:
+        for dl, dt, dr, db, alpha in (
+            (-6.0, -1.0, 6.0, 7.0, 10),
+            (-3.0, 0.0, 3.0, 4.0, 18),
+            (-1.0, 0.5, 1.0, 2.0, 28),
+        ):
             sr = pill_rect.adjusted(dl, dt, dr, db)
             painter.setBrush(QColor(0, 0, 0, alpha))
             painter.drawRoundedRect(sr, sr.height() * 0.5, sr.height() * 0.5)
 
         clip_path = QPainterPath()
         clip_path.addRoundedRect(pill_rect, radius, radius)
-
         painter.save()
         painter.setClipPath(clip_path)
 
-        bg_grad = QLinearGradient(pill_rect.topLeft(), pill_rect.bottomLeft())
-        bg_grad.setColorAt(0.0, QColor(22, 25, 36, 246))
-        bg_grad.setColorAt(0.42, QColor(12, 14, 21, 250))
-        bg_grad.setColorAt(1.0, QColor(9, 11, 17, 254))
-        painter.setBrush(bg_grad)
+        bg = QLinearGradient(pill_rect.topLeft(), pill_rect.bottomLeft())
+        bg.setColorAt(0.0, QColor(20, 22, 31, 238))
+        bg.setColorAt(1.0, QColor(11, 13, 19, 246))
+        painter.setBrush(bg)
         painter.drawRect(pill_rect)
 
-        breathe = 0.5 + 0.5 * math.sin(self._phase * 1.8)
-        orb_halo = QRadialGradient(
-            QPointF(pill_rect.left() + 24.0, pill_rect.center().y()),
-            min(150.0, pill_rect.width() * 0.45),
-        )
-        orb_halo.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(34 + 18 * breathe)))
-        orb_halo.setColorAt(0.48, QColor(c1[0], c1[1], c1[2], int(12 + 8 * breathe)))
-        orb_halo.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-        painter.setBrush(orb_halo)
+        left_wash = QRadialGradient(QPointF(pill_rect.left() + 20.0, pill_rect.center().y()), 95.0)
+        left_wash.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 32))
+        left_wash.setColorAt(1.0, QColor(c0[0], c0[1], c0[2], 0))
+        painter.setBrush(left_wash)
         painter.drawRect(pill_rect)
 
-        right_bloom = QRadialGradient(
-            QPointF(pill_rect.right() - 34.0, pill_rect.center().y()),
-            min(115.0, pill_rect.width() * 0.30),
+        top_glint = QLinearGradient(
+            QPointF(pill_rect.left() + radius, pill_rect.top() + 0.7),
+            QPointF(pill_rect.right() - radius, pill_rect.top() + 0.7),
         )
-        right_bloom.setColorAt(0.0, QColor(c2[0], c2[1], c2[2], 18))
-        right_bloom.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-        painter.setBrush(right_bloom)
-        painter.drawRect(pill_rect)
-
-        shine_rect = QRectF(
-            pill_rect.left() + radius,
-            pill_rect.top() + 0.8,
-            max(0.0, pill_rect.width() - radius * 2.0),
-            1.0,
-        )
-        shine_grad = QLinearGradient(shine_rect.topLeft(), shine_rect.topRight())
-        shine_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        shine_grad.setColorAt(0.22, QColor(c0[0], c0[1], c0[2], 95))
-        shine_grad.setColorAt(0.55, QColor(255, 255, 255, 78))
-        shine_grad.setColorAt(0.85, QColor(c2[0], c2[1], c2[2], 54))
-        shine_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setBrush(shine_grad)
-        painter.drawRect(shine_rect)
+        top_glint.setColorAt(0.0, QColor(255, 255, 255, 0))
+        top_glint.setColorAt(0.5, QColor(255, 255, 255, 48))
+        top_glint.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setBrush(top_glint)
+        painter.drawRect(QRectF(pill_rect.left() + radius, pill_rect.top() + 0.6, max(0.0, pill_rect.width() - radius * 2.0), 0.9))
 
         painter.restore()
 
-        cx = pill_rect.center().x()
-        cy = pill_rect.center().y()
-        span = max(pill_rect.width(), pill_rect.height()) * 0.62
-        dx = math.cos(self._phase) * span
-        dy = math.sin(self._phase) * span
-
-        border_grad = QLinearGradient(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
-        border_grad.setColorAt(0.0, QColor(255, 255, 255, 92))
-        border_grad.setColorAt(0.24, QColor(c0[0], c0[1], c0[2], 150))
-        border_grad.setColorAt(0.54, QColor(255, 255, 255, 30))
-        border_grad.setColorAt(0.80, QColor(c2[0], c2[1], c2[2], 125))
-        border_grad.setColorAt(1.0, QColor(255, 255, 255, 42))
-
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(border_grad, 1.15))
-        painter.drawRoundedRect(pill_rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
-
-        inner = pill_rect.adjusted(1.7, 1.7, -1.7, -1.7)
-        bevel = QLinearGradient(inner.topLeft(), inner.bottomLeft())
-        bevel.setColorAt(0.0, QColor(255, 255, 255, 24))
-        bevel.setColorAt(0.35, QColor(255, 255, 255, 6))
-        bevel.setColorAt(1.0, QColor(0, 0, 0, 28))
-        painter.setPen(QPen(bevel, 0.75))
-        painter.drawRoundedRect(inner, max(1.0, radius - 1.7), max(1.0, radius - 1.7))
-
+        painter.setPen(QPen(QColor(255, 255, 255, 34), 0.95))
+        painter.drawRoundedRect(pill_rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         painter.end()
 
     def stop_all(self):
@@ -672,5 +542,4 @@ class FastHudPill(QWidget):
         self._auto_hide_timer.stop()
         if self._tick_timer.isActive():
             self._tick_timer.stop()
-        self.orb.stop_animation()
         self.hide()

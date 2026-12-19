@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import math
 import time
 import base64
 import ctypes
@@ -815,6 +816,7 @@ def _emit_gui_overlay_effect(
     direction: str = "",
     accent: str = "gui",
     duration_ms: int = 460,
+    glide_ms: int = 0,
 ):
     try:
         from core.ui.agent_status import emit_gui_effect
@@ -832,6 +834,7 @@ def _emit_gui_overlay_effect(
             direction=direction,
             accent=accent,
             duration_ms=duration_ms,
+            glide_ms=glide_ms,
             screen_size=_get_primary_screen_size(),
         )
     except Exception:
@@ -2140,14 +2143,18 @@ def _emit_safety_brake_overlay(gui_cmd: dict, elements_snapshot: list, risky_lab
                     break
 
     if tx is not None or tbox is not None:
+        cur_pos = _get_cursor_pos_fast()
         _emit_gui_overlay_effect(
             kind="safety_brake",
             x=tx,
             y=ty,
+            from_x=cur_pos[0] if cur_pos else None,
+            from_y=cur_pos[1] if cur_pos else None,
             bbox=tbox,
-            label=f"Safety Brake · {risky_label[:30]}",
+            label=f"Confirm '{risky_label[:24]}'?",
             accent="warning",
             duration_ms=3200,
+            glide_ms=140,
         )
 
 
@@ -2252,6 +2259,53 @@ def _clamp_screen_point(x_val, y_val):
     return ix, iy
 
 
+def _compute_glide_ms(from_pos, tx: int, ty: int, is_fast: bool) -> int:
+    if from_pos is None:
+        return 75 if is_fast else 100
+    dist = math.hypot(tx - from_pos[0], ty - from_pos[1])
+    if dist < 24.0:
+        return 35
+    base = 95.0 if is_fast else 120.0
+    extra = min(85.0, dist * 0.085)
+    return int(round(base + extra))
+
+
+def _glide_cursor_smooth(from_pos, tx: int, ty: int, glide_ms: int):
+    if glide_ms <= 35 or from_pos is None or platform.system() != "Windows":
+        pyautogui.moveTo(tx, ty, duration=max(0.01, glide_ms * 0.001))
+        return
+
+    x0, y0 = float(from_pos[0]), float(from_pos[1])
+    x1, y1 = float(tx), float(ty)
+    dx, dy = x1 - x0, y1 - y0
+    dist = math.hypot(dx, dy)
+    if dist < 16.0:
+        ctypes.windll.user32.SetCursorPos(int(tx), int(ty))
+        return
+
+    nx, ny = -dy / dist, dx / dist
+    if ny > 0.0:
+        nx, ny = -nx, -ny
+    arc = min(68.0, dist * 0.16)
+    cx = (x0 + x1) * 0.5 + nx * arc
+    cy = (y0 + y1) * 0.5 + ny * arc
+
+    user32 = ctypes.windll.user32
+    dur_s = glide_ms * 0.001
+    t_start = time.perf_counter()
+    while True:
+        elapsed = time.perf_counter() - t_start
+        t = min(1.0, elapsed / dur_s)
+        u = 1.0 - ((1.0 - t) ** 3)
+        inv = 1.0 - u
+        px = int(round(inv * inv * x0 + 2.0 * inv * u * cx + u * u * x1))
+        py = int(round(inv * inv * y0 + 2.0 * inv * u * cy + u * u * y1))
+        user32.SetCursorPos(px, py)
+        if t >= 1.0:
+            break
+        time.sleep(0.008)
+
+
 def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = "agentic"):
     if is_fast_gui_aborted():
         return False, f"Aborted: {get_fast_gui_abort_reason()}", None
@@ -2265,10 +2319,12 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
     if action in ("click_by_id", "double_click_by_id", "right_click_by_id"):
         resolved_idx, resolved_el, err = _resolve_element_for_step(step_cmd, elements_snapshot)
         if err:
+            _emit_gui_overlay_effect(kind="error", accent="error", duration_ms=420)
             return False, err, None
 
         x, y = _clamp_screen_point(*_element_center(resolved_el))
         cur_pos = _get_cursor_pos_fast()
+        glide_ms = _compute_glide_ms(cur_pos, x, y, is_fast)
         kind_map = {
             "click_by_id": "click",
             "double_click_by_id": "double_click",
@@ -2282,12 +2338,13 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
             from_x=cur_pos[0] if cur_pos else None,
             from_y=cur_pos[1] if cur_pos else None,
             bbox=resolved_el.get("bbox"),
-            label=f"#{resolved_idx} · {resolved_el['text'][:30]}",
+            label=resolved_el["text"][:30],
             accent=accent,
-            duration_ms=520 if action == "double_click_by_id" else 480,
+            duration_ms=540 if action == "double_click_by_id" else 480,
+            glide_ms=glide_ms,
         )
         with _suppress_fast_guard(), _dodge_overlays_for_points([(x, y)]):
-            pyautogui.moveTo(x, y, duration=move_dur)
+            _glide_cursor_smooth(cur_pos, x, y, glide_ms)
             if action == "click_by_id":
                 pyautogui.click()
             elif action == "double_click_by_id":
@@ -2300,15 +2357,16 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
         raw_x = step_cmd.get("x")
         raw_y = step_cmd.get("y")
         target_bbox = None
-        label_text = action.replace("_", " ").title()
+        label_text = ""
 
         if (raw_x is None or raw_y is None) and step_cmd.get("element_id") is not None:
             resolved_idx, resolved_el, err = _resolve_element_for_step(step_cmd, elements_snapshot)
             if err:
+                _emit_gui_overlay_effect(kind="error", accent="error", duration_ms=420)
                 return False, err, None
             raw_x, raw_y = _element_center(resolved_el)
             target_bbox = resolved_el.get("bbox")
-            label_text = f"#{resolved_idx} · {resolved_el['text'][:30]}"
+            label_text = resolved_el["text"][:30]
 
         if raw_x is None or raw_y is None:
             return False, (
@@ -2322,6 +2380,7 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
             return False, "Observation: Error -> 'x' and 'y' must be valid integers.", None
 
         cur_pos = _get_cursor_pos_fast()
+        glide_ms = _compute_glide_ms(cur_pos, x, y, is_fast)
         kind_map = {
             "click": "click",
             "left_click": "click",
@@ -2339,10 +2398,11 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
             bbox=target_bbox,
             label=label_text,
             accent=accent,
-            duration_ms=520 if action == "double_click" else 460,
+            duration_ms=540 if action == "double_click" else 480,
+            glide_ms=glide_ms,
         )
         with _suppress_fast_guard(), _dodge_overlays_for_points([(x, y)]):
-            pyautogui.moveTo(x, y, duration=move_dur)
+            _glide_cursor_smooth(cur_pos, x, y, glide_ms)
             if action in ("click", "left_click"):
                 pyautogui.click()
             elif action == "right_click":
@@ -2367,6 +2427,7 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
         if (raw_x is None or raw_y is None) and eid is not None:
             _, resolved_el, err = _resolve_element_for_step(step_cmd, elements_snapshot)
             if err:
+                _emit_gui_overlay_effect(kind="error", accent="error", duration_ms=420)
                 return False, err, None
             raw_x, raw_y = _element_center(resolved_el)
             target_bbox = resolved_el.get("bbox")
@@ -2379,6 +2440,7 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
                 except (ValueError, TypeError):
                     return False, "Observation: Error -> 'x' and 'y' must be valid integers.", None
                 target_xy = (x, y)
+                glide_ms = _compute_glide_ms(cur_pos, x, y, is_fast)
                 _emit_gui_overlay_effect(
                     kind="type",
                     x=x,
@@ -2386,20 +2448,21 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
                     from_x=cur_pos[0] if cur_pos else None,
                     from_y=cur_pos[1] if cur_pos else None,
                     bbox=target_bbox,
-                    label=f"Typing · {text[:24]}",
+                    label=f"Typing '{text[:22]}'",
                     accent=accent,
-                    duration_ms=600,
+                    duration_ms=660,
+                    glide_ms=glide_ms,
                 )
                 with _dodge_overlays_for_points([(x, y)]):
-                    pyautogui.moveTo(x, y, duration=move_dur)
+                    _glide_cursor_smooth(cur_pos, x, y, glide_ms)
                     pyautogui.click()
-                time.sleep(0.05 if is_fast else 0.09)
+                time.sleep(0.05 if is_fast else 0.08)
             else:
                 _emit_gui_overlay_effect(
                     kind="type",
-                    label=f"Typing · {text[:26]}",
+                    label=f"Typing '{text[:24]}'",
                     accent=accent,
-                    duration_ms=600,
+                    duration_ms=660,
                 )
 
             if clear_first:
@@ -2536,19 +2599,22 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
         except (ValueError, TypeError):
             return False, "Observation: Error -> Coordinates must be valid integers.", None
 
-        _emit_gui_overlay_effect(
-            kind="drag",
-            from_x=sx,
-            from_y=sy,
-            end_x=ex,
-            end_y=ey,
-            label="Drag & Drop",
-            accent=accent,
-            duration_ms=620,
-        )
+        drag_ms = 240 if is_fast else 320
+        cur_pos = _get_cursor_pos_fast()
         with _suppress_fast_guard(), _dodge_overlays_for_points([(sx, sy), (ex, ey)]):
-            pyautogui.moveTo(sx, sy, duration=move_dur)
-            pyautogui.dragTo(ex, ey, duration=0.2 if is_fast else 0.3, button="left")
+            _glide_cursor_smooth(cur_pos, sx, sy, _compute_glide_ms(cur_pos, sx, sy, is_fast))
+            _emit_gui_overlay_effect(
+                kind="drag",
+                from_x=sx,
+                from_y=sy,
+                end_x=ex,
+                end_y=ey,
+                label="",
+                accent=accent,
+                duration_ms=drag_ms + 320,
+                glide_ms=drag_ms,
+            )
+            pyautogui.dragTo(ex, ey, duration=drag_ms * 0.001, button="left")
         return True, f"Dragged ({sx},{sy}) -> ({ex},{ey}).", (ex, ey)
 
     return False, f"Observation: Error -> Unsupported GUI action '{action}'.", None

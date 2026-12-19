@@ -98,6 +98,7 @@ def emit_gui_effect(
     direction: str = "",
     accent: str = "gui",
     duration_ms: int = 460,
+    glide_ms: int = 0,
     screen_size=None,
 ):
     payload = {
@@ -107,6 +108,7 @@ def emit_gui_effect(
         "label": str(label or "")[:54],
         "accent": str(accent or "gui"),
         "duration_ms": int(duration_ms or 460),
+        "glide_ms": int(glide_ms or 0),
     }
     if x is not None and y is not None:
         try:
