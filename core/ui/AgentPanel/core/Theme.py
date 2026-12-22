@@ -8,8 +8,8 @@ ACCENT_PALETTE = {
     "confirm_whatsapp": [37, 211, 102],
     "confirm_telegram": [0, 152, 234],
     "confirm_email": [255, 159, 10],
-    "gui": [0, 229, 255],
-    "agentic_gui": [168, 85, 247],
+    "gui": [245, 166, 35],
+    "agentic_gui": [226, 232, 240],
     "mobile": [20, 184, 166],
     "file_transfer": [6, 182, 212],
     "file_ops": [245, 158, 11],
@@ -22,7 +22,7 @@ ACCENT_PALETTE = {
     "idle": [0, 240, 255],
     "hitl": [16, 185, 129],
     "error": [255, 69, 58],
-    "warning": [255, 159, 10],
+    "warning": [255, 90, 54],
 }
 
 SYNTAX_TOKENS = {
@@ -102,14 +102,14 @@ MORPH_STATES = {
         "sheen_opacity": 0.58,
     },
     "gui": {
-        "colors": ((0, 229, 255), (56, 189, 248), (14, 165, 233)),
-        "sheen_speed": 0.46,
-        "sheen_opacity": 0.48,
+        "colors": ((245, 166, 35), (251, 191, 36), (217, 119, 6)),
+        "sheen_speed": 0.36,
+        "sheen_opacity": 0.40,
     },
     "agentic_gui": {
-        "colors": ((168, 85, 247), (99, 102, 241), (0, 212, 255)),
-        "sheen_speed": 0.44,
-        "sheen_opacity": 0.50,
+        "colors": ((226, 232, 240), (148, 163, 184), (56, 189, 248)),
+        "sheen_speed": 0.34,
+        "sheen_opacity": 0.38,
     },
     "memory": {
         "colors": ((168, 85, 247), (192, 132, 252), (56, 189, 248)),
@@ -164,7 +164,7 @@ _EXTRA_TRI_COLORS = {
     "confirm_telegram": ((0, 152, 234), (56, 189, 248), (99, 102, 241)),
     "confirm_email": ((255, 159, 10), (245, 158, 11), (236, 72, 153)),
     "error": ((255, 69, 58), (244, 63, 94), (168, 85, 247)),
-    "warning": ((255, 159, 10), (251, 146, 60), (245, 158, 11)),
+    "warning": ((255, 90, 54), (249, 115, 22), (239, 68, 68)),
 }
 
 

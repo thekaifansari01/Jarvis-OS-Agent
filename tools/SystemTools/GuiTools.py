@@ -2151,7 +2151,7 @@ def _emit_safety_brake_overlay(gui_cmd: dict, elements_snapshot: list, risky_lab
             from_x=cur_pos[0] if cur_pos else None,
             from_y=cur_pos[1] if cur_pos else None,
             bbox=tbox,
-            label=f"Confirm '{risky_label[:24]}'?",
+            label=f'Confirm "{risky_label[:24]}"?',
             accent="warning",
             duration_ms=3200,
             glide_ms=140,
@@ -2261,17 +2261,17 @@ def _clamp_screen_point(x_val, y_val):
 
 def _compute_glide_ms(from_pos, tx: int, ty: int, is_fast: bool) -> int:
     if from_pos is None:
-        return 75 if is_fast else 100
+        return 65 if is_fast else 85
     dist = math.hypot(tx - from_pos[0], ty - from_pos[1])
     if dist < 24.0:
-        return 35
-    base = 95.0 if is_fast else 120.0
-    extra = min(85.0, dist * 0.085)
+        return 30
+    base = 85.0 if is_fast else 105.0
+    extra = min(55.0, dist * 0.06)
     return int(round(base + extra))
 
 
 def _glide_cursor_smooth(from_pos, tx: int, ty: int, glide_ms: int):
-    if glide_ms <= 35 or from_pos is None or platform.system() != "Windows":
+    if glide_ms <= 30 or from_pos is None or platform.system() != "Windows":
         pyautogui.moveTo(tx, ty, duration=max(0.01, glide_ms * 0.001))
         return
 
@@ -2286,7 +2286,7 @@ def _glide_cursor_smooth(from_pos, tx: int, ty: int, glide_ms: int):
     nx, ny = -dy / dist, dx / dist
     if ny > 0.0:
         nx, ny = -nx, -ny
-    arc = min(68.0, dist * 0.16)
+    arc = min(22.0, dist * 0.055)
     cx = (x0 + x1) * 0.5 + nx * arc
     cy = (y0 + y1) * 0.5 + ny * arc
 
@@ -2296,7 +2296,7 @@ def _glide_cursor_smooth(from_pos, tx: int, ty: int, glide_ms: int):
     while True:
         elapsed = time.perf_counter() - t_start
         t = min(1.0, elapsed / dur_s)
-        u = 1.0 - ((1.0 - t) ** 3)
+        u = 1.0 - ((1.0 - t) ** 4)
         inv = 1.0 - u
         px = int(round(inv * inv * x0 + 2.0 * inv * u * cx + u * u * x1))
         py = int(round(inv * inv * y0 + 2.0 * inv * u * cy + u * u * y1))
@@ -2319,7 +2319,14 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
     if action in ("click_by_id", "double_click_by_id", "right_click_by_id"):
         resolved_idx, resolved_el, err = _resolve_element_for_step(step_cmd, elements_snapshot)
         if err:
-            _emit_gui_overlay_effect(kind="error", accent="error", duration_ms=420)
+            cur_pos = _get_cursor_pos_fast()
+            _emit_gui_overlay_effect(
+                kind="error",
+                x=cur_pos[0] if cur_pos else None,
+                y=cur_pos[1] if cur_pos else None,
+                accent="error",
+                duration_ms=400,
+            )
             return False, err, None
 
         x, y = _clamp_screen_point(*_element_center(resolved_el))
@@ -2338,9 +2345,9 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
             from_x=cur_pos[0] if cur_pos else None,
             from_y=cur_pos[1] if cur_pos else None,
             bbox=resolved_el.get("bbox"),
-            label=resolved_el["text"][:30],
+            label="",
             accent=accent,
-            duration_ms=540 if action == "double_click_by_id" else 480,
+            duration_ms=440 if action == "double_click_by_id" else 380,
             glide_ms=glide_ms,
         )
         with _suppress_fast_guard(), _dodge_overlays_for_points([(x, y)]):
@@ -2362,11 +2369,17 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
         if (raw_x is None or raw_y is None) and step_cmd.get("element_id") is not None:
             resolved_idx, resolved_el, err = _resolve_element_for_step(step_cmd, elements_snapshot)
             if err:
-                _emit_gui_overlay_effect(kind="error", accent="error", duration_ms=420)
+                cur_pos = _get_cursor_pos_fast()
+                _emit_gui_overlay_effect(
+                    kind="error",
+                    x=cur_pos[0] if cur_pos else None,
+                    y=cur_pos[1] if cur_pos else None,
+                    accent="error",
+                    duration_ms=400,
+                )
                 return False, err, None
             raw_x, raw_y = _element_center(resolved_el)
             target_bbox = resolved_el.get("bbox")
-            label_text = resolved_el["text"][:30]
 
         if raw_x is None or raw_y is None:
             return False, (
@@ -2427,7 +2440,14 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
         if (raw_x is None or raw_y is None) and eid is not None:
             _, resolved_el, err = _resolve_element_for_step(step_cmd, elements_snapshot)
             if err:
-                _emit_gui_overlay_effect(kind="error", accent="error", duration_ms=420)
+                cur_pos = _get_cursor_pos_fast()
+                _emit_gui_overlay_effect(
+                    kind="error",
+                    x=cur_pos[0] if cur_pos else None,
+                    y=cur_pos[1] if cur_pos else None,
+                    accent="error",
+                    duration_ms=400,
+                )
                 return False, err, None
             raw_x, raw_y = _element_center(resolved_el)
             target_bbox = resolved_el.get("bbox")
@@ -2448,21 +2468,23 @@ def _execute_gui_primitive(step_cmd: dict, elements_snapshot: list, mode: str = 
                     from_x=cur_pos[0] if cur_pos else None,
                     from_y=cur_pos[1] if cur_pos else None,
                     bbox=target_bbox,
-                    label=f"Typing '{text[:22]}'",
+                    label="",
                     accent=accent,
-                    duration_ms=660,
+                    duration_ms=620,
                     glide_ms=glide_ms,
                 )
                 with _dodge_overlays_for_points([(x, y)]):
                     _glide_cursor_smooth(cur_pos, x, y, glide_ms)
                     pyautogui.click()
                 time.sleep(0.05 if is_fast else 0.08)
-            else:
+            elif cur_pos is not None:
                 _emit_gui_overlay_effect(
                     kind="type",
-                    label=f"Typing '{text[:24]}'",
+                    x=cur_pos[0],
+                    y=cur_pos[1],
+                    label="",
                     accent=accent,
-                    duration_ms=660,
+                    duration_ms=520,
                 )
 
             if clear_first:

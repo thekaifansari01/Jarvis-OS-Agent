@@ -67,6 +67,7 @@ _raw_fast_gui_vision_mode   = _env("FAST_GUI_VISION_MODE", "auto").lower()
 FAST_GUI_VISION_MODE        = _raw_fast_gui_vision_mode if _raw_fast_gui_vision_mode in ("auto", "on", "off") else "auto"
 FAST_LOCAL_REFLEX_ENABLED   = _env_bool("FAST_LOCAL_REFLEX_ENABLED", True)
 FAST_PREWARM_ENABLED        = _env_bool("FAST_PREWARM_ENABLED", True)
+JARVIS_UI_SFX               = _env_bool("JARVIS_UI_SFX", True)
 
 
 ROUTER_API_KEY  = _env("ROUTER_API_KEY")
@@ -163,6 +164,7 @@ __all__ = [
     "FAST_BRAIN_API_KEY", "FAST_BRAIN_MODEL", "FAST_BRAIN_ENDPOINT",
     "FAST_BRAIN_THINKING_ENABLED", "FAST_GUI_ENABLED", "FAST_GUI_MAX_STEPS",
     "FAST_GUI_VISION_MODE", "FAST_LOCAL_REFLEX_ENABLED", "FAST_PREWARM_ENABLED",
+    "JARVIS_UI_SFX",
     "ROUTER_API_KEY", "ROUTER_MODEL", "ROUTER_ENDPOINT",
     "IMAGE_GEN_API_KEY", "IMAGE_GEN_MODEL", "IMAGE_GEN_ENDPOINT",
     "FLUX_IMAGE_MODEL", "AI_HORDE_IMAGE_MODEL",
