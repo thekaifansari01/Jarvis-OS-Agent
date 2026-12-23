@@ -64,7 +64,11 @@ LTM_GRAPH_PATH = os.path.join(MEMORY_DIR_PATH, "lifetime_graph.json")
 CHAT_HISTORY_PATH = os.path.join(MEMORY_DIR_PATH, "master_chat_history.jsonl")
 DAILY_SUMMARIES_PATH = os.path.join(MEMORY_DIR_PATH, "daily_summaries.jsonl")
 
-_WAKE_PREFIX_RE = re.compile(r"^\s*(?:hey\s+|ok(?:ay)?\s+)?jarvis[\s,!.:;-]+(.+)$", re.IGNORECASE)
+_WAKE_PREFIX_RE = re.compile(
+    r"^\s*(?:hey\s+|ok(?:ay)?\s+|हे\s+|ओके\s+)?(?:jarvis|जार्विस|जर्विस)[\s,!.:;।-]+(.+)$",
+    re.IGNORECASE,
+)
+_CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
 
 
 def download_vosk_model():
@@ -285,22 +289,7 @@ class DynamicVocabularyManager:
         self._merged_keywords = []
         self._merged_keyterms = []
         self._known_proper_nouns = {}
-        self._phonetic_index = {}
         self._rebuild_merged_state()
-
-    @staticmethod
-    def _phonetic_key(word):
-        w = re.sub(r"[^a-z]", "", word.lower())
-        if not w:
-            return ""
-        w = w.replace("ph", "f").replace("gh", "g").replace("kh", "k").replace("sh", "s").replace("ch", "c")
-        w = w.replace("q", "k").replace("c", "k").replace("z", "s").replace("v", "w").replace("y", "i")
-        w = re.sub(r"[aeiou]+", "a", w)
-        dedup = [w[0]]
-        for ch in w[1:]:
-            if ch != dedup[-1]:
-                dedup.append(ch)
-        return "".join(dedup)
 
     @staticmethod
     def _edit_distance(s1, s2):
@@ -479,19 +468,7 @@ class DynamicVocabularyManager:
 
         self._merged_keywords = [f"{w}:{b}" for w, b in sorted_items]
         self._merged_keyterms = [w for w, _ in sorted_items[:36]]
-
-        proper_nouns = {}
-        phonetic_map = {}
-        for w, b in sorted_items:
-            low = w.lower()
-            proper_nouns[low] = b
-            if len(low) >= 4:
-                pkey = self._phonetic_key(low)
-                if pkey:
-                    phonetic_map.setdefault(pkey, []).append(low)
-
-        self._known_proper_nouns = proper_nouns
-        self._phonetic_index = phonetic_map
+        self._known_proper_nouns = {w.lower(): b for w, b in sorted_items}
 
     def refresh_if_needed(self):
         with self._lock:
@@ -637,10 +614,6 @@ class DynamicVocabularyManager:
         if not text or not text.strip():
             return ""
 
-        with self._lock:
-            known_nouns = dict(self._known_proper_nouns)
-            phonetic_idx = dict(self._phonetic_index)
-
         raw_tokens = text.strip().split()
         if not raw_tokens:
             return ""
@@ -678,28 +651,7 @@ class DynamicVocabularyManager:
                 repaired.append(f"{prefix}kaif{suffix}")
                 continue
 
-            if low in self.PROTECTED_WORDS or low in known_nouns or len(low) < 4:
-                repaired.append(raw_tok)
-                continue
-
-            pkey = self._phonetic_key(low)
-            candidates = phonetic_idx.get(pkey, [])
-            best_match = None
-            best_dist = 99
-
-            for cand in candidates:
-                if abs(len(cand) - len(low)) > 1:
-                    continue
-                dist = self._edit_distance(low, cand)
-                max_allowed = 1 if len(cand) <= 6 else 2
-                if dist <= max_allowed and dist < best_dist:
-                    best_dist = dist
-                    best_match = cand
-
-            if best_match:
-                repaired.append(f"{prefix}{best_match}{suffix}")
-            else:
-                repaired.append(raw_tok)
+            repaired.append(raw_tok)
 
         repaired = self._resolve_word_vs_world(repaired)
         return " ".join(repaired).strip()
@@ -710,21 +662,24 @@ class UnifiedVoiceAssistant:
         "", "okay", "ok", "jarvis", "hey jarvis", "thanks", "thank you",
         "hmm", "hm", "haan", "ha", "ah", "uh", "um", "er", "oh",
         "theek hai", "hello", "hi", "also", "so", "the", "yeah",
-        "yes", "no", "you", "and", "or", "but", "well", "huh", "wow"
+        "yes", "no", "you", "and", "or", "but", "well", "huh", "wow",
+        "हाँ", "हां", "ठीक है", "ओके", "जार्विस", "हे जार्विस", "धन्यवाद", "शुक्रिया"
     }
 
     FOLLOW_UP_DISMISS_WORDS = {
         "bas", "bas karo", "rehne do", "kuch nahi", "nothing",
         "thats all", "that s all", "nevermind", "never mind",
         "done", "okay done", "ok done", "theek hai bas",
-        "chhod do", "no thanks", "nahi", "khatam"
+        "chhod do", "no thanks", "nahi", "khatam",
+        "बस", "बस करो", "रहने दो", "कुछ नहीं", "छोड़ दो", "नहीं", "खत्म", "ठीक है बस"
     }
 
     CONNECTOR_TAIL_WORDS = {
         "aur", "and", "phir", "fir", "then", "ke", "ki", "ka", "ko",
         "mein", "me", "par", "pe", "se", "to", "toh", "ya", "or",
         "with", "for", "of", "in", "on", "uske", "usme", "iske", "isme",
-        "wala", "wali", "kar", "karke", "baad"
+        "wala", "wali", "kar", "karke", "baad",
+        "और", "फिर", "के", "की", "का", "को", "में", "पर", "से", "तो", "या"
     }
 
     _VIS_BANDS_HZ = (
@@ -758,6 +713,8 @@ class UnifiedVoiceAssistant:
         self._active_stt_mode = "groq"
         self._groq_audio_frames = []
         self._groq_speech_frames = 0
+        self._groq_first_speech_idx = -1
+        self._groq_last_speech_idx = -1
 
         self.dg_connection = None
         self._dg_ready = False
@@ -822,9 +779,9 @@ class UnifiedVoiceAssistant:
         self.groq_stt = GroqWhisperSTT(sample_rate=self.RATE)
 
         primary_name = (
-            "Groq Whisper Turbo"
+            f"Groq Whisper ({self.groq_stt.model})"
             if (self.stt_provider in ("auto", "groq") and self.groq_stt.is_available())
-            else "Deepgram nova-2 (en-IN)"
+            else "Deepgram nova-2 (multi)"
         )
         vad_name = "Silero ONNX" if self.silero_vad.available else "WebRTC"
         logger.info(f"STT Hybrid Engine ready | primary={primary_name} | vad={vad_name} | provider={self.stt_provider}")
@@ -832,7 +789,7 @@ class UnifiedVoiceAssistant:
         try:
             self.vad = webrtcvad.Vad(2)
             self.strict_vad = webrtcvad.Vad(3)
-            self.MAX_SILENCE_TIMEOUT = 0.85
+            self.MAX_SILENCE_TIMEOUT = 1.15
             self.MAX_WAIT_TIMEOUT = 4.2
             self.MAX_TRANSCRIPT_IDLE_TIMEOUT = 1.85
             self.MAX_COMMAND_DURATION = 25.0
@@ -984,7 +941,8 @@ class UnifiedVoiceAssistant:
         return s
 
     def _ends_with_connector(self, text: str) -> bool:
-        words = re.findall(r"[a-zA-Z]+", str(text or "").lower())
+        cleaned = _CMD_PUNCT_RE.sub(" ", str(text or "").lower()).strip()
+        words = cleaned.split()
         if not words:
             return False
         return words[-1] in self.CONNECTOR_TAIL_WORDS
@@ -1553,13 +1511,14 @@ class UnifiedVoiceAssistant:
         if not DEEPGRAM_API_KEY or not pcm_bytes:
             return ""
         try:
-            wav_bytes = self.groq_stt._pcm_to_wav_bytes(pcm_bytes)
+            norm_pcm = self.groq_stt._normalize_pcm(pcm_bytes)
+            wav_bytes = self.groq_stt._pcm_to_wav_bytes(norm_pcm)
             t0 = time.perf_counter()
             resp = requests.post(
                 "https://api.deepgram.com/v1/listen",
                 params={
                     "model": "nova-2",
-                    "language": "en-IN",
+                    "language": "multi",
                     "smart_format": "true",
                 },
                 headers={
@@ -1740,8 +1699,8 @@ class UnifiedVoiceAssistant:
 
         keywords = self.vocab_manager.get_deepgram_keywords()
         attempts = [
+            ("nova-2", "multi", keywords),
             ("nova-2", "en-IN", keywords),
-            ("nova-2", "en", keywords),
         ]
 
         for model_name, lang_code, vocab_list in attempts:
@@ -1877,7 +1836,12 @@ class UnifiedVoiceAssistant:
             self._dg_hp_prev_x = 0.0
             self._dg_hp_prev_y = 0.0
 
-        preroll_copy = list(self._preroll_frames) if source == "follow_up" else []
+        if source == "follow_up":
+            preroll_copy = list(self._preroll_frames)
+        elif source == "manual":
+            preroll_copy = list(self._preroll_frames)[-6:]
+        else:
+            preroll_copy = []
         self._preroll_frames.clear()
 
         mode = self._select_session_mode()
@@ -1909,6 +1873,12 @@ class UnifiedVoiceAssistant:
             self._follow_up_speech_frames = 0
             self._groq_speech_frames = 4 if source == "follow_up" else 0
             self._groq_audio_frames = [self._condition_deepgram_audio(c) for c in preroll_copy]
+            if source == "follow_up" and self._groq_audio_frames:
+                self._groq_first_speech_idx = 0
+                self._groq_last_speech_idx = len(self._groq_audio_frames) - 1
+            else:
+                self._groq_first_speech_idx = -1
+                self._groq_last_speech_idx = -1
             q_cnt = self._follow_up_queued
 
         logger.info(
@@ -2216,8 +2186,9 @@ class UnifiedVoiceAssistant:
                     self._emit_live_audio_visuals(pcm_data)
 
                     raw_rms = self._compute_raw_rms(pcm_data)
-                    self.ambient_tracker.update(raw_rms)
                     is_speech = self._is_frame_clear_speech(pcm_data, raw_rms, strict=False)
+                    if not is_speech:
+                        self.ambient_tracker.update(raw_rms)
                     current_time = time.time()
 
                     with self._state_lock:
@@ -2228,6 +2199,10 @@ class UnifiedVoiceAssistant:
                             self.has_spoken = True
                             if mode_now == "groq":
                                 self._groq_speech_frames += 1
+                                cur_idx = len(self._groq_audio_frames)
+                                if self._groq_first_speech_idx < 0:
+                                    self._groq_first_speech_idx = cur_idx
+                                self._groq_last_speech_idx = cur_idx
 
                         live_snapshot = self.live_text.strip()
                         has_transcript = bool(live_snapshot)
@@ -2353,6 +2328,8 @@ class UnifiedVoiceAssistant:
             self.interim_text = ""
             self._groq_audio_frames = []
             self._groq_speech_frames = 0
+            self._groq_first_speech_idx = -1
+            self._groq_last_speech_idx = -1
             dg_conn = self.dg_connection
             self.dg_connection = None
             self.connection_established = False
@@ -2405,8 +2382,12 @@ class UnifiedVoiceAssistant:
             q_cnt = self._follow_up_queued
             groq_frames = list(self._groq_audio_frames)
             groq_speech_frames = self._groq_speech_frames
+            groq_first_idx = self._groq_first_speech_idx
+            groq_last_idx = self._groq_last_speech_idx
             self._groq_audio_frames = []
             self._groq_speech_frames = 0
+            self._groq_first_speech_idx = -1
+            self._groq_last_speech_idx = -1
 
         raw_live = ""
 
@@ -2414,7 +2395,13 @@ class UnifiedVoiceAssistant:
             logger.info(f"🛑 Capture stopped (groq) | frames={len(groq_frames)} | speech_frames={groq_speech_frames}")
             if groq_speech_frames >= 5 and groq_frames:
                 self._set_status("understanding", "", queued=q_cnt)
-                pcm_blob = b"".join(groq_frames)
+                if groq_first_idx >= 0 and groq_last_idx >= groq_first_idx:
+                    start_idx = max(0, groq_first_idx - 10)
+                    end_idx = min(len(groq_frames), groq_last_idx + 13)
+                    trimmed_frames = groq_frames[start_idx:end_idx]
+                else:
+                    trimmed_frames = groq_frames
+                pcm_blob = b"".join(trimmed_frames)
                 hints = self.vocab_manager.get_deepgram_keyterms()
                 raw_live, ok = self.groq_stt.transcribe_pcm(pcm_blob, vocab_hints=hints)
                 if not ok and DEEPGRAM_API_KEY and self.running:
@@ -2477,12 +2464,15 @@ class UnifiedVoiceAssistant:
 
         repaired_text = self._strip_wake_prefix(self.vocab_manager.repair_transcript(raw_live))
         full_command = repaired_text.lower().strip()
-        normalized_cmd = re.sub(r"[^\w\s]", "", full_command).strip()
+        normalized_cmd = _CMD_PUNCT_RE.sub("", full_command).strip()
 
         logger.info(f"📝 Raw transcript received (mode={mode_now}, source={wake_source}): '{full_command}'")
 
         self._flush_audio_buffer()
         self._reset_dsp_state()
+
+        if self.silero_vad.available:
+            self.silero_vad.reset()
 
         if self.vosk_recognizer:
             self.vosk_recognizer.Reset()

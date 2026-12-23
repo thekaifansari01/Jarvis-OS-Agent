@@ -32,15 +32,19 @@ SILERO_VAD_URLS = (
 )
 
 GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+GROQ_WHISPER_MODEL = "whisper-large-v3"
+
+_PUNCT_STRIP_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
 
 _WHISPER_HALLUCINATION_EXACT = {
     "", "you", "thank you", "thanks", "thanks for watching",
     "thank you for watching", "subscribe", "bye", "okay", "ok",
     "hmm", "hm", "uh", "um", "ah", "oh", "so", "also", "the",
     "yeah", "yes", "no", "silence", "music", "applause",
-    "subtitles by", "amara.org", "mbc", "you.", "thank you.",
-    "thanks for watching.", "thank you for watching.",
+    "subtitles by", "amara.org", "mbc", "धन्यवाद", "शुक्रिया",
+    "देखने के लिए धन्यवाद", "वीडियो देखने के लिए धन्यवाद",
+    "सब्सक्राइब", "सब्सक्राइब करें", "चैनल को सब्सक्राइब करें",
+    "मिलते हैं अगली वीडियो में", "हाँ", "हां", "ठीक है", "अच्छा", "ओके", "बाय",
 }
 
 
@@ -229,10 +233,9 @@ class AmbientNoiseTracker:
 
 class GroqWhisperSTT:
     DEFAULT_PROMPT = (
-        "Jarvis, Kaif Ansari, open Chrome, open Notepad, open Brave, open Settings, "
-        "new tab open karo, close tab, scroll down, scroll up, click on file, "
-        "volume badhao, brightness kam karo, WhatsApp kholo, YouTube pe chalao, "
-        "dark mode on karo, band kar do."
+        "Jarvis, Kaif Ansari. Chrome में new tab open करो, Notepad खोलो, "
+        "Brave या Settings बंद कर दो, volume बढ़ाओ, brightness कम करो, "
+        "WhatsApp चेक करो, YouTube पर वीडियो चलाओ, VSCode और GitHub खोलो।"
     )
 
     def __init__(self, api_key: str = "", model: str = GROQ_WHISPER_MODEL, sample_rate: int = 16000):
@@ -256,6 +259,27 @@ class GroqWhisperSTT:
         with self._lock:
             self._cooldown_until = time.monotonic() + float(seconds)
 
+    @staticmethod
+    def _normalize_pcm(pcm_bytes: bytes) -> bytes:
+        if np is None or not pcm_bytes:
+            return pcm_bytes
+        n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if n_bytes <= 0:
+            return pcm_bytes
+        samples = np.frombuffer(pcm_bytes[:n_bytes], dtype=np.int16).astype(np.float32)
+        if samples.size == 0:
+            return pcm_bytes
+        samples = samples - float(np.mean(samples))
+        peak = float(np.max(np.abs(samples)))
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        if peak < 150.0 or rms < 30.0:
+            return pcm_bytes
+        gain = min(4.5, 3800.0 / rms, 26000.0 / peak)
+        if gain <= 1.05:
+            return pcm_bytes
+        scaled = np.clip(samples * gain, -32768.0, 32767.0).astype(np.int16)
+        return scaled.tobytes()
+
     def _pcm_to_wav_bytes(self, pcm_bytes: bytes) -> bytes:
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
@@ -270,15 +294,15 @@ class GroqWhisperSTT:
         clean = str(text or "").strip()
         if not clean:
             return True
-        norm = re.sub(r"[^\w\s]", "", clean.lower()).strip()
+        norm = _PUNCT_STRIP_RE.sub("", clean.lower()).strip()
         if norm in _WHISPER_HALLUCINATION_EXACT or len(norm) < 2:
             return True
         if segments:
             avg_no_speech = sum(float(s.get("no_speech_prob", 0.0) or 0.0) for s in segments) / len(segments)
             avg_logprob = sum(float(s.get("avg_logprob", 0.0) or 0.0) for s in segments) / len(segments)
-            if avg_no_speech > 0.72 and avg_logprob < -0.75:
+            if avg_no_speech > 0.78 and avg_logprob < -0.80:
                 return True
-            if avg_no_speech > 0.85:
+            if avg_no_speech > 0.88:
                 return True
         return False
 
@@ -292,11 +316,12 @@ class GroqWhisperSTT:
 
         prompt = self.DEFAULT_PROMPT
         if vocab_hints:
-            extra = ", ".join(str(w).strip() for w in list(vocab_hints)[:18] if str(w).strip())
+            extra = ", ".join(str(w).strip() for w in list(vocab_hints)[:12] if str(w).strip())
             if extra:
                 prompt = f"{prompt} {extra}"
 
-        wav_bytes = self._pcm_to_wav_bytes(pcm_bytes)
+        norm_pcm = self._normalize_pcm(pcm_bytes)
+        wav_bytes = self._pcm_to_wav_bytes(norm_pcm)
         t0 = time.perf_counter()
 
         try:
@@ -306,12 +331,12 @@ class GroqWhisperSTT:
                 files={"file": ("audio.wav", wav_bytes, "audio/wav")},
                 data={
                     "model": self.model,
-                    "language": "en",
+                    "language": "hi",
                     "prompt": prompt[:420],
                     "temperature": "0.0",
                     "response_format": "verbose_json",
                 },
-                timeout=(3.0, 9.0),
+                timeout=(3.0, 12.0),
             )
 
             if resp.status_code == 200:
