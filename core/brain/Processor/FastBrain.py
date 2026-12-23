@@ -1135,6 +1135,18 @@ def _handle_escalate_to_agentic(
         elif hasattr(memory_instance, "ephemeral") and isinstance(memory_instance.ephemeral, dict):
             is_silent = bool(memory_instance.ephemeral.pop("force_silent_agentic", False))
 
+    try:
+        from core.voice.stt import close_follow_up_window
+        close_follow_up_window(hide_popup=True)
+    except Exception:
+        pass
+    try:
+        from core.main.CommandHandler import set_active_brain, drain_fast_chain_to_feedback
+        set_active_brain("agentic")
+        drain_fast_chain_to_feedback(memory_instance)
+    except Exception:
+        pass
+
     if is_silent:
         hide_fast_hud(immediate=True)
     else:
@@ -1150,8 +1162,13 @@ def _handle_escalate_to_agentic(
         except Exception:
             transferred_count = 0
 
+    prior_chain = []
+    if memory_instance and hasattr(memory_instance, "ephemeral") and isinstance(memory_instance.ephemeral, dict):
+        prior_chain = list(memory_instance.ephemeral.get("fast_chain_history") or [])
+
+    combined_handoff = prior_chain + list(handoff_steps or [])
     handoff_context = ""
-    if handoff_steps:
+    if combined_handoff:
         cache_note = (
             f"\nLatest Fast GUI screen grounding ({transferred_count} elements) has been transferred to gui_controller cache."
             if transferred_count > 0
@@ -1161,7 +1178,7 @@ def _handle_escalate_to_agentic(
             "[FAST_BRAIN_HANDOFF]\n"
             "Fast Brain already executed the following step(s) before handing off. "
             "Do NOT repeat already completed steps; continue seamlessly from the current screen state:\n"
-            + "\n".join(f"- {s}" for s in handoff_steps)
+            + "\n".join(f"- {s}" for s in combined_handoff)
             + cache_note
         )
 
@@ -1308,6 +1325,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
     logger.info(f"⚡ Fast Brain invoked | command='{raw_command[:80]}'")
 
+    chain_defer_hud = bool(isinstance(ephemeral, dict) and ephemeral.get("fast_chain_defer_hud", False))
+    chain_history = list(ephemeral.get("fast_chain_history") or []) if isinstance(ephemeral, dict) else []
+
+    try:
+        from core.main.CommandHandler import set_active_brain, get_fast_chain_queue_size
+        set_active_brain("fast")
+        if cmd_source == "voice" and not is_remote_silent and not mute_voice:
+            from core.voice.stt import open_follow_up_window
+            open_follow_up_window(duration_s=6.5, queued=get_fast_chain_queue_size())
+    except Exception:
+        pass
+
     result = make_result("", agent_executed=True)
     metadata_tracker = {
         "apps_opened": [],
@@ -1398,6 +1427,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         user_block_parts = []
         if runtime_context:
             user_block_parts.append(runtime_context)
+        if chain_history:
+            user_block_parts.append(
+                "[ACTIVE_CHAIN_CONTEXT]\n"
+                "Already completed in this live command sequence (do NOT repeat these; continue seamlessly):\n"
+                + "\n".join(chain_history[-6:])
+            )
         if is_proactive_reveal:
             user_block_parts.append(_build_proactive_reveal_block(reveal_items))
         if initial_screen_block:
@@ -1419,7 +1454,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
         tools = None if is_proactive_reveal else _build_fast_brain_tools()
         is_action_likely = (not is_proactive_reveal) and (is_gui_likely or _needs_action_tool(raw_command))
-        allow_live_popup = not is_action_likely
+        allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
 
         ordered_now = _get_ordered_providers()
         active_model_name = ordered_now[0][2] if ordered_now else FAST_MODEL
@@ -1769,10 +1804,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     needs_next_turn = True
 
             if aborted_reply:
+                result["chain_aborted"] = True
                 final_response_text = aborted_reply
                 break
 
             if safety_reply:
+                result["chain_safety_brake"] = True
                 final_response_text = safety_reply
                 break
 
@@ -1856,6 +1893,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
         result["response"] = final_response_text
         result["metadata"] = metadata_tracker
+        result["executed_any_tool"] = executed_any_tool
+        result["used_quick_search"] = used_quick_search
+        if stream_aborted if "stream_aborted" in locals() else False:
+            result["chain_aborted"] = True
 
         if is_proactive_reveal and memory_instance:
             try:
@@ -1908,7 +1949,30 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             f"urls={len(result['urls_to_open'])} sys='{result['system_action']}'"
         )
 
-        if not is_remote_silent and not hud_terminal_emitted:
+        has_pending_chain = False
+        if not result.get("chain_aborted") and not result.get("chain_safety_brake"):
+            try:
+                from core.main.CommandHandler import has_queued_fast_commands
+                if has_queued_fast_commands():
+                    has_pending_chain = True
+                elif cmd_source == "voice":
+                    from core.voice.stt import is_capturing_speech
+                    if is_capturing_speech():
+                        has_pending_chain = True
+            except Exception:
+                has_pending_chain = False
+
+        if chain_defer_hud or has_pending_chain:
+            result["chain_deferred"] = True
+            if not is_remote_silent and not hud_terminal_emitted and has_pending_chain:
+                update_fast_status(
+                    "thinking",
+                    "Fast Brain",
+                    "Continuing next step",
+                    show_esc=False,
+                    aura=False,
+                )
+        elif not is_remote_silent and not hud_terminal_emitted:
             resp_text = result["response"] or ""
             if executed_any_tool and not used_quick_search:
                 clean_done = re.sub(r"^\s*\[[^\]]+\]\s*", "", resp_text).strip()

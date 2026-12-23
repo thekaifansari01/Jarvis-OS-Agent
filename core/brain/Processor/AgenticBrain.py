@@ -461,6 +461,18 @@ def _describe_agentic_gui_action(value: dict) -> str:
 def run_agentic_loop(
     raw_command: str, context: str, memory_instance=None, silent: bool = False
 ) -> Dict[str, any]:
+    try:
+        from core.main.CommandHandler import set_active_brain, drain_fast_chain_to_feedback
+        set_active_brain("agentic")
+        drain_fast_chain_to_feedback(memory_instance)
+    except Exception:
+        pass
+    try:
+        from core.voice.stt import close_follow_up_window
+        close_follow_up_window(hide_popup=True)
+    except Exception:
+        pass
+
     gui_session_state = {"guard_started": False, "aura_active": False}
     try:
         return _run_agentic_loop_core(
