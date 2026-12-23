@@ -17,10 +17,21 @@ from collections import deque
 from vosk import Model as VoskModel, KaldiRecognizer, SetLogLevel
 from dotenv import load_dotenv
 
+try:
+    import numpy as np
+except Exception:
+    np = None
+
 from core.logger.logger import logger
-from core.voice.stt_status import update_stt_status
+from core.voice.stt_status import update_stt_status, update_stt_audio
 from core.voice import interrupt
 from deepgram import DeepgramClient, LiveTranscriptionEvents, LiveOptions
+
+try:
+    from core.ui.sound_fx import play_ui_sfx
+except Exception:
+    def play_ui_sfx(cue: str) -> None:
+        pass
 
 load_dotenv()
 SetLogLevel(-1)
@@ -49,6 +60,8 @@ MEMORY_DIR_PATH = "Data/jarvis_memory"
 LTM_GRAPH_PATH = os.path.join(MEMORY_DIR_PATH, "lifetime_graph.json")
 CHAT_HISTORY_PATH = os.path.join(MEMORY_DIR_PATH, "master_chat_history.jsonl")
 DAILY_SUMMARIES_PATH = os.path.join(MEMORY_DIR_PATH, "daily_summaries.jsonl")
+
+_WAKE_PREFIX_RE = re.compile(r"^\s*(?:hey\s+|ok(?:ay)?\s+)?jarvis[\s,!.:;-]+(.+)$", re.IGNORECASE)
 
 
 def download_vosk_model():
@@ -136,6 +149,9 @@ class DynamicVocabularyManager:
         "YouTube": 2,
         "Google": 2,
         "Chrome": 2,
+        "Brave": 2,
+        "Notepad": 2,
+        "Settings": 2,
         "GitHub": 3,
         "VSCode": 3,
         "Python": 3,
@@ -272,6 +288,7 @@ class DynamicVocabularyManager:
         self._history_entities = {}
         self._summary_entities = {}
         self._merged_keywords = []
+        self._merged_keyterms = []
         self._known_proper_nouns = {}
         self._phonetic_index = {}
         self._rebuild_merged_state()
@@ -464,6 +481,7 @@ class DynamicVocabularyManager:
         )[:65]
 
         self._merged_keywords = [f"{w}:{b}" for w, b in sorted_items]
+        self._merged_keyterms = [w for w, _ in sorted_items[:50]]
 
         proper_nouns = {}
         phonetic_map = {}
@@ -537,6 +555,11 @@ class DynamicVocabularyManager:
         self.refresh_if_needed()
         with self._lock:
             return list(self._merged_keywords)
+
+    def get_deepgram_keyterms(self):
+        self.refresh_if_needed()
+        with self._lock:
+            return list(self._merged_keyterms)
 
     def select_best_transcript(self, alternatives):
         if not alternatives:
@@ -687,11 +710,36 @@ class UnifiedVoiceAssistant:
         "theek hai", "hello", "hi"
     }
 
+    FOLLOW_UP_DISMISS_WORDS = {
+        "bas", "bas karo", "rehne do", "kuch nahi", "nothing",
+        "thats all", "that s all", "nevermind", "never mind",
+        "done", "okay done", "ok done", "theek hai bas",
+        "chhod do", "no thanks", "nahi", "khatam"
+    }
+
+    CONNECTOR_TAIL_WORDS = {
+        "aur", "and", "phir", "fir", "then", "ke", "ki", "ka", "ko",
+        "mein", "me", "par", "pe", "se", "to", "toh", "ya", "or",
+        "with", "for", "of", "in", "on", "uske", "usme", "iske", "isme",
+        "wala", "wali", "kar", "karke", "baad"
+    }
+
+    _VIS_BANDS_HZ = (
+        (95.0, 320.0),
+        (320.0, 760.0),
+        (760.0, 1500.0),
+        (1500.0, 2600.0),
+        (2600.0, 4500.0),
+    )
+    _VIS_BAND_TILTS = (1.0, 1.35, 1.9, 2.5, 3.1)
+
     def __init__(self):
         self._state_lock = threading.RLock()
         self._dsp_lock = threading.RLock()
+        self._dg_send_lock = threading.Lock()
         self._status_lock = threading.Lock()
         self._azure_lock = threading.RLock()
+        self._azure_teardown_lock = threading.Lock()
         self._start_lock = threading.Lock()
 
         self.mic_available = False
@@ -702,13 +750,32 @@ class UnifiedVoiceAssistant:
         self.vosk_recognizer = None
         self.audio = None
         self.stream = None
+
         self.dg_connection = None
+        self._dg_ready = False
+        self._dg_connect_failed = False
+        self._dg_connect_event = threading.Event()
+        self._dg_use_nova3 = True
+        self._dg_got_transcript_in_session = False
+        self._pending_dg_audio = deque(maxlen=180)
+        self._preroll_frames = deque(maxlen=16)
+
         self.is_awake = False
+        self._wake_source = "wake"
         self._finalizing = False
         self._dg_finalized = False
         self._dg_flush_event = threading.Event()
         self.connection_established = False
         self._dg_session_id = 0
+
+        self._follow_up_active = False
+        self._follow_up_deadline = 0.0
+        self._follow_up_speech_frames = 0
+        self._follow_up_queued = 0
+        self._follow_up_popup_visible = False
+        self._tts_echo_guard_until = 0.0
+        self._manual_wake_event = threading.Event()
+
         self._vosk_silence_frames = 15
         self._vosk_speech_frames = 0
         self._vosk_partial_matched = False
@@ -718,6 +785,7 @@ class UnifiedVoiceAssistant:
         self.CHUNK = 480
 
         self.use_azure_wake = False
+        self._azure_running = False
         self.azure_speechsdk = None
         self.azure_speech_config = None
         self.azure_keyword_model = None
@@ -733,17 +801,22 @@ class UnifiedVoiceAssistant:
         self._pre_prev_y = 0.0
         self._dg_hp_prev_x = 0.0
         self._dg_hp_prev_y = 0.0
+        self._dg_agc_gain = 1.15
         self._noise_floor_rms = 60.0
         self._agc_gain = 1.2
         self._last_reset_time = 0.0
+        self._vis_noise_floor = 0.0025
+        self._vis_peak = 0.025
+        self._vis_bands_state = [0.0] * 5
+        self._prepare_vis_fft()
         self.vocab_manager = DynamicVocabularyManager()
 
         try:
             self.vad = webrtcvad.Vad(2)
             self.strict_vad = webrtcvad.Vad(3)
-            self.MAX_SILENCE_TIMEOUT = 1.0
-            self.MAX_WAIT_TIMEOUT = 4.0
-            self.MAX_TRANSCRIPT_IDLE_TIMEOUT = 1.8
+            self.MAX_SILENCE_TIMEOUT = 1.05
+            self.MAX_WAIT_TIMEOUT = 4.2
+            self.MAX_TRANSCRIPT_IDLE_TIMEOUT = 1.85
             self.MAX_COMMAND_DURATION = 25.0
 
             self.WAKE_WORDS = ["jarvis", "hey jarvis"]
@@ -765,6 +838,7 @@ class UnifiedVoiceAssistant:
             )
 
             self.current_transcript = ""
+            self.interim_text = ""
             self.live_text = ""
             self.command_done = threading.Event()
             self.last_speech_time = 0.0
@@ -780,7 +854,62 @@ class UnifiedVoiceAssistant:
             self.mic_available = False
             logger.warning(f"Microphone not available — voice input DISABLED. Reason: {e}")
 
-    def _set_status(self, status, text, session_id=None):
+    def _prepare_vis_fft(self):
+        self._vis_window = None
+        self._vis_bin_ranges = []
+        if np is None:
+            return
+        idx = np.arange(self.CHUNK, dtype=np.float32)
+        self._vis_window = (0.5 - 0.5 * np.cos(2.0 * np.pi * idx / float(self.CHUNK - 1))).astype(np.float32)
+        nyquist = self.RATE * 0.5
+        bin_count = self.CHUNK // 2 + 1
+        for low_hz, high_hz in self._VIS_BANDS_HZ:
+            lo = max(1, int(math.floor((low_hz / nyquist) * bin_count)))
+            hi = min(bin_count - 1, max(lo, int(math.ceil((high_hz / nyquist) * bin_count))))
+            self._vis_bin_ranges.append((lo, hi))
+
+    def _emit_live_audio_visuals(self, pcm_data):
+        try:
+            if np is not None and self._vis_window is not None:
+                samples = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
+                if samples.size != self.CHUNK:
+                    return
+                centered = samples - float(np.mean(samples))
+                raw_rms = float(np.sqrt(np.mean(centered * centered)))
+                if raw_rms < self._vis_noise_floor:
+                    self._vis_noise_floor = 0.85 * self._vis_noise_floor + 0.15 * raw_rms
+                elif raw_rms < self._vis_noise_floor * 2.0:
+                    self._vis_noise_floor = 0.99 * self._vis_noise_floor + 0.01 * raw_rms
+                self._vis_noise_floor = max(0.0005, min(0.03, self._vis_noise_floor))
+
+                clean_rms = max(0.0, raw_rms - self._vis_noise_floor * 1.35)
+                if clean_rms > self._vis_peak:
+                    self._vis_peak = 0.65 * self._vis_peak + 0.35 * clean_rms
+                else:
+                    self._vis_peak = max(0.014, self._vis_peak * 0.985)
+                norm_e = math.tanh(math.pow(max(0.0, clean_rms / max(0.014, self._vis_peak)), 0.82) * 2.0)
+
+                spec = np.abs(np.fft.rfft(centered * self._vis_window)) * (4.0 / float(self.CHUNK))
+                band_ref = max(0.004, self._vis_peak * 0.42)
+                bands = []
+                for i, (lo, hi) in enumerate(self._vis_bin_ranges):
+                    seg = spec[lo:hi + 1]
+                    mag = float(np.sqrt(np.mean(seg * seg))) * self._VIS_BAND_TILTS[i] if seg.size > 0 else 0.0
+                    nb = math.tanh(math.pow(max(0.0, mag) / band_ref, 0.85) * 1.55)
+                    prev = self._vis_bands_state[i]
+                    a = 0.78 if nb > prev else 0.50
+                    val = prev * (1.0 - a) + nb * a
+                    self._vis_bands_state[i] = val
+                    bands.append(val)
+                update_stt_audio(norm_e, bands)
+            else:
+                raw_rms = self._compute_raw_rms(pcm_data) / 32768.0
+                norm_e = math.tanh(max(0.0, raw_rms - 0.004) * 22.0)
+                update_stt_audio(norm_e, [norm_e * 0.65, norm_e * 0.88, norm_e, norm_e * 0.88, norm_e * 0.65])
+        except Exception:
+            pass
+
+    def _set_status(self, status, text, interim="", ttl_ms=0, queued=0, session_id=None):
         with self._status_lock:
             if session_id is not None:
                 with self._state_lock:
@@ -792,7 +921,7 @@ class UnifiedVoiceAssistant:
                     ):
                         return
             try:
-                update_stt_status(status, text)
+                update_stt_status(status, text, interim=interim, ttl_ms=ttl_ms, queued=queued)
             except Exception as e:
                 logger.debug(f"STT status update error: {e}")
 
@@ -805,20 +934,42 @@ class UnifiedVoiceAssistant:
             return False
 
     @staticmethod
-    def _is_tts_or_processor_active():
+    def _is_tts_speaking():
         try:
             from core.voice import tts
-            if tts.is_currently_speaking():
-                return True
+            return bool(tts.is_currently_speaking())
         except Exception:
-            pass
+            return False
+
+    @staticmethod
+    def _get_active_brain():
         try:
-            from core.main.CommandHandler import is_jarvis_busy
-            if is_jarvis_busy():
-                return True
+            from core.main.CommandHandler import get_active_brain
+            return str(get_active_brain() or "idle")
         except Exception:
-            pass
-        return False
+            try:
+                from core.main.CommandHandler import is_jarvis_busy
+                return "agentic" if is_jarvis_busy() else "idle"
+            except Exception:
+                return "idle"
+
+    @staticmethod
+    def _strip_wake_prefix(text: str) -> str:
+        s = str(text or "").strip()
+        if not s:
+            return ""
+        m = _WAKE_PREFIX_RE.match(s)
+        if m:
+            rest = m.group(1).strip()
+            if rest:
+                return rest
+        return s
+
+    def _ends_with_connector(self, text: str) -> bool:
+        words = re.findall(r"[a-zA-Z]+", str(text or "").lower())
+        if not words:
+            return False
+        return words[-1] in self.CONNECTOR_TAIL_WORDS
 
     def _init_vosk_engine(self):
         if self.vosk_recognizer is not None:
@@ -895,25 +1046,44 @@ class UnifiedVoiceAssistant:
         with self._dsp_lock:
             hp_prev_x = self._dg_hp_prev_x
             hp_prev_y = self._dg_hp_prev_y
+            agc_gain = self._dg_agc_gain
+            noise_floor = self._noise_floor_rms
 
         hp_alpha = 0.967
-        out_samples = array.array("h", [0] * n_samples)
+        filtered = [0.0] * n_samples
+        sq_sum = 0.0
 
         for i in range(n_samples):
             x = float(samples[i])
             hp_y = hp_alpha * (hp_prev_y + x - hp_prev_x)
             hp_prev_x = x
             hp_prev_y = hp_y
-            val = int(hp_y)
-            if val > 32767:
-                val = 32767
-            elif val < -32768:
-                val = -32768
-            out_samples[i] = val
+            filtered[i] = hp_y
+            sq_sum += hp_y * hp_y
+
+        rms = math.sqrt(sq_sum / float(n_samples))
+        if rms > max(120.0, noise_floor * 1.4):
+            desired = max(1.0, min(2.35, 2400.0 / rms))
+            agc_gain = 0.80 * agc_gain + 0.20 * desired
+        else:
+            agc_gain = 0.92 * agc_gain + 0.08 * 1.0
+
+        out_samples = array.array("h", [0] * n_samples)
+        for i in range(n_samples):
+            v = filtered[i] * agc_gain
+            if v > 28000.0 or v < -28000.0:
+                v = 32000.0 * math.tanh(v / 32000.0)
+            iv = int(v)
+            if iv > 32767:
+                iv = 32767
+            elif iv < -32768:
+                iv = -32768
+            out_samples[i] = iv
 
         with self._dsp_lock:
             self._dg_hp_prev_x = hp_prev_x
             self._dg_hp_prev_y = hp_prev_y
+            self._dg_agc_gain = agc_gain
         return out_samples.tobytes()
 
     def _analyze_and_condition_audio(self, pcm_data):
@@ -1024,7 +1194,7 @@ class UnifiedVoiceAssistant:
         now = time.time()
         with self._state_lock:
             last_reset = self._last_reset_time
-        if (now - last_reset) < 0.85:
+        if (now - last_reset) < 0.75:
             logger.debug("Wake rejected: post-reset cooldown active.")
             return False
 
@@ -1144,7 +1314,7 @@ class UnifiedVoiceAssistant:
 
     def _start_azure_listening(self):
         with self._azure_lock:
-            if not self.use_azure_wake or self.azure_speechsdk is None:
+            if not self.use_azure_wake or self.azure_speechsdk is None or self._azure_running:
                 return
             try:
                 self._reset_dsp_state()
@@ -1164,7 +1334,7 @@ class UnifiedVoiceAssistant:
                 def on_recognized(evt):
                     try:
                         with self._state_lock:
-                            if self.is_awake or not self.running:
+                            if self.is_awake or not self.running or self._follow_up_active:
                                 return
                         if evt.result.reason == self.azure_speechsdk.ResultReason.RecognizedKeyword:
                             detected_text = getattr(evt.result, "text", "") or "jarvis"
@@ -1188,7 +1358,8 @@ class UnifiedVoiceAssistant:
                         with self._state_lock:
                             awake = self.is_awake
                             running = self.running
-                        if running and not awake and not self.azure_wake_detected.is_set():
+                            fup = self._follow_up_active
+                        if running and not awake and not fup and not self.azure_wake_detected.is_set():
                             self.azure_needs_restart.set()
                     except Exception as e:
                         logger.debug(f"Azure canceled callback error: {e}")
@@ -1198,6 +1369,7 @@ class UnifiedVoiceAssistant:
                 self.azure_wake_detected.clear()
                 self.azure_needs_restart.clear()
                 self.azure_recognizer.start_keyword_recognition(self.azure_keyword_model)
+                self._azure_running = True
 
                 silence_preroll = b"\x00" * (self.CHUNK * 2 * 6)
                 self.azure_push_stream.write(silence_preroll)
@@ -1208,28 +1380,42 @@ class UnifiedVoiceAssistant:
                 self.use_azure_wake = False
                 self._init_vosk_engine()
 
-    def _stop_azure_listening(self):
-        with self._azure_lock:
-            if self.azure_recognizer is not None:
+    def _teardown_azure_handles(self, rec, push_stream):
+        with self._azure_teardown_lock:
+            if rec is not None:
                 try:
-                    self.azure_recognizer.recognized.disconnect_all()
-                    self.azure_recognizer.canceled.disconnect_all()
-                    self.azure_recognizer.stop_keyword_recognition()
+                    rec.recognized.disconnect_all()
+                    rec.canceled.disconnect_all()
+                    rec.stop_keyword_recognition()
                 except Exception as e:
                     logger.debug(f"Azure recognizer stop error: {e}")
-                finally:
-                    self.azure_recognizer = None
-
-            if self.azure_push_stream is not None:
+            if push_stream is not None:
                 try:
-                    self.azure_push_stream.close()
+                    push_stream.close()
                 except Exception:
                     pass
-                finally:
-                    self.azure_push_stream = None
 
+    def _stop_azure_listening(self, async_stop: bool = False):
+        with self._azure_lock:
+            rec = self.azure_recognizer
+            push_stream = self.azure_push_stream
+            self.azure_recognizer = None
+            self.azure_push_stream = None
+            self._azure_running = False
             self.azure_wake_detected.clear()
             self.azure_needs_restart.clear()
+
+        if rec is None and push_stream is None:
+            return
+        if async_stop:
+            threading.Thread(
+                target=self._teardown_azure_handles,
+                args=(rec, push_stream),
+                daemon=True,
+                name="AzureTeardown",
+            ).start()
+        else:
+            self._teardown_azure_handles(rec, push_stream)
 
     def start(self):
         if not self.mic_available:
@@ -1246,10 +1432,87 @@ class UnifiedVoiceAssistant:
 
     def play_wake_sound(self):
         try:
-            import winsound
-            winsound.MessageBeep(winsound.MB_OK)
-        except Exception as e:
-            logger.error(f"Wake sound error: {e}")
+            play_ui_sfx("wake")
+        except Exception:
+            pass
+
+    def trigger_manual_wake(self) -> bool:
+        if not self.mic_available or not self.running:
+            return False
+        if self._is_input_popup_active():
+            return False
+        with self._state_lock:
+            if self.is_awake:
+                return True
+        self._manual_wake_event.set()
+        return True
+
+    def open_follow_up_window(self, duration_s: float = 6.5, queued: int = 0) -> None:
+        if not self.mic_available or not self.running:
+            return
+        if self._is_input_popup_active():
+            return
+        if self._get_active_brain() == "agentic":
+            return
+
+        dur = max(1.5, min(float(duration_s or 6.5), 15.0))
+        now_mono = time.monotonic()
+        with self._state_lock:
+            was_open = self._follow_up_active
+            self._follow_up_active = True
+            self._follow_up_deadline = max(self._follow_up_deadline, now_mono + dur)
+            self._follow_up_speech_frames = 0
+            self._follow_up_queued = max(0, int(queued or 0))
+            currently_awake = self.is_awake
+            q_cnt = self._follow_up_queued
+
+        if self.use_azure_wake:
+            self._stop_azure_listening(async_stop=True)
+
+        if not currently_awake and not self._is_tts_speaking():
+            if not was_open:
+                try:
+                    play_ui_sfx("followup")
+                except Exception:
+                    pass
+            rem_ms = max(1000, int((self._follow_up_deadline - time.monotonic()) * 1000.0))
+            self._follow_up_popup_visible = True
+            self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
+
+    def close_follow_up_window(self, hide_popup: bool = True) -> None:
+        with self._state_lock:
+            self._follow_up_active = False
+            self._follow_up_deadline = 0.0
+            self._follow_up_speech_frames = 0
+            self._follow_up_queued = 0
+            was_vis = self._follow_up_popup_visible
+            self._follow_up_popup_visible = False
+            currently_awake = self.is_awake
+
+        if hide_popup and not currently_awake and was_vis:
+            self._set_status("idle", "")
+
+    def set_follow_up_queued_count(self, count: int) -> None:
+        with self._state_lock:
+            self._follow_up_queued = max(0, int(count or 0))
+            active = self._follow_up_active
+            awake = self.is_awake
+            deadline = self._follow_up_deadline
+            q_cnt = self._follow_up_queued
+            cur_fin = self.current_transcript
+            cur_int = self.interim_text
+            sid = self._dg_session_id
+
+        if awake:
+            self._set_status("listening", cur_fin, interim=cur_int, queued=q_cnt, session_id=sid)
+        elif active and not self._is_tts_speaking():
+            rem_ms = max(1000, int((deadline - time.monotonic()) * 1000.0))
+            self._follow_up_popup_visible = True
+            self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
+
+    def is_capturing_speech(self) -> bool:
+        with self._state_lock:
+            return bool(self.is_awake or self._finalizing)
 
     def _flush_audio_buffer(self):
         if not self.stream:
@@ -1265,31 +1528,14 @@ class UnifiedVoiceAssistant:
         except Exception as e:
             logger.error(f"Buffer flush error: {e}")
 
-    def _setup_deepgram(self):
+    def _create_deepgram_connection(self, active_session_id: int):
         if deepgram is None:
             logger.error("❌ Deepgram client not initialized (missing DEEPGRAM_API_KEY).")
-            return False
-
-        with self._state_lock:
-            self.current_transcript = ""
-            self.live_text = ""
-            self._finalizing = False
-            self._dg_finalized = False
-            self._dg_flush_event.clear()
-            self.command_done.clear()
-            self._dg_session_id += 1
-            active_session_id = self._dg_session_id
-
-        with self._dsp_lock:
-            self._dg_hp_prev_x = 0.0
-            self._dg_hp_prev_y = 0.0
+            return None
 
         assistant = self
 
-        try:
-            dynamic_keywords = self.vocab_manager.get_deepgram_keywords()
-            dg_conn = deepgram.listen.websocket.v("1")
-
+        def _attach_handlers(dg_conn, using_nova3: bool):
             def on_message(dg_self, result, **kwargs):
                 try:
                     with assistant._state_lock:
@@ -1312,8 +1558,9 @@ class UnifiedVoiceAssistant:
                                 if assistant._finalizing:
                                     assistant._dg_flush_event.set()
                                 elif assistant.is_awake and assistant.live_text.strip():
-                                    assistant._dg_finalized = True
-                                    assistant.command_done.set()
+                                    if not assistant._ends_with_connector(assistant.live_text):
+                                        assistant._dg_finalized = True
+                                        assistant.command_done.set()
                         return
 
                     with assistant._state_lock:
@@ -1322,24 +1569,36 @@ class UnifiedVoiceAssistant:
                         if not assistant.is_awake and not assistant._finalizing:
                             return
                         base_text = assistant.current_transcript
+                        q_cnt = assistant._follow_up_queued
 
-                    combined_raw = (base_text + " " + sentence).strip()
-                    repaired_combined = assistant.vocab_manager.repair_transcript(combined_raw)
                     is_final = bool(getattr(result, "is_final", False))
                     speech_final = bool(getattr(result, "speech_final", False))
 
-                    live_snapshot = None
+                    repaired_seg = assistant.vocab_manager.repair_transcript(sentence)
+                    if is_final:
+                        new_final = assistant._strip_wake_prefix((base_text + " " + repaired_seg).strip())
+                        new_interim = ""
+                    else:
+                        new_final = assistant._strip_wake_prefix(base_text)
+                        cand_full = assistant._strip_wake_prefix((base_text + " " + repaired_seg).strip())
+                        if new_final and cand_full.lower().startswith(new_final.lower()):
+                            new_interim = cand_full[len(new_final):].strip()
+                        else:
+                            new_interim = repaired_seg
+
+                    combined_clean = f"{new_final} {new_interim}".strip() if (new_final and new_interim) else (new_final or new_interim)
+
+                    ui_payload = None
                     with assistant._state_lock:
                         if active_session_id != assistant._dg_session_id:
                             return
                         if not assistant.is_awake and not assistant._finalizing:
                             return
+                        assistant._dg_got_transcript_in_session = True
                         prev_live = assistant.live_text
-                        if is_final:
-                            assistant.current_transcript = repaired_combined
-                            assistant.live_text = repaired_combined
-                        else:
-                            assistant.live_text = repaired_combined
+                        assistant.current_transcript = new_final
+                        assistant.interim_text = new_interim
+                        assistant.live_text = combined_clean
 
                         if assistant.live_text.strip() and assistant.live_text != prev_live:
                             now_ts = time.time()
@@ -1350,13 +1609,20 @@ class UnifiedVoiceAssistant:
                         if assistant._finalizing and (is_final or speech_final):
                             assistant._dg_flush_event.set()
                         elif assistant.is_awake:
-                            live_snapshot = assistant.live_text
+                            ui_payload = (new_final, new_interim, q_cnt)
                             if speech_final and assistant.live_text.strip():
-                                assistant._dg_finalized = True
-                                assistant.command_done.set()
+                                if not assistant._ends_with_connector(assistant.live_text):
+                                    assistant._dg_finalized = True
+                                    assistant.command_done.set()
 
-                    if live_snapshot is not None:
-                        assistant._set_status("listening", live_snapshot, session_id=active_session_id)
+                    if ui_payload is not None:
+                        assistant._set_status(
+                            "listening",
+                            ui_payload[0],
+                            interim=ui_payload[1],
+                            queued=ui_payload[2],
+                            session_id=active_session_id,
+                        )
                 except Exception as e:
                     logger.error(f"Deepgram on_message error: {e}")
 
@@ -1371,8 +1637,9 @@ class UnifiedVoiceAssistant:
                         if not assistant.is_awake or assistant.command_done.is_set():
                             return
                         if assistant.live_text.strip():
-                            assistant._dg_finalized = True
-                            assistant.command_done.set()
+                            if not assistant._ends_with_connector(assistant.live_text):
+                                assistant._dg_finalized = True
+                                assistant.command_done.set()
                 except Exception as e:
                     logger.error(f"Deepgram on_utterance_end error: {e}")
 
@@ -1381,6 +1648,8 @@ class UnifiedVoiceAssistant:
                     with assistant._state_lock:
                         if active_session_id != assistant._dg_session_id:
                             return
+                        if using_nova3 and not assistant._dg_got_transcript_in_session:
+                            assistant._dg_use_nova3 = False
                         if assistant._finalizing:
                             assistant._dg_flush_event.set()
                             return
@@ -1409,32 +1678,214 @@ class UnifiedVoiceAssistant:
             dg_conn.on(LiveTranscriptionEvents.Error, on_error)
             dg_conn.on(LiveTranscriptionEvents.Close, on_close)
 
-            options = LiveOptions(
-                model="nova-2",
-                language="hi",
-                keywords=dynamic_keywords,
-                smart_format=True,
-                interim_results=True,
-                vad_events=True,
-                endpointing=800,
-                utterance_end_ms="1000",
-                encoding="linear16",
-                channels=1,
-                sample_rate=self.RATE,
-            )
+        attempts = []
+        if self._dg_use_nova3:
+            keyterms = self.vocab_manager.get_deepgram_keyterms()
+            attempts.append(("nova-3", True, keyterms))
+        keywords = self.vocab_manager.get_deepgram_keywords()
+        attempts.append(("nova-2", False, keywords))
 
-            if not dg_conn.start(options):
-                logger.error("❌ Failed to start Deepgram websocket connection.")
-                return False
+        for model_name, is_nova3, vocab_list in attempts:
+            try:
+                dg_conn = deepgram.listen.websocket.v("1")
+                _attach_handlers(dg_conn, is_nova3)
 
+                if is_nova3:
+                    try:
+                        options = LiveOptions(
+                            model="nova-3",
+                            language="multi",
+                            keyterm=vocab_list,
+                            smart_format=True,
+                            interim_results=True,
+                            vad_events=True,
+                            endpointing=700,
+                            utterance_end_ms="1000",
+                            encoding="linear16",
+                            channels=1,
+                            sample_rate=self.RATE,
+                        )
+                    except TypeError:
+                        options = LiveOptions(
+                            model="nova-3",
+                            language="multi",
+                            smart_format=True,
+                            interim_results=True,
+                            vad_events=True,
+                            endpointing=700,
+                            utterance_end_ms="1000",
+                            encoding="linear16",
+                            channels=1,
+                            sample_rate=self.RATE,
+                        )
+                else:
+                    options = LiveOptions(
+                        model="nova-2",
+                        language="hi",
+                        keywords=vocab_list,
+                        smart_format=True,
+                        interim_results=True,
+                        vad_events=True,
+                        endpointing=750,
+                        utterance_end_ms="1000",
+                        encoding="linear16",
+                        channels=1,
+                        sample_rate=self.RATE,
+                    )
+
+                if dg_conn.start(options):
+                    logger.info(f"🔗 Deepgram connected | model={model_name} | vocab={len(vocab_list)}")
+                    return dg_conn
+
+                if is_nova3:
+                    self._dg_use_nova3 = False
+                    logger.info("Deepgram nova-3 unavailable — falling back to nova-2.")
+            except Exception as e:
+                if is_nova3:
+                    self._dg_use_nova3 = False
+                    logger.info(f"Deepgram nova-3 fallback to nova-2: {e}")
+                else:
+                    logger.error(f"❌ Deepgram setup exception: {e}", exc_info=True)
+
+        return None
+
+    def _connect_deepgram_async(self, active_session_id: int):
+        dg_conn = self._create_deepgram_connection(active_session_id)
+
+        if dg_conn is None:
             with self._state_lock:
-                self.dg_connection = dg_conn
-            logger.info(f"🔗 Deepgram websocket connected | active_keywords={len(dynamic_keywords)}")
-            return True
+                if active_session_id == self._dg_session_id:
+                    self._dg_connect_failed = True
+                    self._dg_connect_event.set()
+            return
 
+        with self._state_lock:
+            still_valid = (
+                active_session_id == self._dg_session_id
+                and (self.is_awake or self._finalizing)
+            )
+            if not still_valid:
+                self._dg_connect_event.set()
+
+        if not still_valid:
+            try:
+                dg_conn.finish()
+            except Exception:
+                pass
+            return
+
+        try:
+            with self._dg_send_lock:
+                buffered = list(self._pending_dg_audio)
+                self._pending_dg_audio.clear()
+                for chunk in buffered:
+                    dg_conn.send(chunk)
+                with self._state_lock:
+                    if active_session_id != self._dg_session_id:
+                        valid_after = False
+                    else:
+                        self.dg_connection = dg_conn
+                        self._dg_ready = True
+                        self.connection_established = True
+                        valid_after = True
+            if not valid_after:
+                try:
+                    dg_conn.finish()
+                except Exception:
+                    pass
         except Exception as e:
-            logger.error(f"❌ Deepgram setup exception: {e}", exc_info=True)
-            return False
+            logger.error(f"❌ Deepgram burst send failed: {e}")
+            with self._state_lock:
+                if active_session_id == self._dg_session_id:
+                    self._dg_connect_failed = True
+            try:
+                dg_conn.finish()
+            except Exception:
+                pass
+        finally:
+            self._dg_connect_event.set()
+
+    def _begin_listening_session(self, source: str = "wake", matched_text: str = ""):
+        active_brain = self._get_active_brain()
+
+        if source in ("wake", "manual"):
+            try:
+                from core.brain.config import FAST_PREWARM_ENABLED
+                if FAST_PREWARM_ENABLED and active_brain == "idle":
+                    from tools.SystemTools.GuiTools import prewarm_fast_snapshot
+                    prewarm_fast_snapshot(capture_frame_sync=False, async_run=True)
+            except Exception:
+                pass
+
+            try:
+                from core.voice import tts
+                tts.stop_speaking()
+            except Exception:
+                pass
+
+            if active_brain == "idle":
+                interrupt.set_interrupt()
+
+            self.play_wake_sound()
+
+        if self.use_azure_wake:
+            self._stop_azure_listening(async_stop=True)
+
+        if self.vosk_recognizer:
+            self.vosk_recognizer.Reset()
+        self._vosk_speech_frames = 0
+        self._vosk_silence_frames = 15
+        self._vosk_partial_matched = False
+
+        with self._dsp_lock:
+            self._dg_hp_prev_x = 0.0
+            self._dg_hp_prev_y = 0.0
+            self._dg_agc_gain = 1.15
+
+        preroll_copy = list(self._preroll_frames) if source == "follow_up" else []
+        self._preroll_frames.clear()
+
+        now_ts = time.time()
+        with self._state_lock:
+            self._dg_session_id += 1
+            active_sid = self._dg_session_id
+            self.current_transcript = ""
+            self.interim_text = ""
+            self.live_text = ""
+            self._finalizing = False
+            self._dg_finalized = False
+            self._dg_ready = False
+            self._dg_connect_failed = False
+            self._dg_got_transcript_in_session = False
+            self.connection_established = False
+            self.dg_connection = None
+            self._dg_connect_event.clear()
+            self._dg_flush_event.clear()
+            self.command_done.clear()
+            self._wake_source = source
+            self.wake_time = now_ts
+            self.first_speech_time = now_ts if source == "follow_up" else 0.0
+            self.last_speech_time = now_ts
+            self.last_transcript_time = 0.0
+            self.has_spoken = (source == "follow_up")
+            self.is_awake = True
+            self._follow_up_speech_frames = 0
+            q_cnt = self._follow_up_queued
+
+        with self._dg_send_lock:
+            self._pending_dg_audio.clear()
+            for raw_chunk in preroll_copy:
+                self._pending_dg_audio.append(self._condition_deepgram_audio(raw_chunk))
+
+        logger.info(f"👂 Instant listening started | source={source} | matched='{matched_text}' | preroll={len(preroll_copy)}")
+        self._set_status("listening", "", queued=q_cnt, session_id=active_sid)
+
+        threading.Thread(
+            target=self._connect_deepgram_async,
+            args=(active_sid,),
+            daemon=True,
+            name="DeepgramConnect",
+        ).start()
 
     def _check_wake_word(self, text):
         clean_text = (text or "").lower().strip()
@@ -1457,11 +1908,64 @@ class UnifiedVoiceAssistant:
                     awake_now = self.is_awake
 
                 if not awake_now:
-                    if self._is_input_popup_active() or self._is_tts_or_processor_active():
+                    popup_open = self._is_input_popup_active()
+                    tts_speaking = self._is_tts_speaking()
+                    active_brain = self._get_active_brain()
+
+                    if popup_open:
+                        if self._follow_up_active:
+                            self.close_follow_up_window(hide_popup=True)
+                        if self._manual_wake_event.is_set():
+                            self._manual_wake_event.clear()
                         if not self._was_system_busy:
                             self._was_system_busy = True
                             if self.use_azure_wake:
-                                self._stop_azure_listening()
+                                self._stop_azure_listening(async_stop=True)
+                        self._preroll_frames.clear()
+                        if self.vosk_recognizer and (self._vosk_speech_frames > 0 or self._vosk_silence_frames < 15):
+                            self.vosk_recognizer.Reset()
+                        self._vosk_speech_frames = 0
+                        self._vosk_silence_frames = 15
+                        self._vosk_partial_matched = False
+                        with self._state_lock:
+                            self._last_reset_time = time.time()
+                        continue
+
+                    if self._manual_wake_event.is_set():
+                        self._manual_wake_event.clear()
+                        self._was_system_busy = False
+                        self._begin_listening_session(source="manual", matched_text="hotkey")
+                        continue
+
+                    if active_brain == "agentic":
+                        if self._follow_up_active:
+                            self.close_follow_up_window(hide_popup=True)
+                        if not self._was_system_busy:
+                            self._was_system_busy = True
+                            if self.use_azure_wake:
+                                self._stop_azure_listening(async_stop=True)
+                        self._preroll_frames.clear()
+                        if self.azure_wake_detected.is_set():
+                            self.azure_wake_detected.clear()
+                        if self.vosk_recognizer and (self._vosk_speech_frames > 0 or self._vosk_silence_frames < 15):
+                            self.vosk_recognizer.Reset()
+                        self._vosk_speech_frames = 0
+                        self._vosk_silence_frames = 15
+                        self._vosk_partial_matched = False
+                        with self._state_lock:
+                            self._last_reset_time = time.time()
+                        continue
+
+                    if tts_speaking:
+                        self._tts_echo_guard_until = time.monotonic() + 0.35
+                        if self._follow_up_popup_visible:
+                            self._follow_up_popup_visible = False
+                            self._set_status("idle", "")
+                        if not self._was_system_busy:
+                            self._was_system_busy = True
+                            if self.use_azure_wake:
+                                self._stop_azure_listening(async_stop=True)
+                        self._preroll_frames.clear()
                         if self.azure_wake_detected.is_set():
                             self.azure_wake_detected.clear()
                         if self.vosk_recognizer and (self._vosk_speech_frames > 0 or self._vosk_silence_frames < 15):
@@ -1477,19 +1981,70 @@ class UnifiedVoiceAssistant:
                         self._was_system_busy = False
                         self._flush_audio_buffer()
                         self._reset_dsp_state()
+                        self._preroll_frames.clear()
                         if self.vosk_recognizer:
                             self.vosk_recognizer.Reset()
-                        if self.use_azure_wake:
-                            self._start_azure_listening()
                         with self._state_lock:
                             self._last_reset_time = time.time()
+                            in_fup = self._follow_up_active
+                        if self.use_azure_wake and not in_fup:
+                            self._start_azure_listening()
                         continue
 
+                    self._preroll_frames.append(pcm_data)
                     conditioned_pcm = self._analyze_and_condition_audio(pcm_data)
 
                     with self._state_lock:
+                        in_follow_up = self._follow_up_active
+                        fup_deadline = self._follow_up_deadline
+                        q_cnt = self._follow_up_queued
+
+                    if in_follow_up:
+                        now_mono = time.monotonic()
+                        if now_mono < self._tts_echo_guard_until:
+                            self._follow_up_speech_frames = 0
+                            continue
+
+                        if active_brain == "fast":
+                            with self._state_lock:
+                                if self._follow_up_deadline < now_mono + 6.5:
+                                    self._follow_up_deadline = now_mono + 6.5
+                                    fup_deadline = self._follow_up_deadline
+                            if not self._follow_up_popup_visible:
+                                self._follow_up_popup_visible = True
+                                self._set_status("follow_up", "", ttl_ms=6500, queued=q_cnt)
+                        elif now_mono >= fup_deadline:
+                            self.close_follow_up_window(hide_popup=True)
+                            if self.use_azure_wake:
+                                self._start_azure_listening()
+                            continue
+                        elif not self._follow_up_popup_visible:
+                            rem_ms = max(1000, int((fup_deadline - now_mono) * 1000.0))
+                            self._follow_up_popup_visible = True
+                            self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
+
+                        self._emit_live_audio_visuals(pcm_data)
+
+                        with self._dsp_lock:
+                            is_v2, is_v3, raw_rms, cond_rms, zcr = self.frame_history[-1]
+                            noise_floor = self._noise_floor_rms
+
+                        is_clear_voice = is_v3 and raw_rms > max(185.0, noise_floor * 1.75) and (0.014 <= zcr <= 0.44)
+                        if is_clear_voice:
+                            self._follow_up_speech_frames += 1
+                        else:
+                            self._follow_up_speech_frames = max(0, self._follow_up_speech_frames - 1)
+
+                        if self._follow_up_speech_frames >= 4:
+                            self._begin_listening_session(source="follow_up", matched_text="follow_up_vad")
+                        continue
+
+                    if active_brain == "fast":
+                        continue
+
+                    with self._state_lock:
                         last_reset = self._last_reset_time
-                    if (time.time() - last_reset) < 0.85:
+                    if (time.time() - last_reset) < 0.75:
                         if self.azure_wake_detected.is_set():
                             self.azure_wake_detected.clear()
                         continue
@@ -1498,9 +2053,11 @@ class UnifiedVoiceAssistant:
                     matched_text = ""
 
                     if self.use_azure_wake:
+                        if not self._azure_running:
+                            self._start_azure_listening()
                         if self.azure_needs_restart.is_set():
                             self.azure_needs_restart.clear()
-                            self._stop_azure_listening()
+                            self._stop_azure_listening(async_stop=True)
                             self._start_azure_listening()
 
                         if self.use_azure_wake:
@@ -1513,7 +2070,7 @@ class UnifiedVoiceAssistant:
                                         logger.error(f"Azure push stream write failed: {e}")
                                         write_failed = True
                             if write_failed:
-                                self._stop_azure_listening()
+                                self._stop_azure_listening(async_stop=True)
                                 self._start_azure_listening()
                                 continue
 
@@ -1583,80 +2140,21 @@ class UnifiedVoiceAssistant:
 
                     if triggered:
                         logger.info(f"🎯 Wake word detected | matched_text='{matched_text}'")
-
-                        try:
-                            from core.brain.config import FAST_PREWARM_ENABLED
-                            if FAST_PREWARM_ENABLED:
-                                from tools.SystemTools.GuiTools import prewarm_fast_snapshot
-                                prewarm_fast_snapshot(capture_frame_sync=False, async_run=True)
-                        except Exception:
-                            pass
-
-                        try:
-                            from core.voice import tts
-                            tts.stop_speaking()
-                        except Exception:
-                            pass
-
-                        interrupt.set_interrupt()
-                        self._flush_audio_buffer()
-
-                        if self.use_azure_wake:
-                            self._stop_azure_listening()
-
-                        if self.vosk_recognizer:
-                            self.vosk_recognizer.Reset()
-                        self._vosk_speech_frames = 0
-                        self._vosk_silence_frames = 15
-                        self._vosk_partial_matched = False
-
-                        self.play_wake_sound()
-                        self._set_status("connecting", "Listening...")
-
-                        with self._state_lock:
-                            need_connect = (not self.connection_established or self.dg_connection is None)
-
-                        if need_connect:
-                            logger.info("🔌 Establishing Deepgram connection...")
-                            if self._setup_deepgram():
-                                with self._state_lock:
-                                    self.connection_established = True
-                                logger.info("✅ Deepgram connection established.")
-                            else:
-                                logger.warning("⚠️ Deepgram connection failed. Returning to wake word mode.")
-                                with self._state_lock:
-                                    self.connection_established = False
-                                    self.is_awake = False
-                                    self._last_reset_time = time.time()
-                                self.command_done.clear()
-                                interrupt.clear_interrupt()
-                                self._flush_audio_buffer()
-                                self._reset_dsp_state()
-                                self._set_status("idle", "")
-                                if self.use_azure_wake:
-                                    self._start_azure_listening()
-                                elif self.vosk_recognizer:
-                                    self.vosk_recognizer.Reset()
-                                continue
-
-                        now_ts = time.time()
-                        with self._state_lock:
-                            self.command_done.clear()
-                            self.wake_time = now_ts
-                            self.first_speech_time = 0.0
-                            self.last_speech_time = now_ts
-                            self.last_transcript_time = 0.0
-                            self.has_spoken = False
-                            self._dg_finalized = False
-                            self._finalizing = False
-                            self.is_awake = True
-                            active_sid = self._dg_session_id
-                        logger.info("👂 User command listening STARTED (max wait 4.0s, silence timeout 1.0s).")
-                        self._set_status("listening", "Listening...", session_id=active_sid)
+                        self._begin_listening_session(source="wake", matched_text=matched_text)
                 else:
                     if self._is_input_popup_active():
                         self._force_sleep_reset()
                         continue
+
+                    with self._state_lock:
+                        connect_failed = self._dg_connect_failed
+
+                    if connect_failed:
+                        logger.warning("⚠️ Deepgram async connection failed. Returning to wake mode.")
+                        self._force_sleep_reset()
+                        continue
+
+                    self._emit_live_audio_visuals(pcm_data)
 
                     raw_rms = self._compute_raw_rms(pcm_data)
                     try:
@@ -1680,43 +2178,55 @@ class UnifiedVoiceAssistant:
                             self.last_speech_time = current_time
                             self.has_spoken = True
 
-                        has_transcript = bool(self.live_text.strip())
+                        live_snapshot = self.live_text.strip()
+                        has_transcript = bool(live_snapshot)
                         has_spoken = self.has_spoken
                         wake_time = self.wake_time
                         last_speech_time = self.last_speech_time
                         last_transcript_time = self.last_transcript_time
-                        dg_conn = self.dg_connection
+                        dg_ready = self._dg_ready
+
+                    grace = 0.55 if (has_transcript and self._ends_with_connector(live_snapshot)) else 0.0
+                    eff_silence_timeout = self.MAX_SILENCE_TIMEOUT + grace
+                    eff_idle_timeout = self.MAX_TRANSCRIPT_IDLE_TIMEOUT + grace
 
                     if (current_time - wake_time) > self.MAX_COMMAND_DURATION:
                         logger.info("⏱️ Max command duration reached. Finalizing command.")
                         self.command_done.set()
 
                     elif not has_transcript and not has_spoken and (current_time - wake_time > self.MAX_WAIT_TIMEOUT):
-                        logger.info("⏱️ No speech detected within 4.0s after wake word. Ending command capture.")
+                        logger.info("⏱️ No speech detected within timeout after wake. Ending capture.")
                         self.command_done.set()
 
-                    elif not has_transcript and has_spoken and (current_time - last_speech_time > 2.2):
-                        logger.info("⏱️ Speech ended without transcript. Ending command capture.")
+                    elif not has_transcript and has_spoken and dg_ready and (current_time - last_speech_time > 2.2):
+                        logger.info("⏱️ Speech ended without transcript. Ending capture.")
                         self.command_done.set()
 
-                    elif has_transcript and (current_time - last_speech_time > self.MAX_SILENCE_TIMEOUT):
-                        logger.info("⏱️ Silence timeout (1.0s) reached after speech. Finalizing command.")
+                    elif has_transcript and (current_time - last_speech_time > eff_silence_timeout):
+                        logger.info("⏱️ Silence timeout reached after speech. Finalizing command.")
                         self.command_done.set()
 
                     elif (
                         has_transcript
                         and last_transcript_time > 0.0
-                        and (current_time - last_transcript_time > self.MAX_TRANSCRIPT_IDLE_TIMEOUT)
+                        and (current_time - last_transcript_time > eff_idle_timeout)
                     ):
                         logger.info("⏱️ Transcript idle timeout reached. Finalizing command.")
                         self.command_done.set()
 
-                    if dg_conn and not self.command_done.is_set():
-                        try:
-                            clean_dg_pcm = self._condition_deepgram_audio(pcm_data)
-                            dg_conn.send(clean_dg_pcm)
-                        except Exception as e:
-                            logger.error(f"❌ Lost Deepgram connection while sending audio: {e}")
+                    if not self.command_done.is_set():
+                        clean_dg_pcm = self._condition_deepgram_audio(pcm_data)
+                        send_failed = False
+                        with self._dg_send_lock:
+                            if self._dg_ready and self.dg_connection is not None:
+                                try:
+                                    self.dg_connection.send(clean_dg_pcm)
+                                except Exception as e:
+                                    logger.error(f"❌ Lost Deepgram connection while sending audio: {e}")
+                                    send_failed = True
+                            else:
+                                self._pending_dg_audio.append(clean_dg_pcm)
+                        if send_failed:
                             self._force_sleep_reset()
                             continue
 
@@ -1735,15 +2245,25 @@ class UnifiedVoiceAssistant:
             self.is_awake = False
             self._finalizing = False
             self._dg_finalized = False
+            self._dg_ready = False
+            self._dg_connect_failed = False
             self._dg_session_id += 1
             self.live_text = ""
             self.current_transcript = ""
+            self.interim_text = ""
             dg_conn = self.dg_connection
             self.dg_connection = None
             self.connection_established = False
+            self._follow_up_active = False
+            self._follow_up_deadline = 0.0
+            self._follow_up_popup_visible = False
             self._last_reset_time = time.time()
 
+        with self._dg_send_lock:
+            self._pending_dg_audio.clear()
+
         self.command_done.clear()
+        self._dg_connect_event.set()
         self._dg_flush_event.set()
         interrupt.clear_interrupt()
 
@@ -1760,7 +2280,7 @@ class UnifiedVoiceAssistant:
             self.vosk_recognizer.Reset()
 
         if self.use_azure_wake:
-            self._stop_azure_listening()
+            self._stop_azure_listening(async_stop=True)
             self._start_azure_listening()
 
         with self._state_lock:
@@ -1774,8 +2294,23 @@ class UnifiedVoiceAssistant:
             self.is_awake = False
             self._finalizing = True
             already_dg_final = self._dg_finalized
+            dg_ready = self._dg_ready
+            dg_failed = self._dg_connect_failed
+            wake_source = self._wake_source
+            preview_live = self.live_text.strip()
+            q_cnt = self._follow_up_queued
+
+        if preview_live:
+            self._set_status("understanding", preview_live, queued=q_cnt)
+
+        if not dg_ready and not dg_failed:
+            self._dg_connect_event.wait(timeout=0.95)
+
+        with self._state_lock:
+            already_dg_final = self._dg_finalized
             dg_conn = self.dg_connection
             self.dg_connection = None
+            self._dg_ready = False
             self.connection_established = False
             self._dg_flush_event.clear()
 
@@ -1787,7 +2322,7 @@ class UnifiedVoiceAssistant:
             except Exception as e:
                 logger.error(f"❌ Error finishing Deepgram connection: {e}")
             if not already_dg_final:
-                self._dg_flush_event.wait(timeout=0.28)
+                self._dg_flush_event.wait(timeout=0.58)
 
         with self._state_lock:
             self._finalizing = False
@@ -1796,40 +2331,66 @@ class UnifiedVoiceAssistant:
             raw_live = self.live_text
             self.live_text = ""
             self.current_transcript = ""
+            self.interim_text = ""
             self.command_done.clear()
+            in_fup = self._follow_up_active
+            fup_deadline = self._follow_up_deadline
+            q_cnt = self._follow_up_queued
 
-        repaired_text = self.vocab_manager.repair_transcript(raw_live)
+        with self._dg_send_lock:
+            self._pending_dg_audio.clear()
+
+        repaired_text = self._strip_wake_prefix(self.vocab_manager.repair_transcript(raw_live))
         full_command = repaired_text.lower().strip()
         normalized_cmd = re.sub(r"[^\w\s]", "", full_command).strip()
 
-        logger.info(f"📝 Raw transcript received: '{full_command}'")
+        logger.info(f"📝 Raw transcript received (source={wake_source}): '{full_command}'")
 
-        time.sleep(0.08)
         self._flush_audio_buffer()
         self._reset_dsp_state()
 
         if self.vosk_recognizer:
             self.vosk_recognizer.Reset()
 
-        if self.use_azure_wake:
-            self._stop_azure_listening()
-            self._start_azure_listening()
-
         with self._state_lock:
             self._last_reset_time = time.time()
 
         interrupt.clear_interrupt()
 
+        if wake_source == "follow_up" and normalized_cmd in self.FOLLOW_UP_DISMISS_WORDS:
+            logger.info(f"🛑 Follow-up dismissed by user: '{full_command}'")
+            self.close_follow_up_window(hide_popup=True)
+            if self.use_azure_wake:
+                self._start_azure_listening()
+            self.command_queue.put("")
+            return
+
         if full_command and normalized_cmd not in self.IGNORE_COMMANDS and len(normalized_cmd) >= 2:
             logger.info(f"✅ Valid command accepted -> '{full_command}'")
-            self._set_status("understanding", full_command)
+            if in_fup:
+                with self._state_lock:
+                    self._follow_up_deadline = max(self._follow_up_deadline, time.monotonic() + 7.0)
+            self._set_status("transcribed", full_command, queued=q_cnt)
             self.command_queue.put(full_command)
+            if self.use_azure_wake and not in_fup:
+                self._start_azure_listening()
         else:
-            logger.info("🚫 Command rejected (empty/ignore-list/too short) -> returning to wake mode.")
-            self._set_status("idle", "")
+            logger.info("🚫 Command rejected (empty/ignore-list/too short).")
+            now_mono = time.monotonic()
+            if wake_source == "follow_up" and in_fup and now_mono < fup_deadline:
+                rem_ms = max(1000, int((fup_deadline - now_mono) * 1000.0))
+                self._follow_up_popup_visible = True
+                self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
+            else:
+                if in_fup:
+                    self.close_follow_up_window(hide_popup=True)
+                else:
+                    self._set_status("idle", "")
+                if self.use_azure_wake:
+                    self._start_azure_listening()
             self.command_queue.put("")
 
-        logger.info("💤 Idle. Waiting for next wake word 'Jarvis'...")
+        logger.info("💤 Listening cycle ready...")
 
     def get_command(self, is_retry=False):
         command = None
@@ -1854,12 +2415,16 @@ class UnifiedVoiceAssistant:
             self.running = False
             self.is_awake = False
             self._finalizing = False
+            self._follow_up_active = False
+            self._follow_up_popup_visible = False
             self._dg_session_id += 1
             dg_conn = self.dg_connection
             self.dg_connection = None
+            self._dg_ready = False
             self.connection_established = False
 
         self.command_done.set()
+        self._dg_connect_event.set()
         self._dg_flush_event.set()
         interrupt.clear_interrupt()
 
@@ -1870,7 +2435,7 @@ class UnifiedVoiceAssistant:
         ):
             self.listen_thread.join(timeout=2.5)
 
-        self._stop_azure_listening()
+        self._stop_azure_listening(async_stop=False)
 
         if dg_conn:
             try:
@@ -1914,6 +2479,21 @@ except Exception as e:
         def get_command(self, is_retry=False):
             return ""
 
+        def trigger_manual_wake(self):
+            return False
+
+        def open_follow_up_window(self, duration_s=6.5, queued=0):
+            pass
+
+        def close_follow_up_window(self, hide_popup=True):
+            pass
+
+        def set_follow_up_queued_count(self, count=0):
+            pass
+
+        def is_capturing_speech(self):
+            return False
+
     engine = _DummyEngine()
 
 
@@ -1922,9 +2502,37 @@ def start_background_wake_word_listener():
 
 
 def listen():
-    if not getattr(engine, 'mic_available', False):
+    if not getattr(engine, "mic_available", False):
         return ""
     return engine.get_command()
+
+
+def trigger_manual_wake() -> bool:
+    if not getattr(engine, "mic_available", False):
+        return False
+    return bool(engine.trigger_manual_wake())
+
+
+def open_follow_up_window(duration_s: float = 6.5, queued: int = 0) -> None:
+    if not getattr(engine, "mic_available", False):
+        return
+    engine.open_follow_up_window(duration_s=duration_s, queued=queued)
+
+
+def close_follow_up_window(hide_popup: bool = True) -> None:
+    engine.close_follow_up_window(hide_popup=hide_popup)
+
+
+def set_follow_up_queued_count(count: int) -> None:
+    if not getattr(engine, "mic_available", False):
+        return
+    engine.set_follow_up_queued_count(count)
+
+
+def is_capturing_speech() -> bool:
+    if not getattr(engine, "mic_available", False):
+        return False
+    return bool(engine.is_capturing_speech())
 
 
 if __name__ == "__main__":
