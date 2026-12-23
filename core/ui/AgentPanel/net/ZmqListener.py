@@ -102,9 +102,11 @@ class AgentZmqListener(QThread):
                                     continue
                                 ev = parsed_fast.get("event", "status")
                                 st = parsed_fast.get("state", "")
-                                if ev in ("target", "hide") or st in ("done", "aborted", "warning", "error", "hide"):
+                                is_final_reply = (ev == "reply" and not bool(parsed_fast.get("streaming", False)))
+                                if ev in ("target", "hide", "pulse") or is_final_reply or st in ("done", "aborted", "warning", "error", "hide", "escalate"):
                                     if latest_fast_status is not None:
-                                        self.fast_status_received.emit(latest_fast_status)
+                                        if not (is_final_reply and latest_fast_status.get("event") == "reply"):
+                                            self.fast_status_received.emit(latest_fast_status)
                                         latest_fast_status = None
                                     self.fast_status_received.emit(parsed_fast)
                                 else:

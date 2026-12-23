@@ -220,6 +220,28 @@ def emit_fast_target(
     )
 
 
+def update_fast_reply(
+    text: str,
+    streaming: bool = False,
+    mood: str = "",
+    elapsed_s: float = 0.0,
+    auto_hide_ms: int = 0,
+):
+    payload = {
+        "event": "reply",
+        "timestamp": datetime.now().isoformat(),
+        "state": "reply",
+        "text": str(text or "")[:800],
+        "streaming": bool(streaming),
+        "mood": str(mood or "")[:24],
+        "elapsed_s": round(float(elapsed_s or 0.0), 2),
+        "auto_hide_ms": int(auto_hide_ms or 0),
+    }
+    _publish("FAST_UPDATE", payload)
+    if not streaming:
+        emit_gui_aura(active=False, owner="fast")
+
+
 def hide_fast_hud(immediate: bool = False):
     payload = {
         "event": "hide",

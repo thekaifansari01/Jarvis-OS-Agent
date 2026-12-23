@@ -31,8 +31,8 @@ from core.brain.config import (
     FALLBACK_BASE_URL,
     FALLBACK_MODEL,
 )
-from core.ui.typing_status import update_typing_status, launch_popup, is_popup_running
-from core.ui.agent_status import update_fast_status, hide_fast_hud
+from core.ui.typing_status import update_typing_status, launch_popup
+from core.ui.agent_status import update_fast_status, update_fast_reply, hide_fast_hud
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
 from core.ui.terminalUi import terminal_ui
 
@@ -610,6 +610,31 @@ def _extract_non_stream_response(completion) -> Tuple[str, Dict[int, Dict[str, s
     return text, tool_calls_map
 
 
+_FULL_POPUP_MEDIA_RE = re.compile(r"https?://\S+|!\[[^\]]*\]\([^)]+\)")
+
+
+def _needs_full_typing_popup(text: str) -> bool:
+    if not text:
+        return False
+    cleaned = re.sub(r"^\s*\[[^\]]{1,24}\]\s*", "", str(text)).strip()
+    if len(cleaned) > 520:
+        return True
+    if "```" in cleaned:
+        return True
+    if _FULL_POPUP_MEDIA_RE.search(cleaned):
+        return True
+    if cleaned.count("\n") >= 7:
+        return True
+    return False
+
+
+def _has_incomplete_emotion_tag(text: str) -> bool:
+    stripped = str(text or "").lstrip()
+    if not stripped.startswith("["):
+        return False
+    return ("]" not in stripped) and (len(stripped) < 28)
+
+
 def _stream_completion(
     completion,
     is_remote_silent: bool = False,
@@ -621,6 +646,7 @@ def _stream_completion(
     tool_calls_map: Dict[int, Dict[str, str]] = {}
     last_ui_update = time.time()
     aborted = False
+    overflowed_to_popup = False
 
     if check_abort:
         from tools.SystemTools.GuiTools import is_fast_gui_aborted
@@ -645,11 +671,19 @@ def _stream_completion(
         if delta.content:
             buffer += delta.content
             if not is_remote_silent and allow_live_popup:
-                now = time.time()
-                if (now - last_ui_update) >= 0.08 or len(buffer) < 15:
-                    display_text = f"{reply_prefix}\n\n{buffer}" if reply_prefix else buffer
-                    update_typing_status("typing", display_text)
-                    last_ui_update = now
+                display_text = f"{reply_prefix}\n\n{buffer}" if reply_prefix else buffer
+                if overflowed_to_popup or not _has_incomplete_emotion_tag(display_text):
+                    now = time.time()
+                    if (now - last_ui_update) >= 0.075 or len(buffer) < 16:
+                        if not overflowed_to_popup and _needs_full_typing_popup(display_text):
+                            overflowed_to_popup = True
+                            hide_fast_hud(immediate=True)
+                            launch_popup()
+                        if overflowed_to_popup:
+                            update_typing_status("typing", display_text)
+                        else:
+                            update_fast_reply(display_text, streaming=True)
+                        last_ui_update = now
 
         if delta.tool_calls:
             for tc in delta.tool_calls:
@@ -959,12 +993,6 @@ def _handle_quick_web_search(
     if not is_remote_silent:
         update_fast_status("search", "Quick Search", query[:64], aura=False)
 
-    if not is_remote_silent:
-        if not is_popup_running():
-            launch_popup()
-        ack_display = f"{reply_prefix}\n\n{agent_reply}" if reply_prefix else agent_reply
-        update_typing_status("typing", ack_display)
-
     try:
         from tools.SearchTools.WebSearch import quick_snippet_search
         search_data = quick_snippet_search(query, max_results=2)
@@ -1073,14 +1101,12 @@ def _handle_escalate_to_agentic(
         elif hasattr(memory_instance, "ephemeral") and isinstance(memory_instance.ephemeral, dict):
             is_silent = bool(memory_instance.ephemeral.pop("force_silent_agentic", False))
 
-    hide_fast_hud(immediate=True)
+    if is_silent:
+        hide_fast_hud(immediate=True)
+    else:
+        update_fast_status("escalate", "Escalating", "Handing off to Agentic", show_esc=False, aura=False)
     logger.info(f"🔀 Escalation triggered | silent={is_silent} | reason: {reason or 'unspecified'} | command: '{raw_command[:80]}'")
     terminal_ui.show_tool_event("escalate_to_agentic", reason or "handing off to Agentic Brain", status="escalate")
-
-    if not is_silent:
-        if not is_popup_running():
-            launch_popup()
-        update_typing_status("typing", agent_reply)
 
     transferred_count = 0
     if from_gui:
@@ -1127,7 +1153,7 @@ def _handle_escalate_to_agentic(
         logger.warning("⚠️ Agentic returned non-dict result during escalation. Falling back to error message.")
         err_msg = "[sad] Bhai, Agentic Brain se response nahi mila. Command dubara try karo."
         if not is_silent:
-            update_typing_status("completed", err_msg)
+            update_fast_status("error", "Escalation Error", "No response from Agentic Brain", show_esc=False, aura=False, auto_hide_ms=2200)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high", agent_executed=True)
@@ -1139,7 +1165,7 @@ def _handle_escalate_to_agentic(
         terminal_ui.show_notice("FastBrain", f"Escalation failed: {str(e)[:120]}", level="error")
         err_msg = "[sad] Bhai, Agentic Brain se connect nahi ho paya. Internet check karo ya thodi der baad try karo."
         if not is_silent:
-            update_typing_status("completed", err_msg)
+            update_fast_status("error", "Escalation Error", "Could not connect to Agentic Brain", show_esc=False, aura=False, auto_hide_ms=2400)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high", agent_executed=True)
@@ -1222,8 +1248,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
     if isinstance(ephemeral, dict) and ephemeral.pop("proactive_declined", False):
         decline_msg = "[calm] Theek hai bhai, jab sunna ho bata dena."
         if not is_remote_silent:
-            launch_popup()
-            update_typing_status("completed", decline_msg)
+            update_fast_reply(decline_msg, streaming=False, auto_hide_ms=3600)
         terminal_ui.show_response(
             decline_msg,
             brain="FAST",
@@ -1242,7 +1267,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         err_msg = "[sad] Bhai, FAST_BRAIN_API_KEY missing hai .env mein. ACTION_REQUIRED: Add FAST_BRAIN_API_KEY to .env file and restart Jarvis."
         terminal_ui.show_notice("FastBrain", "FAST_BRAIN_API_KEY missing in .env", level="error")
         if not is_remote_silent:
-            update_typing_status("completed", err_msg)
+            update_fast_status("error", "Config Error", "FAST_BRAIN_API_KEY missing in .env", show_esc=False, aura=False, auto_hide_ms=3200)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high", agent_executed=True)
@@ -1292,7 +1317,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     show_esc=not skip_init_snapshot,
                     aura=None,
                 )
-            elif not is_proactive_reveal:
+            elif is_proactive_reveal:
+                update_fast_status("thinking", "Fast Brain", "Reading message", aura=False)
+            else:
                 update_fast_status("thinking", "Fast Brain", raw_command[:64], aura=False)
 
         initial_screen_block = ""
@@ -1360,10 +1387,6 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         is_action_likely = (not is_proactive_reveal) and (is_gui_likely or _needs_action_tool(raw_command))
         allow_live_popup = not is_action_likely
 
-        if not is_remote_silent and allow_live_popup:
-            launch_popup()
-            update_typing_status("typing", "...")
-
         ordered_now = _get_ordered_providers()
         active_model_name = ordered_now[0][2] if ordered_now else FAST_MODEL
         logger.info(
@@ -1375,6 +1398,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         handoff_steps: List[str] = []
         final_response_text = ""
         executed_any_tool = False
+        used_quick_search = False
         hallucination_retried = False
         hud_terminal_emitted = False
 
@@ -1547,6 +1571,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
                 elif tool_name == "quick_web_search":
                     executed_any_tool = True
+                    used_quick_search = True
                     prefix = "\n\n".join(response_parts)
                     search_response = _handle_quick_web_search(
                         tool_args_str=tool_args_str,
@@ -1843,25 +1868,31 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             f"urls={len(result['urls_to_open'])} sys='{result['system_action']}'"
         )
 
-        if not is_remote_silent:
-            if not hud_terminal_emitted:
-                if executed_any_tool:
-                    clean_done = re.sub(r"^\s*\[[^\]]+\]\s*", "", result["response"] or "").strip()
-                    update_fast_status(
-                        "done",
-                        "Done",
-                        clean_done[:64],
-                        elapsed_s=time.perf_counter() - start_ts,
-                        show_esc=False,
-                        aura=False,
-                        auto_hide_ms=1150,
-                    )
-                else:
-                    hide_fast_hud(immediate=False)
-            if allow_live_popup or is_popup_running() or (not executed_any_tool and bool(result["response"])):
-                if not is_popup_running():
-                    launch_popup()
-                update_typing_status("completed", result["response"])
+        if not is_remote_silent and not hud_terminal_emitted:
+            resp_text = result["response"] or ""
+            if executed_any_tool and not used_quick_search:
+                clean_done = re.sub(r"^\s*\[[^\]]+\]\s*", "", resp_text).strip()
+                update_fast_status(
+                    "done",
+                    "Done",
+                    clean_done[:64],
+                    elapsed_s=time.perf_counter() - start_ts,
+                    show_esc=False,
+                    aura=False,
+                    auto_hide_ms=1250,
+                )
+            elif not resp_text.strip():
+                hide_fast_hud(immediate=False)
+            elif _needs_full_typing_popup(resp_text):
+                hide_fast_hud(immediate=True)
+                launch_popup()
+                update_typing_status("completed", resp_text)
+            else:
+                update_fast_reply(
+                    resp_text,
+                    streaming=False,
+                    elapsed_s=time.perf_counter() - start_ts,
+                )
         send_telegram_update(final_response=result["response"])
         clear_telegram_context()
         return result
@@ -1880,8 +1911,6 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         elapsed_s=time.perf_counter() - start_ts,
                         tags=response_tags,
                     )
-                    if not is_remote_silent and is_popup_running():
-                        update_typing_status("completed", abort_msg)
                     send_telegram_update(final_response=abort_msg)
                     clear_telegram_context()
                     return make_result(abort_msg, priority="high", agent_executed=True, metadata=metadata_tracker)
@@ -1895,8 +1924,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         err_msg = "[sad] Bhai, Fast Brain mein kuch gadbad ho gayi. Please dubara try karo."
         terminal_ui.show_notice("FastBrain", str(e)[:140], level="error")
         if not is_remote_silent:
-            update_fast_status("error", "Fast Brain Error", str(e)[:60], show_esc=False, aura=False, auto_hide_ms=1800)
-            update_typing_status("completed", err_msg)
+            update_fast_status("error", "Fast Brain Error", str(e)[:60], show_esc=False, aura=False, auto_hide_ms=2000)
         send_telegram_update(final_response=err_msg)
         clear_telegram_context()
         return make_result(err_msg, priority="high", agent_executed=True)

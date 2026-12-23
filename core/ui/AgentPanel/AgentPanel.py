@@ -1568,6 +1568,12 @@ class AgentPanel(QWidget):
             return
         if hasattr(self, "screen_overlay"):
             self.screen_overlay.process_overlay_event(data)
+        if hasattr(self, "fast_hud_pill") and hasattr(self.fast_hud_pill, "trigger_action_pulse"):
+            ev = str(data.get("event") or "").lower()
+            if ev in ("effect", "target"):
+                kind = str(data.get("kind") or "click").lower()
+                if kind != "clear":
+                    self.fast_hud_pill.trigger_action_pulse(kind)
 
     def process_fast_status_update(self, data: dict):
         if not isinstance(data, dict):
