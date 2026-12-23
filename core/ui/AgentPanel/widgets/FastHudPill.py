@@ -136,17 +136,17 @@ def _spring_step(val: float, vel: float, target: float, stiffness: float, dampin
 
 
 class FastHudPill(QWidget):
-    CANVAS_W = 540
-    CANVAS_H = 310
+    CANVAS_W = 560
+    CANVAS_H = 380
     TOP_ANCHOR_Y = 14.0
-    PILL_H = 40.0
-    ORB_W = 42.0
-    MIN_PILL_W = 148.0
-    MAX_PILL_W = 446.0
-    MIN_CARD_W = 300.0
-    MAX_CARD_W = 476.0
-    MIN_CARD_H = 92.0
-    MAX_CARD_H = 248.0
+    PILL_H = 48.0
+    ORB_W = 50.0
+    MIN_PILL_W = 172.0
+    MAX_PILL_W = 480.0
+    MIN_CARD_W = 320.0
+    MAX_CARD_W = 504.0
+    MIN_CARD_H = 104.0
+    MAX_CARD_H = 336.0
 
     def __init__(self):
         super().__init__()
@@ -158,12 +158,12 @@ class FastHudPill(QWidget):
         self.font_ui = get_ui_font()
         self.font_code = get_code_font()
 
-        self._pill_font = QFont(self.font_ui, 9, QFont.Medium)
+        self._pill_font = QFont(self.font_ui, 10, QFont.Medium)
         self._pill_font.setLetterSpacing(QFont.PercentageSpacing, 101)
-        self._esc_font = QFont(self.font_code, 7, QFont.Bold)
-        self._header_font = QFont(self.font_ui, 9, QFont.Bold)
+        self._esc_font = QFont(self.font_code, 8, QFont.Bold)
+        self._header_font = QFont(self.font_ui, 10, QFont.Bold)
         self._header_font.setLetterSpacing(QFont.PercentageSpacing, 102)
-        self._mood_font = QFont(self.font_ui, 7, QFont.DemiBold)
+        self._mood_font = QFont(self.font_ui, 8, QFont.DemiBold)
         self._body_font = QFont(self.font_ui, 10, QFont.Normal)
         self._btn_font = QFont(self.font_ui, 8, QFont.DemiBold)
 
@@ -354,26 +354,26 @@ class FastHudPill(QWidget):
     def _compute_pill_width(self, text: str, show_esc: bool) -> float:
         fm = QFontMetrics(self._pill_font)
         esc_w = 40.0 if show_esc else 0.0
-        chrome_w = 16.0 + 22.0 + 10.0 + 16.0 + esc_w
+        chrome_w = 50.0 + 18.0 + esc_w
         max_text_w = self.MAX_PILL_W - chrome_w
         elided = fm.elidedText(text, Qt.ElideRight, int(max_text_w))
-        text_w = min(float(fm.horizontalAdvance(elided)) + 6.0, max_text_w)
+        text_w = min(float(fm.horizontalAdvance(elided)) + 8.0, max_text_w)
         return max(self.MIN_PILL_W, min(self.MAX_PILL_W, chrome_w + text_w))
 
     def _compute_reply_dimensions(self, display_text: str):
         fm = QFontMetrics(self._body_font)
         lines = display_text.splitlines() or [""]
-        longest_line = max((fm.horizontalAdvance(ln) for ln in lines), default=120)
-        desired_w = max(self.MIN_CARD_W, min(self.MAX_CARD_W, float(longest_line) + 46.0))
+        longest_line = max((fm.horizontalAdvance(ln) for ln in lines), default=140)
+        desired_w = max(self.MIN_CARD_W, min(self.MAX_CARD_W, float(longest_line) + 52.0))
         if len(display_text) > 85:
-            desired_w = max(desired_w, 420.0)
+            desired_w = max(desired_w, 440.0)
         if len(display_text) > 170:
             desired_w = self.MAX_CARD_W
 
-        inner_w = int(desired_w - 36.0)
-        bound = fm.boundingRect(QRect(0, 0, max(120, inner_w), 1200), Qt.TextWordWrap, display_text)
-        body_h = float(bound.height()) + 6.0
-        total_h = 44.0 + 10.0 + body_h + 18.0
+        inner_w = int(desired_w - 40.0)
+        bound = fm.boundingRect(QRect(0, 0, max(140, inner_w), 1600), Qt.TextWordWrap, display_text)
+        body_h = float(bound.height()) + 8.0
+        total_h = 47.0 + 10.0 + body_h + 18.0
         desired_h = max(self.MIN_CARD_H, min(self.MAX_CARD_H, total_h))
         return desired_w, desired_h
 
@@ -466,7 +466,7 @@ class FastHudPill(QWidget):
                 self._auto_hide_total = req_ms * 0.001
             else:
                 words = len(display_text.split())
-                self._auto_hide_total = max(5.2, min(11.5, 3.4 + words * 0.16))
+                self._auto_hide_total = max(5.5, min(14.0, 3.6 + words * 0.17))
             self._auto_hide_elapsed = 0.0
 
         self._ensure_visible_and_running(interactive=True)
@@ -755,6 +755,7 @@ class FastHudPill(QWidget):
     def _paint_optical_spark(self, painter: QPainter, cx: float, cy: float, c0, c1, c2):
         painter.save()
         painter.translate(cx, cy)
+        painter.scale(1.16, 1.16)
 
         st = self._state
         q0 = QColor(c0[0], c0[1], c0[2])
@@ -907,11 +908,11 @@ class FastHudPill(QWidget):
         painter.restore()
 
     def _paint_compact_contents(self, painter: QPainter, rect: QRectF, c0, content_alpha: float):
-        if content_alpha <= 0.02 or rect.width() < 70.0:
+        if content_alpha <= 0.02 or rect.width() < 80.0:
             return
 
-        text_left = rect.left() + 44.0
-        esc_space = 44.0 if self._show_esc else 14.0
+        text_left = rect.left() + 50.0
+        esc_space = 58.0 if self._show_esc else 18.0
         text_right = rect.right() - esc_space
         text_w = max(20.0, text_right - text_left)
         text_rect = QRectF(text_left, rect.top(), text_w, rect.height())
@@ -927,22 +928,22 @@ class FastHudPill(QWidget):
         if self._prev_whisper_text and blend < 1.0:
             old_elided = fm.elidedText(self._prev_whisper_text, Qt.ElideRight, int(text_w))
             old_alpha = int(238 * (1.0 - ease) * content_alpha)
-            old_rect = text_rect.translated(0.0, -7.0 * ease)
+            old_rect = text_rect.translated(0.0, -7.5 * ease)
             painter.setPen(QColor(240, 245, 255, old_alpha))
             painter.drawText(old_rect, Qt.AlignLeft | Qt.AlignVCenter, old_elided)
 
         cur_elided = fm.elidedText(self._whisper_text, Qt.ElideRight, int(text_w))
         cur_alpha = int(242 * ease * content_alpha)
-        cur_rect = text_rect.translated(0.0, 7.0 * (1.0 - ease))
+        cur_rect = text_rect.translated(0.0, 7.5 * (1.0 - ease))
         painter.setPen(QColor(245, 248, 255, cur_alpha))
         painter.drawText(cur_rect, Qt.AlignLeft | Qt.AlignVCenter, cur_elided)
         painter.restore()
 
-        if self._show_esc and rect.width() >= 132.0:
-            esc_w = 30.0
-            esc_h = 18.0
+        if self._show_esc and rect.width() >= 144.0:
+            esc_w = 34.0
+            esc_h = 20.0
             esc_rect = QRectF(
-                rect.right() - esc_w - 11.0,
+                rect.right() - esc_w - 13.0,
                 rect.center().y() - esc_h * 0.5,
                 esc_w,
                 esc_h,
@@ -960,41 +961,41 @@ class FastHudPill(QWidget):
 
         now = time.perf_counter()
         copied_active = now < self._copied_until
-        header_y = rect.top() + 21.0
+        header_y = rect.top() + 24.0
 
         painter.setFont(self._header_font)
         painter.setPen(QColor(244, 248, 255, int(238 * expand_alpha)))
-        brand_rect = QRectF(rect.left() + 44.0, rect.top() + 8.0, 62.0, 26.0)
+        brand_rect = QRectF(rect.left() + 50.0, rect.top() + 10.0, 68.0, 28.0)
         painter.drawText(brand_rect, Qt.AlignLeft | Qt.AlignVCenter, "Jarvis")
 
-        badge_x = rect.left() + 92.0
+        badge_x = rect.left() + 104.0
         if self._reply_streaming:
             pulse = 0.5 + 0.5 * math.sin(self._phase * 2.8)
-            pill_rect = QRectF(badge_x, header_y - 9.0, 44.0, 18.0)
+            pill_rect = QRectF(badge_x, header_y - 10.0, 48.0, 20.0)
             painter.setBrush(QColor(c0[0], c0[1], c0[2], int(26 * expand_alpha)))
             painter.setPen(QPen(QColor(c0[0], c0[1], c0[2], int(82 * expand_alpha)), 0.85))
-            painter.drawRoundedRect(pill_rect, 9.0, 9.0)
+            painter.drawRoundedRect(pill_rect, 10.0, 10.0)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(c0[0], c0[1], c0[2], int((150 + 100 * pulse) * expand_alpha)))
-            painter.drawEllipse(QPointF(pill_rect.left() + 9.0, pill_rect.center().y()), 2.3, 2.3)
+            painter.drawEllipse(QPointF(pill_rect.left() + 10.0, pill_rect.center().y()), 2.4, 2.4)
             painter.setFont(self._mood_font)
             painter.setPen(QColor(226, 238, 255, int(225 * expand_alpha)))
-            painter.drawText(pill_rect.adjusted(14.0, 0.0, -4.0, 0.0), Qt.AlignLeft | Qt.AlignVCenter, "Live")
+            painter.drawText(pill_rect.adjusted(15.0, 0.0, -4.0, 0.0), Qt.AlignLeft | Qt.AlignVCenter, "Live")
         elif self._reply_mood:
             fm_m = QFontMetrics(self._mood_font)
-            mw = min(92.0, float(fm_m.horizontalAdvance(self._reply_mood)) + 16.0)
-            pill_rect = QRectF(badge_x, header_y - 9.0, mw, 18.0)
+            mw = min(98.0, float(fm_m.horizontalAdvance(self._reply_mood)) + 18.0)
+            pill_rect = QRectF(badge_x, header_y - 10.0, mw, 20.0)
             painter.setBrush(QColor(c2[0], c2[1], c2[2], int(24 * expand_alpha)))
             painter.setPen(QPen(QColor(c2[0], c2[1], c2[2], int(72 * expand_alpha)), 0.85))
-            painter.drawRoundedRect(pill_rect, 9.0, 9.0)
+            painter.drawRoundedRect(pill_rect, 10.0, 10.0)
             painter.setFont(self._mood_font)
             painter.setPen(QColor(224, 232, 248, int(218 * expand_alpha)))
             painter.drawText(pill_rect, Qt.AlignCenter, self._reply_mood)
 
-        close_size = 22.0
-        self._close_rect = QRectF(rect.right() - close_size - 12.0, header_y - close_size * 0.5, close_size, close_size)
-        copy_w = 54.0 if copied_active else 46.0
-        self._copy_rect = QRectF(self._close_rect.left() - copy_w - 6.0, header_y - 11.0, copy_w, 22.0)
+        close_size = 24.0
+        self._close_rect = QRectF(rect.right() - close_size - 13.0, header_y - close_size * 0.5, close_size, close_size)
+        copy_w = 56.0 if copied_active else 48.0
+        self._copy_rect = QRectF(self._close_rect.left() - copy_w - 7.0, header_y - 12.0, copy_w, 24.0)
 
         if copied_active:
             painter.setBrush(QColor(16, 185, 129, int(44 * expand_alpha)))
@@ -1027,20 +1028,20 @@ class FastHudPill(QWidget):
         painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
         painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
 
-        div_y = rect.top() + 41.0
-        div_grad = QLinearGradient(QPointF(rect.left() + 14.0, div_y), QPointF(rect.right() - 14.0, div_y))
+        div_y = rect.top() + 47.0
+        div_grad = QLinearGradient(QPointF(rect.left() + 16.0, div_y), QPointF(rect.right() - 16.0, div_y))
         div_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
         div_grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], int(52 * expand_alpha)))
         div_grad.setColorAt(0.55, QColor(255, 255, 255, int(24 * expand_alpha)))
         div_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setPen(Qt.NoPen)
         painter.setBrush(div_grad)
-        painter.drawRect(QRectF(rect.left() + 14.0, div_y, max(0.0, rect.width() - 28.0), 1.0))
+        painter.drawRect(QRectF(rect.left() + 16.0, div_y, max(0.0, rect.width() - 32.0), 1.0))
 
         body_rect = QRectF(
-            rect.left() + 18.0,
-            div_y + 9.0,
-            max(40.0, rect.width() - 36.0),
+            rect.left() + 20.0,
+            div_y + 10.0,
+            max(40.0, rect.width() - 40.0),
             max(20.0, rect.bottom() - (div_y + 20.0)),
         )
         painter.save()
@@ -1064,7 +1065,7 @@ class FastHudPill(QWidget):
         self._card_rect = rect
 
         expand_clamped = max(0.0, min(1.0, self._expand))
-        radius = (self.PILL_H * 0.5) * (1.0 - expand_clamped) + 18.0 * expand_clamped
+        radius = (self.PILL_H * 0.5) * (1.0 - expand_clamped) + 20.0 * expand_clamped
         radius = min(radius, h_cur * 0.5, w_cur * 0.5)
 
         c0 = [max(0, min(255, int(round(c)))) for c in self._current_tri[0]]
@@ -1099,10 +1100,10 @@ class FastHudPill(QWidget):
         painter.setBrush(bg)
         painter.drawRect(rect)
 
-        spark_cx = rect.left() + 21.0
-        spark_cy = rect.top() + 20.5 if expand_clamped > 0.15 else rect.center().y()
+        spark_cx = rect.left() + 25.0
+        spark_cy = rect.top() + 24.0 if expand_clamped > 0.15 else rect.center().y()
 
-        glow_r = 76.0 + 36.0 * expand_clamped
+        glow_r = 86.0 + 38.0 * expand_clamped
         left_wash = QRadialGradient(QPointF(spark_cx, spark_cy), glow_r)
         left_wash.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 38))
         left_wash.setColorAt(0.42, QColor(c1[0], c1[1], c1[2], 14))
@@ -1174,7 +1175,7 @@ class FastHudPill(QWidget):
 
         self._paint_optical_spark(painter, spark_cx, spark_cy, c0, c1, c2)
 
-        unfurl_ratio = max(0.0, min(1.0, (rect.width() - 62.0) / 52.0))
+        unfurl_ratio = max(0.0, min(1.0, (rect.width() - 72.0) / 56.0))
         if expand_clamped < 0.85:
             compact_a = unfurl_ratio * max(0.0, 1.0 - expand_clamped * 1.45)
             self._paint_compact_contents(painter, rect, c0, compact_a)

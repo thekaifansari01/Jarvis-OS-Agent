@@ -31,7 +31,6 @@ from core.brain.config import (
     FALLBACK_BASE_URL,
     FALLBACK_MODEL,
 )
-from core.ui.typing_status import update_typing_status, launch_popup
 from core.ui.agent_status import update_fast_status, update_fast_reply, hide_fast_hud
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
 from core.ui.terminalUi import terminal_ui
@@ -65,13 +64,57 @@ _SCREEN_NEED_RE = re.compile(
 )
 
 _HALLUCINATED_ACTION_RE = re.compile(
-    r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|maar\s+diy[ae]|de\s+diy[ae]|"
-    r"khol\s+diy[ae]|khol\s+di|band\s+kar\s+diy[ae]|band\s+kar\s+di|chala\s+diy[ae]|"
-    r"set\s+kar\s+diy[ae]|badha\s+diy[ae]|kam\s+kar\s+diy[ae]|mute\s+kar\s+diy[ae]|"
-    r"type\s+kar|click\s+kar|clicked|typed|pressed|scrolled|launched|muted|unmuted|"
-    r"switched|opened|closed|submitted|locked|saved|captured|done\s+bhai|done\s+sir)\b",
+    r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|kar\s+raha|kar\s+rahi|maar\s+diy[ae]|de\s+diy[ae]|"
+    r"khol\s+diy[ae]|khol\s+di|khol\s+raha|khol\s+rahi|band\s+kar\s+diy[ae]|band\s+kar\s+di|band\s+kar\s+raha|"
+    r"chala\s+diy[ae]|chala\s+raha|set\s+kar\s+diy[ae]|set\s+kar\s+raha|badha\s+diy[ae]|badha\s+raha|"
+    r"kam\s+kar\s+diy[ae]|kam\s+kar\s+raha|mute\s+kar\s+diy[ae]|mute\s+kar\s+raha|"
+    r"type\s+kar|click\s+kar|clicked|clicking|typed|typing|pressed|pressing|scrolled|scrolling|"
+    r"launched|launching|opening|opened|closing|closed|muted|muting|unmuted|unmuting|"
+    r"switched|switching|navigating|submitted|locked|locking|saved|captured|capturing|"
+    r"playing|done\s+bhai|done\s+sir)\b",
     re.IGNORECASE,
 )
+
+_LEAKED_INTERNAL_TAG_RE = re.compile(
+    r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
+    re.IGNORECASE,
+)
+
+
+def _has_degenerate_output(text: str) -> bool:
+    raw = str(text or "")
+    if not raw:
+        return False
+    if _LEAKED_INTERNAL_TAG_RE.search(raw):
+        return True
+    counts: Dict[str, int] = {}
+    for line in raw.splitlines():
+        norm = re.sub(r"\s+", " ", line).strip().lower()
+        if len(norm) >= 16:
+            counts[norm] = counts.get(norm, 0) + 1
+            if counts[norm] >= 3:
+                return True
+    return False
+
+
+def _sanitize_fast_reply(text: str) -> str:
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = _LEAKED_INTERNAL_TAG_RE.sub("", raw)
+    out_lines = []
+    seen_counts: Dict[str, int] = {}
+    for line in cleaned.splitlines():
+        norm = re.sub(r"\s+", " ", line).strip().lower()
+        if len(norm) >= 16:
+            c = seen_counts.get(norm, 0) + 1
+            seen_counts[norm] = c
+            if c >= 2:
+                continue
+        out_lines.append(line.rstrip())
+    merged = "\n".join(out_lines).strip()
+    merged = re.sub(r"\n{3,}", "\n\n", merged)
+    return merged
 
 _ACTION_INTENT_RE = re.compile(
     r"\b(open|launch|start|close|quit|exit|kholo|khol\s*do|khol\s*ke|khol\s*kar|band\s*k(?:a)?r(?:o|do)?|"
@@ -610,24 +653,6 @@ def _extract_non_stream_response(completion) -> Tuple[str, Dict[int, Dict[str, s
     return text, tool_calls_map
 
 
-_FULL_POPUP_MEDIA_RE = re.compile(r"https?://\S+|!\[[^\]]*\]\([^)]+\)")
-
-
-def _needs_full_typing_popup(text: str) -> bool:
-    if not text:
-        return False
-    cleaned = re.sub(r"^\s*\[[^\]]{1,24}\]\s*", "", str(text)).strip()
-    if len(cleaned) > 520:
-        return True
-    if "```" in cleaned:
-        return True
-    if _FULL_POPUP_MEDIA_RE.search(cleaned):
-        return True
-    if cleaned.count("\n") >= 7:
-        return True
-    return False
-
-
 def _has_incomplete_emotion_tag(text: str) -> bool:
     stripped = str(text or "").lstrip()
     if not stripped.startswith("["):
@@ -646,7 +671,6 @@ def _stream_completion(
     tool_calls_map: Dict[int, Dict[str, str]] = {}
     last_ui_update = time.time()
     aborted = False
-    overflowed_to_popup = False
 
     if check_abort:
         from tools.SystemTools.GuiTools import is_fast_gui_aborted
@@ -670,19 +694,21 @@ def _stream_completion(
 
         if delta.content:
             buffer += delta.content
+            if _has_degenerate_output(buffer) and not tool_calls_map:
+                try:
+                    if hasattr(completion, "close"):
+                        completion.close()
+                except Exception:
+                    pass
+                break
             if not is_remote_silent and allow_live_popup:
                 display_text = f"{reply_prefix}\n\n{buffer}" if reply_prefix else buffer
-                if overflowed_to_popup or not _has_incomplete_emotion_tag(display_text):
+                if not _has_incomplete_emotion_tag(display_text):
                     now = time.time()
                     if (now - last_ui_update) >= 0.075 or len(buffer) < 16:
-                        if not overflowed_to_popup and _needs_full_typing_popup(display_text):
-                            overflowed_to_popup = True
-                            hide_fast_hud(immediate=True)
-                            launch_popup()
-                        if overflowed_to_popup:
-                            update_typing_status("typing", display_text)
-                        else:
-                            update_fast_reply(display_text, streaming=True)
+                        safe_display = _sanitize_fast_reply(display_text)
+                        if safe_display:
+                            update_fast_reply(safe_display, streaming=True)
                         last_ui_update = now
 
         if delta.tool_calls:
@@ -709,12 +735,13 @@ def _invoke_fast_llm(
     messages: List[Dict[str, Any]],
     tools: Optional[list] = None,
     temperature: float = 0.3,
-    max_tokens: Optional[int] = 512,
+    max_tokens: Optional[int] = 1536,
     use_stream: bool = True,
     is_remote_silent: bool = False,
     allow_live_popup: bool = True,
     reply_prefix: str = "",
     check_abort: bool = False,
+    tool_choice: str = "auto",
 ) -> Tuple[str, Dict[int, Dict[str, str]], bool]:
     ordered_specs = _get_ordered_providers()
     if not ordered_specs:
@@ -739,6 +766,7 @@ def _invoke_fast_llm(
         endpoint_l = endpoint.lower()
         supports_parallel_flag = ("api.groq.com" in endpoint_l) or ("api.openai.com" in endpoint_l)
         tool_retry_done = False
+        active_tool_choice = tool_choice
 
         for _ in range(3):
             if is_fast_gui_aborted is not None and is_fast_gui_aborted():
@@ -754,7 +782,7 @@ def _invoke_fast_llm(
                 req_kwargs["max_tokens"] = max_tokens
             if tools is not None:
                 req_kwargs["tools"] = tools
-                req_kwargs["tool_choice"] = "auto"
+                req_kwargs["tool_choice"] = active_tool_choice
                 if supports_parallel_flag:
                     req_kwargs["parallel_tool_calls"] = True
 
@@ -786,6 +814,11 @@ def _invoke_fast_llm(
 
                 last_err = e
                 err_str = str(e)
+
+                if active_tool_choice != "auto" and ("tool_choice" in err_str.lower() or "required" in err_str.lower()):
+                    active_tool_choice = "auto"
+                    logger.info(f"Fast Brain ({model}) ignored tool_choice='{tool_choice}' — falling back to 'auto'.")
+                    continue
 
                 if extra_body and _is_thinking_param_error(err_str):
                     with _STATE_LOCK:
@@ -1060,7 +1093,7 @@ def _handle_quick_web_search(
             messages=summary_messages,
             tools=None,
             temperature=0.25,
-            max_tokens=220,
+            max_tokens=512,
             use_stream=True,
             is_remote_silent=is_remote_silent,
             allow_live_popup=True,
@@ -1071,8 +1104,9 @@ def _handle_quick_web_search(
         logger.error(f"❌ Quick search final completion failed: {e}\n{traceback.format_exc()}")
         return "[sad] Sorry bhai, search result summarize nahi ho paya."
 
-    logger.info(f"✅ Quick web search completed | query='{query}' | answer_chars={len(final_answer)}")
-    return final_answer.strip()
+    clean_answer = _sanitize_fast_reply(final_answer)
+    logger.info(f"✅ Quick web search completed | query='{query}' | answer_chars={len(clean_answer)}")
+    return clean_answer
 
 
 def _handle_escalate_to_agentic(
@@ -1413,8 +1447,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     break
 
             use_stream = is_proactive_reveal or (not is_action_likely and step_idx == 1)
-            step_max_tokens = 700 if use_stream else 512
+            step_max_tokens = 2048 if use_stream else 1536
             step_temp = 0.0 if hallucination_retried else (0.2 if is_proactive_reveal else (0.15 if not use_stream else 0.35))
+            step_tool_choice = "required" if (hallucination_retried and not executed_any_tool and tools is not None) else "auto"
 
             final_text, tool_calls_map, stream_aborted = _invoke_fast_llm(
                 messages=messages,
@@ -1425,6 +1460,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 is_remote_silent=is_remote_silent,
                 allow_live_popup=allow_live_popup,
                 check_abort=guard_started,
+                tool_choice=step_tool_choice,
             )
 
             if stream_aborted:
@@ -1441,40 +1477,44 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             if not has_tool_calls:
                 stripped_reply = final_text.strip()
+                bad_no_tool = bool(stripped_reply) and (
+                    _HALLUCINATED_ACTION_RE.search(stripped_reply) is not None
+                    or _has_degenerate_output(stripped_reply)
+                )
                 if (
                     is_action_likely
                     and not executed_any_tool
                     and not hallucination_retried
                     and step_idx < max_reflex_steps
-                    and stripped_reply
-                    and _HALLUCINATED_ACTION_RE.search(stripped_reply)
+                    and bad_no_tool
                 ):
                     hallucination_retried = True
                     ordered_cur = _get_ordered_providers()
                     if len(ordered_cur) > 1:
                         _mark_provider_cooldown(ordered_cur[0][1], ordered_cur[0][2], _PROVIDER_COOLDOWN_SECONDS)
                         logger.warning(
-                            f"⚠️ Fast Brain ({ordered_cur[0][2]}) claimed action completion with 0 tool calls — "
+                            f"⚠️ Fast Brain ({ordered_cur[0][2]}) claimed action or degenerated with 0 tool calls — "
                             f"cooling down and retrying on {ordered_cur[1][2]}."
                         )
                     else:
-                        logger.warning("⚠️ Fast Brain claimed action completion with 0 tool calls — running corrective turn.")
-                    messages.append({"role": "assistant", "content": stripped_reply})
+                        logger.warning("⚠️ Fast Brain claimed action or degenerated with 0 tool calls — running corrective turn.")
+                    safe_prev = _sanitize_fast_reply(stripped_reply)[:240] or "Opening requested app."
+                    messages.append({"role": "assistant", "content": safe_prev})
                     correction_prompt = (
                         "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui or system_controller. "
                         "NOTHING was executed! You MUST invoke gui (call focus_window first if the target app is in [OPEN_WINDOWS]) "
                         "or system_controller now, OR call escalate_to_agentic, OR honestly tell the user the target is not visible."
                         if is_gui_likely
                         else (
-                            "[SYSTEM CORRECTION] You claimed you completed the action WITHOUT calling any tool! "
-                            "NOTHING was executed on the system. Invoke 'system_controller', 'quick_web_search', 'gui', "
-                            "or 'escalate_to_agentic' RIGHT NOW."
+                            "[SYSTEM CORRECTION] You replied WITHOUT calling any tool! "
+                            "NOTHING was executed on the system. Do NOT emit [ACTIVE_SCREEN] or fake status text. "
+                            "Invoke 'system_controller', 'quick_web_search', 'gui', or 'escalate_to_agentic' RIGHT NOW."
                         )
                     )
                     messages.append({"role": "user", "content": correction_prompt})
                     continue
 
-                final_response_text = stripped_reply or "[calm] Done bhai."
+                final_response_text = _sanitize_fast_reply(stripped_reply) or "[calm] Done bhai."
                 break
 
             ordered_calls = [tool_calls_map[idx] for idx in sorted(tool_calls_map.keys())]
@@ -1738,9 +1778,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             if not needs_next_turn:
                 if response_parts:
-                    final_response_text = "\n\n".join(response_parts)
+                    final_response_text = _sanitize_fast_reply("\n\n".join(response_parts)) or "[cheerful] Done bhai."
                 else:
-                    final_response_text = final_text.strip() or "[cheerful] Done bhai."
+                    final_response_text = _sanitize_fast_reply(final_text) or "[cheerful] Done bhai."
                 break
 
             if opened_app_this_turn and not ran_gui_this_turn and FAST_GUI_ENABLED and tool_result_messages:
@@ -1883,10 +1923,6 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
             elif not resp_text.strip():
                 hide_fast_hud(immediate=False)
-            elif _needs_full_typing_popup(resp_text):
-                hide_fast_hud(immediate=True)
-                launch_popup()
-                update_typing_status("completed", resp_text)
             else:
                 update_fast_reply(
                     resp_text,

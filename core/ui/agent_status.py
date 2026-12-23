@@ -231,7 +231,7 @@ def update_fast_reply(
         "event": "reply",
         "timestamp": datetime.now().isoformat(),
         "state": "reply",
-        "text": str(text or "")[:800],
+        "text": str(text or "")[:1400],
         "streaming": bool(streaming),
         "mood": str(mood or "")[:24],
         "elapsed_s": round(float(elapsed_s or 0.0), 2),
