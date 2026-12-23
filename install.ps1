@@ -1039,32 +1039,19 @@ function Install-Jarvis {
                 }
 
                 Write-Host ""
-                Write-Host "--- Voice STT (optional: Groq Whisper primary, Deepgram fallback) ---" -ForegroundColor Cyan
-                if ((Read-YesNo "Configure Voice STT (Groq Whisper / Deepgram)?" "Y") -eq "Y") {
+                Write-Host "--- Voice STT (optional: Groq Whisper Large v3) ---" -ForegroundColor Cyan
+                if ((Read-YesNo "Configure Voice STT (Groq Whisper Large v3)?" "Y") -eq "Y") {
                     $groqSttKey = $null
                     $fbIsGroq = (-not [string]::IsNullOrWhiteSpace($fbKey)) -and (($fbEndpoint -match "api\.groq\.com") -or ($fbKey -like "gsk_*"))
                     if ($fbIsGroq -and (Read-YesNo "Reuse Fast Brain Groq API Key for Groq Whisper STT?" "Y") -eq "Y") {
                         $groqSttKey = $fbKey
                     } else {
-                        $groqSttKey = Read-EnvInput "Groq API Key (for Whisper Turbo STT)" "" $true
+                        $groqSttKey = Read-EnvInput "Groq API Key (for Whisper Large v3 STT)" "" $true
                     }
                     $resGroqStt = Save-OrPreserveEnvKey -FilePath $envFile -Key "GROQ_API_KEY" -NewValue $groqSttKey
                     if ($resGroqStt.Configured) { $configuredCount++ }
-
-                    $dg = Read-EnvInput "Deepgram API Key (optional fallback)" "" $true
-                    $resDg = Save-OrPreserveEnvKey -FilePath $envFile -Key "DEEPGRAM_API_KEY" -NewValue $dg
-                    if ($resDg.Configured) { $configuredCount++ }
-
-                    $defSttProv = Get-EffectiveDefault $existingRaw "STT_PROVIDER" "auto"
-                    $sttProv = Read-EnvInput "STT Provider (auto/groq/deepgram)" $defSttProv
-                    if (-not [string]::IsNullOrWhiteSpace($sttProv)) {
-                        $sttNorm = $sttProv.Trim().ToLowerInvariant()
-                        if ($sttNorm -notin @("auto", "groq", "deepgram")) { $sttNorm = "auto" }
-                        Set-EnvValue -FilePath $envFile -Key "STT_PROVIDER" -Value $sttNorm
-                    }
                 } else {
                     Clear-EnvValue -FilePath $envFile -Key "GROQ_API_KEY" -OnlyIfPlaceholder
-                    Clear-EnvValue -FilePath $envFile -Key "DEEPGRAM_API_KEY" -OnlyIfPlaceholder
                     Write-Warn "Voice STT skipped."
                     $skippedGroups += "Voice STT"
                 }

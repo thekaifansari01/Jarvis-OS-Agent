@@ -33,6 +33,7 @@ SILERO_VAD_URLS = (
 
 GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_WHISPER_MODEL = "whisper-large-v3"
+GROQ_WHISPER_FALLBACK_MODEL = "whisper-large-v3-turbo"
 
 _PUNCT_STRIP_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
 
@@ -233,31 +234,52 @@ class AmbientNoiseTracker:
 
 class GroqWhisperSTT:
     DEFAULT_PROMPT = (
-        "Jarvis, Kaif Ansari. Chrome में new tab open करो, Notepad खोलो, "
-        "Brave या Settings बंद कर दो, volume बढ़ाओ, brightness कम करो, "
-        "WhatsApp चेक करो, YouTube पर वीडियो चलाओ, VSCode और GitHub खोलो।"
+        "Jarvis, मैं Kaif Ansari हूँ। Chrome, Brave, Notepad, VSCode, GitHub, "
+        "YouTube, WhatsApp, Settings, Terminal, volume और brightness जैसे काम "
+        "Hinglish में बोलता हूँ — जैसे open करो, बंद कर दो, check करो, चलाओ।"
     )
 
-    def __init__(self, api_key: str = "", model: str = GROQ_WHISPER_MODEL, sample_rate: int = 16000):
+    def __init__(
+        self,
+        api_key: str = "",
+        model: str = GROQ_WHISPER_MODEL,
+        fallback_model: str = GROQ_WHISPER_FALLBACK_MODEL,
+        sample_rate: int = 16000,
+    ):
         self.api_key = (api_key or _resolve_groq_api_key()).strip()
         self.model = model
+        self.fallback_model = fallback_model
         self.sample_rate = int(sample_rate)
         self._lock = threading.Lock()
-        self._cooldown_until = 0.0
+        self._auth_cooldown_until = 0.0
+        self._model_cooldowns = {}
         self._session = requests.Session()
         adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
         self._session.mount("https://", adapter)
         self._session.headers.update({"Connection": "keep-alive"})
 
+    def _candidate_models(self) -> list:
+        now = time.monotonic()
+        with self._lock:
+            if now < self._auth_cooldown_until:
+                return []
+            ordered = [self.model]
+            if self.fallback_model and self.fallback_model != self.model:
+                ordered.append(self.fallback_model)
+            return [m for m in ordered if now >= self._model_cooldowns.get(m, 0.0)]
+
     def is_available(self) -> bool:
         if not self.api_key:
             return False
-        with self._lock:
-            return time.monotonic() >= self._cooldown_until
+        return bool(self._candidate_models())
 
-    def _set_cooldown(self, seconds: float):
+    def _set_auth_cooldown(self, seconds: float):
         with self._lock:
-            self._cooldown_until = time.monotonic() + float(seconds)
+            self._auth_cooldown_until = time.monotonic() + float(seconds)
+
+    def _set_model_cooldown(self, model_name: str, seconds: float):
+        with self._lock:
+            self._model_cooldowns[model_name] = time.monotonic() + float(seconds)
 
     @staticmethod
     def _normalize_pcm(pcm_bytes: bytes) -> bytes:
@@ -270,15 +292,31 @@ class GroqWhisperSTT:
         if samples.size == 0:
             return pcm_bytes
         samples = samples - float(np.mean(samples))
-        peak = float(np.max(np.abs(samples)))
+        abs_raw = np.abs(samples)
+        p99 = float(np.percentile(abs_raw, 99.0))
         rms = float(np.sqrt(np.mean(samples * samples)))
-        if peak < 150.0 or rms < 30.0:
+        if p99 < 140.0 or rms < 25.0:
             return pcm_bytes
-        gain = min(4.5, 3800.0 / rms, 26000.0 / peak)
-        if gain <= 1.05:
+        gain = min(5.0, 4200.0 / rms, 26000.0 / max(p99, 1.0))
+        if 0.92 <= gain <= 1.05:
             return pcm_bytes
-        scaled = np.clip(samples * gain, -32768.0, 32767.0).astype(np.int16)
-        return scaled.tobytes()
+        scaled = samples * gain
+        limit = 28000.0
+        headroom = 4767.0
+        abs_s = np.abs(scaled)
+        over = abs_s > limit
+        if np.any(over):
+            scaled[over] = np.sign(scaled[over]) * (
+                limit + headroom * np.tanh((abs_s[over] - limit) / headroom)
+            )
+        return np.clip(scaled, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+    def _pad_pcm_silence(self, pcm_bytes: bytes, pad_ms: int = 150) -> bytes:
+        pad_samples = int(self.sample_rate * (pad_ms / 1000.0))
+        if pad_samples <= 0:
+            return pcm_bytes
+        pad = b"\x00" * (pad_samples * 2)
+        return pad + pcm_bytes + pad
 
     def _pcm_to_wav_bytes(self, pcm_bytes: bytes) -> bytes:
         buf = io.BytesIO()
@@ -289,80 +327,148 @@ class GroqWhisperSTT:
             wf.writeframes(pcm_bytes)
         return buf.getvalue()
 
+    def _build_prompt(self, vocab_hints) -> tuple:
+        prompt = self.DEFAULT_PROMPT
+        extra_terms = []
+        if vocab_hints:
+            base_low = prompt.lower()
+            seen = set()
+            for raw_w in vocab_hints:
+                w = str(raw_w or "").strip()
+                low = w.lower()
+                if not w or low in seen or low in base_low:
+                    continue
+                seen.add(low)
+                extra_terms.append(w)
+                if len(extra_terms) >= 6:
+                    break
+            if extra_terms:
+                prompt = f"{prompt} {', '.join(extra_terms)}।"
+        return prompt[:420], extra_terms
+
     @staticmethod
-    def _is_hallucination(text: str, segments: list) -> bool:
+    def _is_prompt_leak(norm_text: str, prompt: str, extra_terms: list, avg_no_speech: float) -> bool:
+        text_tokens = norm_text.split()
+        if not text_tokens:
+            return True
+
+        prompt_norm = _PUNCT_STRIP_RE.sub(" ", prompt.lower())
+        prompt_tokens = prompt_norm.split()
+        prompt_joined = " ".join(prompt_tokens)
+        text_joined = " ".join(text_tokens)
+
+        if text_joined in ("jarvis kaif ansari", "kaif ansari"):
+            return True
+
+        if len(text_tokens) >= 5 and text_joined in prompt_joined:
+            return True
+
+        if len(text_tokens) >= 6:
+            prompt_set = set(prompt_tokens)
+            overlap = sum(1 for t in text_tokens if t in prompt_set) / float(len(text_tokens))
+            if overlap >= 0.85 and (avg_no_speech > 0.35 or len(text_tokens) >= 8):
+                return True
+
+        if extra_terms and len(text_tokens) >= 3:
+            extra_set = {t.lower() for t in extra_terms}
+            extra_hits = sum(1 for t in text_tokens if t in extra_set)
+            if extra_hits == len(text_tokens):
+                return True
+
+        return False
+
+    def _is_hallucination(self, text: str, segments: list, prompt: str, extra_terms: list) -> bool:
         clean = str(text or "").strip()
         if not clean:
             return True
-        norm = _PUNCT_STRIP_RE.sub("", clean.lower()).strip()
+        norm = _PUNCT_STRIP_RE.sub(" ", clean.lower())
+        norm = re.sub(r"\s+", " ", norm).strip()
         if norm in _WHISPER_HALLUCINATION_EXACT or len(norm) < 2:
             return True
+
+        tokens = norm.split()
+        if len(tokens) >= 4 and len(set(tokens)) == 1:
+            return True
+
+        avg_no_speech = 0.0
         if segments:
             avg_no_speech = sum(float(s.get("no_speech_prob", 0.0) or 0.0) for s in segments) / len(segments)
             avg_logprob = sum(float(s.get("avg_logprob", 0.0) or 0.0) for s in segments) / len(segments)
+            max_comp = max(float(s.get("compression_ratio", 0.0) or 0.0) for s in segments)
+            if max_comp > 2.45:
+                return True
+            if max_comp > 2.15 and avg_logprob < -0.65:
+                return True
             if avg_no_speech > 0.78 and avg_logprob < -0.80:
                 return True
             if avg_no_speech > 0.88:
                 return True
+
+        if self._is_prompt_leak(norm, prompt, extra_terms, avg_no_speech):
+            return True
+
         return False
 
     def transcribe_pcm(self, pcm_bytes: bytes, vocab_hints=None) -> tuple:
-        if not self.is_available() or not pcm_bytes:
+        if not self.api_key or not pcm_bytes:
             return "", False
 
         min_bytes = int(self.sample_rate * 2 * 0.22)
         if len(pcm_bytes) < min_bytes:
             return "", True
 
-        prompt = self.DEFAULT_PROMPT
-        if vocab_hints:
-            extra = ", ".join(str(w).strip() for w in list(vocab_hints)[:12] if str(w).strip())
-            if extra:
-                prompt = f"{prompt} {extra}"
+        models = self._candidate_models()
+        if not models:
+            return "", False
 
+        prompt, extra_terms = self._build_prompt(vocab_hints)
         norm_pcm = self._normalize_pcm(pcm_bytes)
-        wav_bytes = self._pcm_to_wav_bytes(norm_pcm)
-        t0 = time.perf_counter()
+        padded_pcm = self._pad_pcm_silence(norm_pcm, pad_ms=150)
+        wav_bytes = self._pcm_to_wav_bytes(padded_pcm)
 
-        try:
-            resp = self._session.post(
-                GROQ_TRANSCRIPTION_URL,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                data={
-                    "model": self.model,
-                    "language": "hi",
-                    "prompt": prompt[:420],
-                    "temperature": "0.0",
-                    "response_format": "verbose_json",
-                },
-                timeout=(3.0, 12.0),
-            )
+        for model_name in models:
+            t0 = time.perf_counter()
+            try:
+                resp = self._session.post(
+                    GROQ_TRANSCRIPTION_URL,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+                    data={
+                        "model": model_name,
+                        "language": "hi",
+                        "prompt": prompt,
+                        "temperature": "0.0",
+                        "response_format": "verbose_json",
+                    },
+                    timeout=(3.0, 12.0),
+                )
 
-            if resp.status_code == 200:
-                payload = resp.json()
-                text = str(payload.get("text") or "").strip()
-                segments = payload.get("segments") or []
-                elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                if self._is_hallucination(text, segments):
-                    logger.info(f"Groq Whisper filtered hallucination ({elapsed_ms}ms): '{text}'")
-                    return "", True
-                logger.info(f"Groq Whisper transcribed ({elapsed_ms}ms): '{text}'")
-                return text, True
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    text = str(payload.get("text") or "").strip()
+                    segments = payload.get("segments") or []
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    if self._is_hallucination(text, segments, prompt, extra_terms):
+                        logger.info(f"Groq Whisper [{model_name}] filtered hallucination ({elapsed_ms}ms): '{text}'")
+                        return "", True
+                    logger.info(f"Groq Whisper [{model_name}] transcribed ({elapsed_ms}ms): '{text}'")
+                    return text, True
 
-            if resp.status_code in (401, 402, 403):
-                self._set_cooldown(600.0)
-                logger.warning(f"Groq Whisper auth/quota error {resp.status_code} — cooling down 10m.")
-                return "", False
+                if resp.status_code in (401, 402, 403):
+                    self._set_auth_cooldown(600.0)
+                    logger.warning(f"Groq Whisper auth/quota error {resp.status_code} — cooling down 10m.")
+                    return "", False
 
-            if resp.status_code == 429:
-                self._set_cooldown(60.0)
-                logger.warning("Groq Whisper rate-limited (429) — cooling down 60s.")
-                return "", False
+                if resp.status_code == 429:
+                    self._set_model_cooldown(model_name, 60.0)
+                    logger.warning(f"Groq Whisper [{model_name}] rate-limited (429) — cooling down 60s.")
+                    continue
 
-            logger.warning(f"Groq Whisper HTTP {resp.status_code}: {resp.text[:160]}")
-            return "", False
+                self._set_model_cooldown(model_name, 15.0)
+                logger.warning(f"Groq Whisper [{model_name}] HTTP {resp.status_code}: {resp.text[:160]}")
 
-        except Exception as e:
-            logger.warning(f"Groq Whisper request failed: {e}")
-            return "", False
+            except Exception as e:
+                self._set_model_cooldown(model_name, 15.0)
+                logger.warning(f"Groq Whisper [{model_name}] request failed: {e}")
+
+        return "", False
