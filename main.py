@@ -1137,7 +1137,13 @@ def run_jarvis():
             start_telegram_remote_service,
             start_mcp_service
         )
-        from core.main.CommandHandler import main_command_processor, is_jarvis_busy
+        from core.main.CommandHandler import (
+            main_command_processor,
+            is_jarvis_busy,
+            get_active_brain,
+            enqueue_fast_chain,
+            clear_fast_chain_queue,
+        )
         from core.main.HotKeyManager import setup_hotkeys, is_popup_active
         from core.main.ServiceWatchdog import start_watchdog
         from core.main.TelegramRemoteBot import set_telegram_remote_context
@@ -1250,7 +1256,7 @@ def run_jarvis():
 
     _executor = ThreadPoolExecutor(max_workers=5)
     try:
-        setup_hotkeys(_executor, memory)
+        setup_hotkeys(_executor, memory, enable_voice_hotkey=(not no_wake and mic_available))
         set_telegram_remote_context(_executor, memory)
         start_telegram_remote_service()
         terminal_ui.finish_boot_panel(state="ONLINE")
@@ -1264,6 +1270,7 @@ def run_jarvis():
                 try:
                     if is_popup_active():
                         try:
+                            stt.close_follow_up_window(hide_popup=True)
                             hide_stt_popup()
                         except Exception:
                             pass
@@ -1274,30 +1281,42 @@ def run_jarvis():
                         break
                     if is_popup_active():
                         try:
+                            stt.close_follow_up_window(hide_popup=True)
                             hide_stt_popup()
                         except Exception:
                             pass
                         continue
                     if not command:
                         continue
-                    if command.strip().lower() in ["exit", "quit", "stop", "bye"]:
+                    cmd_low = command.strip().lower()
+                    if cmd_low in ["exit", "quit", "bye"]:
                         logger.info("Exit command received.")
                         break
-                    try:
-                        hide_stt_popup()
-                    except Exception as e:
-                        logger.error(f"Error hiding STT popup: {e}")
-
-                    if is_jarvis_busy() and hasattr(memory, 'add_live_feedback'):
+                    if cmd_low == "stop":
                         try:
-                            memory.add_live_feedback(command)
-                            terminal_ui.show_notice("Live Feedback (Voice)", command[:120], level="info")
+                            tts.stop_speaking()
+                        except Exception:
+                            pass
+                        clear_fast_chain_queue()
+                        stt.close_follow_up_window(hide_popup=True)
+                        interrupt.clear_interrupt()
+                        terminal_ui.show_notice("Voice", "Stopped active speech/chain", level="info")
+                        continue
+
+                    if is_jarvis_busy():
+                        brain_mode = get_active_brain()
+                        if brain_mode != "agentic" and enqueue_fast_chain(command):
                             interrupt.clear_interrupt()
-                        except Exception as e:
-                            logger.error(f"Failed to add live feedback: {e}")
+                        elif hasattr(memory, "add_live_feedback"):
+                            try:
+                                memory.add_live_feedback(command)
+                                terminal_ui.show_notice("Live Feedback (Voice)", command[:120], level="info")
+                                interrupt.clear_interrupt()
+                            except Exception as e:
+                                logger.error(f"Failed to add live feedback: {e}")
                     else:
                         if _executor is not None and _is_running:
-                            _executor.submit(main_command_processor, command, _executor, memory)
+                            _executor.submit(main_command_processor, command, _executor, memory, "voice")
                         interrupt.clear_interrupt()
                 except KeyboardInterrupt:
                     logger.info("Keyboard interrupt received.")

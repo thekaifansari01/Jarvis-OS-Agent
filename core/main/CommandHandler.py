@@ -62,7 +62,7 @@ def enqueue_fast_chain(command: str) -> bool:
     if not clean:
         return False
     with _busy_lock:
-        if _active_brain != "fast" or _active_commands <= 0:
+        if _active_brain == "agentic" or _active_commands <= 0:
             return False
         if len(_fast_chain_queue) >= _MAX_FAST_CHAIN_STEPS:
             return False

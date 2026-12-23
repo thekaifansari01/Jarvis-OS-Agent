@@ -10,13 +10,19 @@ import keyboard
 from concurrent.futures import ThreadPoolExecutor
 from core.brain.Memory.Memory import ContextMemory
 from core.voice.stt_status import hide_stt_popup
-from core.main.CommandHandler import main_command_processor, is_jarvis_busy
+from core.main.CommandHandler import (
+    main_command_processor,
+    is_jarvis_busy,
+    get_active_brain,
+    enqueue_fast_chain,
+)
 from core.ui.terminalUi import terminal_ui
 
 _is_popup_open = False
 _is_agent_asking = False
 _popup_state_lock = threading.Lock()
 _active_popup_proc = None
+_last_voice_hotkey_ts = 0.0
 
 _MARKER_B64 = "JARVIS_CMD_B64:::"
 _MARKER_LEGACY = "JARVIS_CMD:::"
@@ -62,6 +68,11 @@ def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_
         logging.warning("InputPopup.py not found at %s", popup_script)
         return ""
 
+    try:
+        from core.voice.stt import close_follow_up_window
+        close_follow_up_window(hide_popup=True)
+    except Exception:
+        pass
     try:
         hide_stt_popup()
     except Exception:
@@ -221,13 +232,16 @@ def run_popup_task(executor: ThreadPoolExecutor, memory: ContextMemory):
         except Exception as exc:
             logging.debug("Could not hide STT popup: %s", exc, exc_info=True)
 
-        if is_jarvis_busy() and hasattr(memory, "add_live_feedback"):
-            try:
-                memory.add_live_feedback(cmd)
-                logging.info("Command injected as live feedback (Jarvis busy).")
-                terminal_ui.show_notice("Live Feedback", cmd[:120], level="info")
-            except Exception as exc:
-                logging.error("Could not save typed input as live feedback: %s", exc, exc_info=True)
+        if is_jarvis_busy():
+            if get_active_brain() != "agentic" and enqueue_fast_chain(cmd):
+                logging.info("Typed command queued in Fast Chain.")
+            elif hasattr(memory, "add_live_feedback"):
+                try:
+                    memory.add_live_feedback(cmd)
+                    logging.info("Command injected as live feedback (Jarvis busy).")
+                    terminal_ui.show_notice("Live Feedback", cmd[:120], level="info")
+                except Exception as exc:
+                    logging.error("Could not save typed input as live feedback: %s", exc, exc_info=True)
         else:
             logging.info("Submitting command to processor: %s", cmd[:100].replace("\n", " ⏎ "))
             executor.submit(main_command_processor, cmd, executor, memory, "popup")
@@ -240,7 +254,26 @@ def run_popup_task(executor: ThreadPoolExecutor, memory: ContextMemory):
                 _is_popup_open = False
 
 
-def setup_hotkeys(executor: ThreadPoolExecutor, memory: ContextMemory):
+def run_voice_hotkey_task():
+    global _last_voice_hotkey_ts
+    now = time.monotonic()
+    with _popup_state_lock:
+        if _is_popup_open or _is_agent_asking:
+            return
+        if (now - _last_voice_hotkey_ts) < 0.35:
+            return
+        _last_voice_hotkey_ts = now
+    try:
+        from core.voice import stt
+        if not getattr(stt.engine, "mic_available", False):
+            return
+        if stt.trigger_manual_wake():
+            logging.info("Instant voice hotkey triggered.")
+    except Exception as exc:
+        logging.error("Voice hotkey trigger failed: %s", exc)
+
+
+def setup_hotkeys(executor: ThreadPoolExecutor, memory: ContextMemory, enable_voice_hotkey: bool = True):
     try:
         keyboard.add_hotkey(
             "ctrl+shift+j",
@@ -254,3 +287,18 @@ def setup_hotkeys(executor: ThreadPoolExecutor, memory: ContextMemory):
     except Exception as exc:
         logging.error("Hotkey binding failed: %s", exc, extra={"ui_shown": True})
         terminal_ui.show_notice("Hotkey", f"Ctrl+Shift+J registration failed: {exc}", level="warning")
+
+    if enable_voice_hotkey:
+        try:
+            from core.voice import stt
+            if getattr(stt.engine, "mic_available", False):
+                keyboard.add_hotkey(
+                    "ctrl+shift+space",
+                    lambda: threading.Thread(
+                        target=run_voice_hotkey_task,
+                        daemon=True,
+                    ).start(),
+                )
+                logging.info("✅ Hotkey Ctrl+Shift+Space registered for instant voice input.")
+        except Exception as exc:
+            logging.warning("Instant voice hotkey registration failed: %s", exc)
