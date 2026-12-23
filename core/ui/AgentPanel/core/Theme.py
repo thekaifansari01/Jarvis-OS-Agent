@@ -49,12 +49,12 @@ SURFACE_CODE_MARKER = "#010203"
 SURFACE_CODE_BG = "#0a0b10"
 
 MOTION = {
-    "phase_increment": 0.03,
+    "phase_increment": 0.011,
     "resize_anim_ms": 220,
     "fade_in_ms": 210,
     "fade_out_ms": 190,
     "thought_throttle_ms": 90,
-    "rgb_tick_ms": 45,
+    "rgb_tick_ms": 16,
     "resize_relayout_ms": 60,
     "morph_tick_ms": 16,
     "morph_duration_ms": 620,
@@ -167,6 +167,9 @@ _EXTRA_TRI_COLORS = {
     "warning": ((255, 90, 54), (249, 115, 22), (239, 68, 68)),
     "reply": ((125, 211, 252), (56, 189, 248), (129, 140, 248)),
     "escalate": ((129, 140, 248), (99, 102, 241), (0, 229, 255)),
+    "typing": ((168, 120, 255), (99, 102, 241), (56, 189, 248)),
+    "speaking": ((56, 218, 255), (59, 130, 246), (168, 85, 247)),
+    "completed": ((0, 224, 255), (26, 128, 255), (152, 92, 246)),
 }
 
 

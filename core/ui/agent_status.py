@@ -10,13 +10,14 @@ socket.setsockopt(zmq.LINGER, 0)
 socket.bind("tcp://127.0.0.1:5555")
 
 
-def _publish(topic: str, payload: dict) -> None:
+def _publish(topic: str, payload: dict) -> bool:
     try:
         wire = f"{topic} {json.dumps(payload, ensure_ascii=False)}"
         with _pub_lock:
             socket.send_string(wire)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def reset_agent_status():
@@ -250,3 +251,18 @@ def hide_fast_hud(immediate: bool = False):
     }
     _publish("FAST_UPDATE", payload)
     hide_gui_overlay(immediate=immediate, owner="fast")
+
+
+def update_typing_status_zmq(status: str, text: str = "", immediate: bool = False) -> bool:
+    payload = {
+        "event": "typing",
+        "timestamp": datetime.now().isoformat(),
+        "status": str(status or "idle"),
+        "text": str(text or ""),
+        "immediate": bool(immediate),
+    }
+    return _publish("TYPING_UPDATE", payload)
+
+
+def hide_typing_popup_zmq(immediate: bool = False) -> bool:
+    return update_typing_status_zmq("hide", "", immediate=immediate)

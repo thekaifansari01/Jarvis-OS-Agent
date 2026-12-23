@@ -18,6 +18,7 @@ class AgentZmqListener(QThread):
     status_received = pyqtSignal(dict)
     fast_status_received = pyqtSignal(dict)
     gui_overlay_received = pyqtSignal(dict)
+    typing_status_received = pyqtSignal(dict)
     confirmation_requested = pyqtSignal(dict)
 
     def __init__(self):
@@ -41,6 +42,7 @@ class AgentZmqListener(QThread):
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "AGENT_UPDATE")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "FAST_UPDATE")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "GUI_OVERLAY")
+        sub_socket.setsockopt_string(zmq.SUBSCRIBE, "TYPING_UPDATE")
 
         confirm_pull = context.socket(zmq.PULL)
         confirm_pull.setsockopt(zmq.LINGER, 0)
@@ -73,12 +75,13 @@ class AgentZmqListener(QThread):
                     except Exception:
                         pass
 
-                socks = dict(poller.poll(25))
+                socks = dict(poller.poll(16))
 
                 if sub_socket in socks and socks[sub_socket] == zmq.POLLIN:
                     latest_agent_raw = None
                     latest_fast_status = None
                     latest_gui_aura = None
+                    latest_typing_status = None
 
                     for _ in range(120):
                         if not self._running:
@@ -123,6 +126,16 @@ class AgentZmqListener(QThread):
                                         self.gui_overlay_received.emit(latest_gui_aura)
                                         latest_gui_aura = None
                                     self.gui_overlay_received.emit(parsed_overlay)
+                            elif topic == "TYPING_UPDATE":
+                                parsed_typing = json.loads(json_data)
+                                if not isinstance(parsed_typing, dict):
+                                    continue
+                                t_status = str(parsed_typing.get("status") or "").strip().lower()
+                                if t_status in ("completed", "idle", "hide"):
+                                    latest_typing_status = None
+                                    self.typing_status_received.emit(parsed_typing)
+                                else:
+                                    latest_typing_status = parsed_typing
                         except zmq.Again:
                             break
                         except Exception as e:
@@ -146,6 +159,12 @@ class AgentZmqListener(QThread):
                             self.gui_overlay_received.emit(latest_gui_aura)
                         except Exception as e:
                             _log_error(f"ZmqListener gui overlay decode error: {e}")
+
+                    if latest_typing_status is not None:
+                        try:
+                            self.typing_status_received.emit(latest_typing_status)
+                        except Exception as e:
+                            _log_error(f"ZmqListener typing decode error: {e}")
 
                 if confirm_pull in socks and socks[confirm_pull] == zmq.POLLIN:
                     for _ in range(100):
