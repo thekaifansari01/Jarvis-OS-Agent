@@ -118,7 +118,7 @@ def _is_voice_capturing() -> bool:
         return False
 
 
-def _wait_for_active_speech_if_any(max_wait_s: float = 4.5) -> None:
+def _wait_for_active_speech_if_any(max_wait_s: float = 2.8) -> None:
     deadline = time.monotonic() + max_wait_s
     while time.monotonic() < deadline:
         if is_shutting_down() or has_queued_fast_commands():
@@ -392,7 +392,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                 break
 
             if source == "voice" and not has_queued_fast_commands() and _is_voice_capturing():
-                _wait_for_active_speech_if_any(max_wait_s=4.5)
+                _wait_for_active_speech_if_any(max_wait_s=2.8)
 
             next_cmd = _pop_next_fast_chain()
             if next_cmd:

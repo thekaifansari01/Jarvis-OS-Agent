@@ -146,13 +146,22 @@ class DynamicVocabularyManager:
         "Telegram": 3,
         "Gmail": 3,
         "Calendar": 2,
-        "YouTube": 2,
-        "Google": 2,
-        "Chrome": 2,
-        "Brave": 2,
-        "Notepad": 2,
-        "Settings": 2,
+        "YouTube": 3,
+        "Google": 3,
+        "Chrome": 4,
+        "Brave": 4,
+        "Notepad": 4,
+        "Settings": 3,
         "GitHub": 3,
+        "Karo": 3,
+        "Kholo": 3,
+        "Band": 3,
+        "Click": 3,
+        "Scroll": 3,
+        "Tab": 3,
+        "File": 3,
+        "Search": 3,
+        "Window": 2,
         "VSCode": 3,
         "Python": 3,
         "Pytest": 2,
@@ -467,7 +476,7 @@ class DynamicVocabularyManager:
             key=lambda item: (item[1], len(item[0])),
             reverse=True
         )
-        remaining_slots = max(0, 65 - len(sorted_tier0))
+        remaining_slots = max(0, 80 - len(sorted_tier0))
         sorted_dynamic = sorted(
             dynamic_items.values(),
             key=lambda item: (item[1], len(item[0])),
@@ -478,7 +487,7 @@ class DynamicVocabularyManager:
             sorted_tier0 + sorted_dynamic,
             key=lambda item: (item[1], len(item[0])),
             reverse=True
-        )[:65]
+        )[:80]
 
         self._merged_keywords = [f"{w}:{b}" for w, b in sorted_items]
         self._merged_keyterms = [w for w, _ in sorted_items[:50]]
@@ -755,7 +764,7 @@ class UnifiedVoiceAssistant:
         self._dg_ready = False
         self._dg_connect_failed = False
         self._dg_connect_event = threading.Event()
-        self._dg_use_nova3 = True
+        self._dg_use_nova3 = False
         self._dg_got_transcript_in_session = False
         self._pending_dg_audio = deque(maxlen=180)
         self._preroll_frames = deque(maxlen=16)
@@ -1046,34 +1055,16 @@ class UnifiedVoiceAssistant:
         with self._dsp_lock:
             hp_prev_x = self._dg_hp_prev_x
             hp_prev_y = self._dg_hp_prev_y
-            agc_gain = self._dg_agc_gain
-            noise_floor = self._noise_floor_rms
 
         hp_alpha = 0.967
-        filtered = [0.0] * n_samples
-        sq_sum = 0.0
+        out_samples = array.array("h", [0] * n_samples)
 
         for i in range(n_samples):
             x = float(samples[i])
             hp_y = hp_alpha * (hp_prev_y + x - hp_prev_x)
             hp_prev_x = x
             hp_prev_y = hp_y
-            filtered[i] = hp_y
-            sq_sum += hp_y * hp_y
-
-        rms = math.sqrt(sq_sum / float(n_samples))
-        if rms > max(120.0, noise_floor * 1.4):
-            desired = max(1.0, min(2.35, 2400.0 / rms))
-            agc_gain = 0.80 * agc_gain + 0.20 * desired
-        else:
-            agc_gain = 0.92 * agc_gain + 0.08 * 1.0
-
-        out_samples = array.array("h", [0] * n_samples)
-        for i in range(n_samples):
-            v = filtered[i] * agc_gain
-            if v > 28000.0 or v < -28000.0:
-                v = 32000.0 * math.tanh(v / 32000.0)
-            iv = int(v)
+            iv = int(hp_y)
             if iv > 32767:
                 iv = 32767
             elif iv < -32768:
@@ -1083,7 +1074,6 @@ class UnifiedVoiceAssistant:
         with self._dsp_lock:
             self._dg_hp_prev_x = hp_prev_x
             self._dg_hp_prev_y = hp_prev_y
-            self._dg_agc_gain = agc_gain
         return out_samples.tobytes()
 
     def _analyze_and_condition_audio(self, pcm_data):
@@ -1511,8 +1501,18 @@ class UnifiedVoiceAssistant:
             self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
 
     def is_capturing_speech(self) -> bool:
+        now = time.time()
         with self._state_lock:
-            return bool(self.is_awake or self._finalizing)
+            has_text = bool(self.live_text.strip())
+            if self._finalizing:
+                return has_text
+            if not self.is_awake:
+                return False
+            if has_text:
+                return True
+            if self._wake_source == "follow_up":
+                return (now - self.wake_time) <= 1.6 and (now - self.last_speech_time) <= 0.55
+            return False
 
     def _flush_audio_buffer(self):
         if not self.stream:
@@ -1678,74 +1678,36 @@ class UnifiedVoiceAssistant:
             dg_conn.on(LiveTranscriptionEvents.Error, on_error)
             dg_conn.on(LiveTranscriptionEvents.Close, on_close)
 
-        attempts = []
-        if self._dg_use_nova3:
-            keyterms = self.vocab_manager.get_deepgram_keyterms()
-            attempts.append(("nova-3", True, keyterms))
         keywords = self.vocab_manager.get_deepgram_keywords()
-        attempts.append(("nova-2", False, keywords))
+        attempts = [
+            ("nova-2", "en-IN", keywords),
+            ("nova-2", "en", keywords),
+        ]
 
-        for model_name, is_nova3, vocab_list in attempts:
+        for model_name, lang_code, vocab_list in attempts:
             try:
                 dg_conn = deepgram.listen.websocket.v("1")
-                _attach_handlers(dg_conn, is_nova3)
+                _attach_handlers(dg_conn, False)
 
-                if is_nova3:
-                    try:
-                        options = LiveOptions(
-                            model="nova-3",
-                            language="multi",
-                            keyterm=vocab_list,
-                            smart_format=True,
-                            interim_results=True,
-                            vad_events=True,
-                            endpointing=700,
-                            utterance_end_ms="1000",
-                            encoding="linear16",
-                            channels=1,
-                            sample_rate=self.RATE,
-                        )
-                    except TypeError:
-                        options = LiveOptions(
-                            model="nova-3",
-                            language="multi",
-                            smart_format=True,
-                            interim_results=True,
-                            vad_events=True,
-                            endpointing=700,
-                            utterance_end_ms="1000",
-                            encoding="linear16",
-                            channels=1,
-                            sample_rate=self.RATE,
-                        )
-                else:
-                    options = LiveOptions(
-                        model="nova-2",
-                        language="hi",
-                        keywords=vocab_list,
-                        smart_format=True,
-                        interim_results=True,
-                        vad_events=True,
-                        endpointing=750,
-                        utterance_end_ms="1000",
-                        encoding="linear16",
-                        channels=1,
-                        sample_rate=self.RATE,
-                    )
+                options = LiveOptions(
+                    model=model_name,
+                    language=lang_code,
+                    keywords=vocab_list,
+                    smart_format=True,
+                    interim_results=True,
+                    vad_events=True,
+                    endpointing=700,
+                    utterance_end_ms="1000",
+                    encoding="linear16",
+                    channels=1,
+                    sample_rate=self.RATE,
+                )
 
                 if dg_conn.start(options):
-                    logger.info(f"🔗 Deepgram connected | model={model_name} | vocab={len(vocab_list)}")
+                    logger.info(f"🔗 Deepgram connected | model={model_name} | lang={lang_code} | vocab={len(vocab_list)}")
                     return dg_conn
-
-                if is_nova3:
-                    self._dg_use_nova3 = False
-                    logger.info("Deepgram nova-3 unavailable — falling back to nova-2.")
             except Exception as e:
-                if is_nova3:
-                    self._dg_use_nova3 = False
-                    logger.info(f"Deepgram nova-3 fallback to nova-2: {e}")
-                else:
-                    logger.error(f"❌ Deepgram setup exception: {e}", exc_info=True)
+                logger.error(f"❌ Deepgram setup exception ({model_name}/{lang_code}): {e}", exc_info=True)
 
         return None
 
@@ -2001,7 +1963,9 @@ class UnifiedVoiceAssistant:
 
                     if in_follow_up:
                         now_mono = time.monotonic()
-                        if now_mono < self._tts_echo_guard_until:
+                        with self._state_lock:
+                            last_reset = self._last_reset_time
+                        if now_mono < self._tts_echo_guard_until or (time.time() - last_reset) < 0.65:
                             self._follow_up_speech_frames = 0
                             continue
 
@@ -2029,13 +1993,13 @@ class UnifiedVoiceAssistant:
                             is_v2, is_v3, raw_rms, cond_rms, zcr = self.frame_history[-1]
                             noise_floor = self._noise_floor_rms
 
-                        is_clear_voice = is_v3 and raw_rms > max(185.0, noise_floor * 1.75) and (0.014 <= zcr <= 0.44)
+                        is_clear_voice = is_v3 and raw_rms > max(260.0, noise_floor * 2.25) and (0.015 <= zcr <= 0.42)
                         if is_clear_voice:
                             self._follow_up_speech_frames += 1
                         else:
                             self._follow_up_speech_frames = max(0, self._follow_up_speech_frames - 1)
 
-                        if self._follow_up_speech_frames >= 4:
+                        if self._follow_up_speech_frames >= 6:
                             self._begin_listening_session(source="follow_up", matched_text="follow_up_vad")
                         continue
 
@@ -2182,24 +2146,38 @@ class UnifiedVoiceAssistant:
                         has_transcript = bool(live_snapshot)
                         has_spoken = self.has_spoken
                         wake_time = self.wake_time
+                        first_speech_time = self.first_speech_time
                         last_speech_time = self.last_speech_time
                         last_transcript_time = self.last_transcript_time
                         dg_ready = self._dg_ready
+                        wake_source = self._wake_source
 
                     grace = 0.55 if (has_transcript and self._ends_with_connector(live_snapshot)) else 0.0
                     eff_silence_timeout = self.MAX_SILENCE_TIMEOUT + grace
                     eff_idle_timeout = self.MAX_TRANSCRIPT_IDLE_TIMEOUT + grace
 
-                    if (current_time - wake_time) > self.MAX_COMMAND_DURATION:
+                    if wake_source == "follow_up" and not has_transcript and self._is_tts_speaking():
+                        logger.info("🔇 TTS started during empty follow-up capture. Aborting ghost session.")
+                        self.command_done.set()
+
+                    elif (current_time - wake_time) > self.MAX_COMMAND_DURATION:
                         logger.info("⏱️ Max command duration reached. Finalizing command.")
+                        self.command_done.set()
+
+                    elif wake_source == "follow_up" and not has_transcript and dg_ready and (current_time - wake_time > 2.6):
+                        logger.info("⏱️ Empty follow-up capture timed out (2.6s). Ending capture.")
                         self.command_done.set()
 
                     elif not has_transcript and not has_spoken and (current_time - wake_time > self.MAX_WAIT_TIMEOUT):
                         logger.info("⏱️ No speech detected within timeout after wake. Ending capture.")
                         self.command_done.set()
 
-                    elif not has_transcript and has_spoken and dg_ready and (current_time - last_speech_time > 2.2):
+                    elif not has_transcript and has_spoken and dg_ready and (current_time - last_speech_time > 2.0):
                         logger.info("⏱️ Speech ended without transcript. Ending capture.")
+                        self.command_done.set()
+
+                    elif not has_transcript and has_spoken and first_speech_time > 0.0 and dg_ready and (current_time - first_speech_time > 4.5):
+                        logger.info("⏱️ Audio detected without transcript (4.5s). Ending capture.")
                         self.command_done.set()
 
                     elif has_transcript and (current_time - last_speech_time > eff_silence_timeout):
@@ -2357,6 +2335,10 @@ class UnifiedVoiceAssistant:
 
         interrupt.clear_interrupt()
 
+        if not self.running:
+            self._set_status("idle", "")
+            return
+
         if wake_source == "follow_up" and normalized_cmd in self.FOLLOW_UP_DISMISS_WORDS:
             logger.info(f"🛑 Follow-up dismissed by user: '{full_command}'")
             self.close_follow_up_window(hide_popup=True)
@@ -2378,9 +2360,13 @@ class UnifiedVoiceAssistant:
             logger.info("🚫 Command rejected (empty/ignore-list/too short).")
             now_mono = time.monotonic()
             if wake_source == "follow_up" and in_fup and now_mono < fup_deadline:
-                rem_ms = max(1000, int((fup_deadline - now_mono) * 1000.0))
-                self._follow_up_popup_visible = True
-                self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
+                if self._is_tts_speaking():
+                    self._follow_up_popup_visible = False
+                    self._set_status("idle", "")
+                else:
+                    rem_ms = max(1000, int((fup_deadline - now_mono) * 1000.0))
+                    self._follow_up_popup_visible = True
+                    self._set_status("follow_up", "", ttl_ms=rem_ms, queued=q_cnt)
             else:
                 if in_fup:
                     self.close_follow_up_window(hide_popup=True)

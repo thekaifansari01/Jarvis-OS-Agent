@@ -1364,7 +1364,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 max_turns=6, max_chars=350, exclude_command=raw_command
             )
 
-        is_gui_likely = (not is_proactive_reveal) and _needs_screen_context(raw_command)
+        routed_gui = (
+            FAST_GUI_ENABLED
+            and isinstance(ephemeral, dict)
+            and (
+                "gui_automation" in (ephemeral.get("active_domains") or [])
+                or ephemeral.get("current_domain") == "gui_automation"
+            )
+        )
+        is_gui_likely = (not is_proactive_reveal) and (_needs_screen_context(raw_command) or routed_gui)
         skip_init_snapshot = is_gui_likely and _is_app_launch_first(raw_command)
         if is_gui_likely and not _GUI_FOLLOWUP_RE.search(raw_command):
             recent_messages = []
