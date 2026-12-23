@@ -113,7 +113,10 @@ RAG_TOP_K         = _env_int("RAG_TOP_K", 15)
 RAG_RECENCY_BOOST = _env_float("RAG_RECENCY_BOOST", 0.2)
 
 
-EDGE_TTS_VOICE = _env("EDGE_TTS_VOICE", "hi-IN-MadhurNeural")
+EDGE_TTS_VOICE    = _env("EDGE_TTS_VOICE", "hi-IN-MadhurNeural")
+GROQ_API_KEY      = _env("GROQ_API_KEY")
+_raw_stt_provider = _env("STT_PROVIDER", "auto").lower()
+STT_PROVIDER      = _raw_stt_provider if _raw_stt_provider in ("auto", "groq", "deepgram") else "auto"
 
 
 USER_NAME                = _env("USER_NAME", "Sir")
@@ -177,10 +180,8 @@ __all__ = [
     "MEMORY_SUMMARY_MAX_CATCHUP_DAYS",
     "EMBEDDING_DIM", "RAG_CHUNK_SIZE", "RAG_CHUNK_OVERLAP",
     "RAG_TOP_K", "RAG_RECENCY_BOOST",
-    "EDGE_TTS_VOICE", "USER_NAME",
+    "EDGE_TTS_VOICE", "GROQ_API_KEY", "STT_PROVIDER", "USER_NAME",
     "DEEP_RESEARCH_TIMEOUT", "EMAIL_SUMMARY_MAX_TOKENS",
     "GUI_VISION_MODE",
     "CONFIG", "validate_config",
 ]
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").strip().lower()

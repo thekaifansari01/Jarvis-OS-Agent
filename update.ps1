@@ -269,7 +269,7 @@ function Stop-JarvisProcesses {
         if ($targetWithSlash -and $exePath.StartsWith($targetWithSlash)) { return $true }
         if ($allowedNames -contains $procName) {
             if ($targetWithSlash -and $cmdLine.Contains($targetWithSlash)) { return $true }
-            if ($cmdLine.Contains("jarvisprotocol.py") -or $cmdLine.Contains("baileysserver")) { return $true }
+            if ($cmdLine.Contains("jarvisprotocol.py") -or $cmdLine.Contains("baileysserver") -or $cmdLine.Contains("core.ui.agentpanel") -or $cmdLine.Contains("sttpopup")) { return $true }
         }
         return $false
     }
@@ -581,7 +581,7 @@ function Sync-EnvTemplate {
                 $k = $m.Groups[1].Value
                 $v = $m.Groups[2].Value.Trim()
                 if (-not $existingKeys.ContainsKey($k)) {
-                    if ($v -eq "your_key_here" -or $v -eq "your_key") { $v = "" }
+                    if ($v -ieq "your_key_here" -or $v -ieq "your_key" -or $v -imatch "^your_[a-z0-9_]+_here$") { $v = "" }
                     $addedLines += "$k=$v"
                     $existingKeys[$k] = $true
                 }

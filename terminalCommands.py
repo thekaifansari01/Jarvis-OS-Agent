@@ -496,6 +496,11 @@ USAGE:
     jarvis no_wake             Start in text-only / hotkey mode without wake word
     jarvis --help              Show this help menu
 
+GLOBAL HOTKEYS (While Jarvis Is Running):
+    Ctrl+Shift+J               Open floating text input popup (works in no_wake / no-mic mode)
+    Ctrl+Shift+Space           Instant voice listen without wake word (requires microphone)
+    Esc / Mouse Move           Immediately abort active GUI automation
+
 LIVE LOG VIEWER (Works While Jarvis Is Running):
     jarvis logs                                          Show last 80 lines of jarvis.log
     jarvis logs --follow | -f                            Live stream logs in real time

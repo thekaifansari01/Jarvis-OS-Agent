@@ -303,7 +303,7 @@ function Stop-JarvisProcesses {
             if ($targetWithSlash -and $cmdLine.Contains($targetWithSlash)) {
                 return $true
             }
-            if ($cmdLine.Contains("jarvisprotocol.py") -or $cmdLine.Contains("baileysserver")) {
+            if ($cmdLine.Contains("jarvisprotocol.py") -or $cmdLine.Contains("baileysserver") -or $cmdLine.Contains("core.ui.agentpanel") -or $cmdLine.Contains("sttpopup")) {
                 return $true
             }
         }

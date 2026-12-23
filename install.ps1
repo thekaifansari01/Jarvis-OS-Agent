@@ -379,7 +379,7 @@ function Stop-RunningJarvis {
             return $true
         }
         if ($allowedNames -contains $procName) {
-            if ($cmdLine.Contains($targetWithSlash) -or $cmdLine.Contains("jarvisprotocol.py") -or $cmdLine.Contains("baileysserver")) {
+            if ($cmdLine.Contains($targetWithSlash) -or $cmdLine.Contains("jarvisprotocol.py") -or $cmdLine.Contains("baileysserver") -or $cmdLine.Contains("core.ui.agentpanel") -or $cmdLine.Contains("sttpopup")) {
                 return $true
             }
         }
@@ -443,6 +443,13 @@ function Set-EnvValue {
     Write-Utf8NoBom -FilePath $FilePath -Content $content
 }
 
+function Test-IsPlaceholderValue {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $v = $Value.Trim()
+    return ($v -ieq "your_key_here" -or $v -ieq "your_key" -or $v -imatch "^your_[a-z0-9_]+_here$")
+}
+
 function Clear-EnvValue {
     param([string]$FilePath, [string]$Key, [switch]$OnlyIfPlaceholder)
     if (-not (Test-Path $FilePath)) { return }
@@ -452,7 +459,7 @@ function Clear-EnvValue {
     $m = [regex]::Match($content, $pattern)
     if (-not $m.Success) { return }
     $current = $m.Groups[1].Value.Trim()
-    if ($OnlyIfPlaceholder -and $current -ne "your_key_here" -and $current -ne "your_key") { return }
+    if ($OnlyIfPlaceholder -and -not (Test-IsPlaceholderValue $current)) { return }
     $content = [regex]::Replace($content, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) "$Key=" })
     Write-Utf8NoBom -FilePath $FilePath -Content $content
 }
@@ -469,7 +476,7 @@ function Get-EnvVal {
 function Get-EffectiveDefault {
     param([string]$Content, [string]$Key, [string]$FallbackDefault)
     $existing = Get-EnvVal -Content $Content -Key $Key
-    if (-not [string]::IsNullOrWhiteSpace($existing) -and $existing -ne "your_key_here" -and $existing -ne "your_key") {
+    if (-not [string]::IsNullOrWhiteSpace($existing) -and -not (Test-IsPlaceholderValue $existing)) {
         return $existing
     }
     return $FallbackDefault
@@ -1032,19 +1039,38 @@ function Install-Jarvis {
                 }
 
                 Write-Host ""
-                Write-Host "--- Voice STT (optional) ---" -ForegroundColor Cyan
-                if ((Read-YesNo "Configure Deepgram (STT)?" "N") -eq "Y") {
-                    $dg = Read-EnvInput "Deepgram API Key" "" $true
+                Write-Host "--- Voice STT (optional: Groq Whisper primary, Deepgram fallback) ---" -ForegroundColor Cyan
+                if ((Read-YesNo "Configure Voice STT (Groq Whisper / Deepgram)?" "Y") -eq "Y") {
+                    $groqSttKey = $null
+                    $fbIsGroq = (-not [string]::IsNullOrWhiteSpace($fbKey)) -and (($fbEndpoint -match "api\.groq\.com") -or ($fbKey -like "gsk_*"))
+                    if ($fbIsGroq -and (Read-YesNo "Reuse Fast Brain Groq API Key for Groq Whisper STT?" "Y") -eq "Y") {
+                        $groqSttKey = $fbKey
+                    } else {
+                        $groqSttKey = Read-EnvInput "Groq API Key (for Whisper Turbo STT)" "" $true
+                    }
+                    $resGroqStt = Save-OrPreserveEnvKey -FilePath $envFile -Key "GROQ_API_KEY" -NewValue $groqSttKey
+                    if ($resGroqStt.Configured) { $configuredCount++ }
+
+                    $dg = Read-EnvInput "Deepgram API Key (optional fallback)" "" $true
                     $resDg = Save-OrPreserveEnvKey -FilePath $envFile -Key "DEEPGRAM_API_KEY" -NewValue $dg
                     if ($resDg.Configured) { $configuredCount++ }
+
+                    $defSttProv = Get-EffectiveDefault $existingRaw "STT_PROVIDER" "auto"
+                    $sttProv = Read-EnvInput "STT Provider (auto/groq/deepgram)" $defSttProv
+                    if (-not [string]::IsNullOrWhiteSpace($sttProv)) {
+                        $sttNorm = $sttProv.Trim().ToLowerInvariant()
+                        if ($sttNorm -notin @("auto", "groq", "deepgram")) { $sttNorm = "auto" }
+                        Set-EnvValue -FilePath $envFile -Key "STT_PROVIDER" -Value $sttNorm
+                    }
                 } else {
+                    Clear-EnvValue -FilePath $envFile -Key "GROQ_API_KEY" -OnlyIfPlaceholder
                     Clear-EnvValue -FilePath $envFile -Key "DEEPGRAM_API_KEY" -OnlyIfPlaceholder
-                    Write-Warn "Deepgram skipped."
-                    $skippedGroups += "Deepgram"
+                    Write-Warn "Voice STT skipped."
+                    $skippedGroups += "Voice STT"
                 }
 
                 Write-Host ""
-                Write-Host "--- Custom TTS (optional; N uses Edge TTS fallback) ---" -ForegroundColor Cyan
+                Write-Host "--- Custom TTS (optional; N uses Edge/Google TTS fallback) ---" -ForegroundColor Cyan
                 if ((Read-YesNo "Configure custom TTS?" "N") -eq "Y") {
                     $ttsKey = Read-EnvInput "TTS API Key" "" $true
                     $ttsEndpoint = Read-EnvInput "TTS Endpoint" "" $true
@@ -1054,7 +1080,7 @@ function Install-Jarvis {
                 } else {
                     Clear-EnvValue -FilePath $envFile -Key "TTS_API_KEY" -OnlyIfPlaceholder
                     Clear-EnvValue -FilePath $envFile -Key "TTS_ENDPOINT" -OnlyIfPlaceholder
-                    Write-Warn "Custom TTS skipped (Edge TTS fallback will be used)."
+                    Write-Warn "Custom TTS skipped (Edge/Google TTS fallback will be used)."
                     $skippedGroups += "TTS"
                 }
 
