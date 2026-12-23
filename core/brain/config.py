@@ -182,3 +182,5 @@ __all__ = [
     "GUI_VISION_MODE",
     "CONFIG", "validate_config",
 ]
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").strip().lower()
