@@ -1,10 +1,19 @@
+import ctypes
+import json
 import math
 import os
+import platform
 import re
-import json
+import sys
 import time
+from ctypes import wintypes
 
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window=false;qt.text.font.db=false;default.warning=false"
+
+_POPUP_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_POPUP_DIR)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from PyQt5.QtCore import (
     Qt, QTimer, QPropertyAnimation, QPoint, QPointF,
@@ -17,85 +26,49 @@ from PyQt5.QtWidgets import (
     QHBoxLayout, QApplication, QSizePolicy, QTextEdit
 )
 from PyQt5.QtGui import (
-    QFont, QColor, QFontDatabase, QPainter, QPainterPath,
+    QFont, QColor, QPainter, QPainterPath,
     QLinearGradient, QRadialGradient, QPen, QPixmap,
-    QTextCursor, QTextCharFormat, QDesktopServices, QRegion
+    QTextCursor, QTextCharFormat, QDesktopServices
 )
 from PyQt5.QtSvg import QSvgRenderer
 
-from AsyncBrowser import AsyncTextBrowser
-from TextParser import ParserWorker
+try:
+    from .AsyncBrowser import AsyncTextBrowser
+    from .TextParser import ParserWorker
+except ImportError:
+    from AsyncBrowser import AsyncTextBrowser
+    from TextParser import ParserWorker
+
+from core.ui.AgentPanel.core.Theme import get_tri_colors
+from core.ui.AgentPanel.core.FontRegistry import (
+    install_substitutions, get_ui_font, get_hindi_font, get_code_font
+)
+from core.ui.AgentPanel.widgets.IslandContainer import IslandContainer
+from core.ui.AgentPanel.widgets.StatusOrb import StatusOrb
+
+try:
+    from core.ui.sound_fx import play_ui_sfx
+except Exception:
+    def play_ui_sfx(cue: str) -> None:
+        pass
+
 
 TYPING_STATUS_FILE = "Data/typing_status.json"
 TTS_STATUS_FILE = "Data/tts_status.json"
 TTS_COMMAND_FILE = "Data/tts_command.json"
 TTS_WORD_SYNC_FILE = "Data/tts_word_sync.json"
 
-_TRI_PALETTES = {
-    "typing": ((168, 120, 255), (99, 102, 241), (56, 189, 248)),
-    "speaking": ((56, 218, 255), (59, 130, 246), (168, 85, 247)),
-    "completed": ((0, 224, 255), (26, 128, 255), (152, 92, 246)),
-    "idle": ((0, 224, 255), (26, 128, 255), (152, 92, 246)),
-}
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_NOACTIVATE = 0x08000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_HWND_TOPMOST = -1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
 
-_JARVIS_IDLE_PATHS_RAW = (
-    "M168 24 L348 14 Q298 44 252 60 L204 92 L168 24 Z",
-    "M348 14 C338 72 338 176 340 272 L298 232 L298 136 L260 186 L260 92 L302 58 C314 38 330 24 348 14 Z",
-    "M172 110 C84 94 12 152 12 232 C12 310 70 350 132 346 C76 330 38 286 38 230 C38 164 98 118 172 110 Z",
-    "M128 326 C74 322 46 280 46 230 C46 156 98 112 156 114 C194 115 224 138 258 172 L352 266 C392 306 434 300 456 266 C446 314 402 344 352 328 C316 316 288 288 216 214 C188 186 168 164 146 160 C104 154 78 188 78 230 C78 274 100 308 128 326 Z",
-    "M346 114 C420 94 500 150 500 228 C500 302 448 354 386 348 C442 336 476 292 476 228 C476 164 412 122 346 138 L346 168 C402 152 450 184 450 236 C450 290 416 326 370 332 C410 318 432 284 432 236 C432 192 396 170 346 184 Z",
-    "M228 234 L256 262 L176 346 C176 392 204 414 234 408 C256 404 260 378 260 342 L260 276 L300 314 L336 342 C332 422 282 478 216 478 C154 478 110 426 108 352 Z",
-)
-
-_SVG_TOKEN_RE = re.compile(r"[MLQCZmlqcz]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
-_IDLE_QPATHS = None
-
-
-def _parse_svg_path(d: str) -> QPainterPath:
-    tokens = _SVG_TOKEN_RE.findall(d)
-    path = QPainterPath()
-    path.setFillRule(Qt.OddEvenFill)
-    cmd = ""
-    i = 0
-    n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if tok.isalpha():
-            cmd = tok
-            i += 1
-            if cmd in ("Z", "z"):
-                path.closeSubpath()
-            continue
-        if cmd == "M":
-            x, y = float(tokens[i]), float(tokens[i + 1])
-            path.moveTo(x, y)
-            cmd = "L"
-            i += 2
-        elif cmd == "L":
-            x, y = float(tokens[i]), float(tokens[i + 1])
-            path.lineTo(x, y)
-            i += 2
-        elif cmd == "Q":
-            cx, cy = float(tokens[i]), float(tokens[i + 1])
-            x, y = float(tokens[i + 2]), float(tokens[i + 3])
-            path.quadTo(cx, cy, x, y)
-            i += 4
-        elif cmd == "C":
-            c1x, c1y = float(tokens[i]), float(tokens[i + 1])
-            c2x, c2y = float(tokens[i + 2]), float(tokens[i + 3])
-            x, y = float(tokens[i + 4]), float(tokens[i + 5])
-            path.cubicTo(c1x, c1y, c2x, c2y, x, y)
-            i += 6
-        else:
-            i += 1
-    return path
-
-
-def _get_idle_qpaths():
-    global _IDLE_QPATHS
-    if _IDLE_QPATHS is None:
-        _IDLE_QPATHS = tuple(_parse_svg_path(d) for d in _JARVIS_IDLE_PATHS_RAW)
-    return _IDLE_QPATHS
+_RICH_CONTENT_RE = re.compile(r"```|!\[|\bhttps?://|^\s*\|.+\|\s*$", re.MULTILINE)
 
 
 def _popup_qt_message_handler(mode, context, message):
@@ -113,26 +86,38 @@ def _popup_qt_message_handler(mode, context, message):
 qInstallMessageHandler(_popup_qt_message_handler)
 
 
+def _spring_step(val: float, vel: float, target: float, stiffness: float, damping: float, dt: float):
+    steps = 2 if dt > 0.018 else 1
+    sub_dt = dt / float(steps)
+    for _ in range(steps):
+        force = (target - val) * stiffness
+        vel = (vel + force * sub_dt) * max(0.0, 1.0 - damping * sub_dt)
+        val += vel * sub_dt
+    if abs(target - val) < 0.25 and abs(vel) < 0.25:
+        return target, 0.0
+    return val, vel
+
+
 _SVG_SPEAKER = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+    '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 24 24">'
     '<path fill="#ffffff" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>'
     '</svg>'
 )
 
 _SVG_MUTE = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+    '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 24 24">'
     '<path fill="#ffffff" d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>'
     '</svg>'
 )
 
 _SVG_COPY = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+    '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 24 24">'
     '<path fill="#ffffff" d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/>'
     '</svg>'
 )
 
 _SVG_CHECK = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+    '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 24 24">'
     '<path fill="#ffffff" d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>'
     '</svg>'
 )
@@ -212,172 +197,6 @@ class _GlowingDot(QWidget):
         painter.end()
 
 
-class StatusOrb(QWidget):
-    _ORB_SIZE = 34
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(self._ORB_SIZE, self._ORB_SIZE)
-        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
-        self.mode = "typing"
-        self._scale = 1.0
-        self._anim_phase = 0.0
-        self._sheen_phase = 0.0
-        self._sheen_x = -560.0
-        self._sheen_op = 0.38
-        self._last_time = time.perf_counter()
-        self._buf = None
-        self._buf_key = None
-        _get_idle_qpaths()
-
-    def set_state(self, tri_colors, mode):
-        now = time.perf_counter()
-        dt = min(0.06, max(0.001, now - self._last_time))
-        self._last_time = now
-
-        if tri_colors is not None and len(tri_colors) == 3:
-            self.tri_colors = tuple(
-                tuple(max(0, min(255, int(round(c)))) for c in col)
-                for col in tri_colors
-            )
-        self.mode = mode
-
-        if mode == "typing":
-            motion_speed = 1.42
-            sheen_speed = 0.44
-            sheen_peak = 0.52
-        elif mode == "speaking":
-            motion_speed = 1.24
-            sheen_speed = 0.36
-            sheen_peak = 0.44
-        else:
-            motion_speed = 0.96
-            sheen_speed = 0.22
-            sheen_peak = 0.34
-
-        self._anim_phase = (self._anim_phase + dt * motion_speed) % (math.pi * 40.0)
-        self._sheen_phase = (self._sheen_phase + sheen_speed * dt) % 1.50
-        sheen_progress = min(1.0, self._sheen_phase / 0.85)
-        self._sheen_x = -560.0 + sheen_progress * 1240.0
-        self._sheen_op = sheen_peak if self._sheen_phase < 0.85 else 0.0
-        self.update()
-
-    @pyqtProperty(float)
-    def orbScale(self):
-        return self._scale
-
-    @orbScale.setter
-    def orbScale(self, val):
-        self._scale = val
-        self.update()
-
-    def _ensure_buffer(self, dpr: float):
-        w = self.width()
-        h = self.height()
-        key = (w, h, dpr)
-        if self._buf is None or self._buf_key != key:
-            px_w = max(1, int(round(w * dpr)))
-            px_h = max(1, int(round(h * dpr)))
-            buf = QPixmap(px_w, px_h)
-            buf.setDevicePixelRatio(dpr)
-            self._buf = buf
-            self._buf_key = key
-        self._buf.fill(Qt.transparent)
-        return self._buf
-
-    def paintEvent(self, event):
-        if self._scale <= 0.005:
-            return
-        w = self.width()
-        h = self.height()
-        if w <= 2 or h <= 2:
-            return
-
-        dpr = self.devicePixelRatioF()
-        buf = self._ensure_buffer(dpr)
-        bp = QPainter(buf)
-        bp.setRenderHint(QPainter.Antialiasing, True)
-
-        scale_f = (min(w, h) * 0.94) / 512.0
-        pad_x = (w - 512.0 * scale_f) * 0.5
-        pad_y = (h - 512.0 * scale_f) * 0.5
-        bp.translate(pad_x, pad_y)
-        bp.scale(scale_f, scale_f)
-
-        c0, c1, c2 = self.tri_colors
-        q0 = QColor(c0[0], c0[1], c0[2])
-        q1 = QColor(c1[0], c1[1], c1[2])
-        q2 = QColor(c2[0], c2[1], c2[2])
-
-        g1 = QLinearGradient(16.0, 16.0, 496.0, 496.0)
-        g1.setColorAt(0.0, q0)
-        g1.setColorAt(0.52, q1)
-        g1.setColorAt(1.0, q2)
-
-        g2 = QLinearGradient(496.0, 16.0, 16.0, 496.0)
-        g2.setColorAt(0.0, q2)
-        g2.setColorAt(0.52, q1)
-        g2.setColorAt(1.0, q0)
-
-        p = self._anim_phase
-        dy = math.sin(p * 1.4) * 5.0
-        wv = math.sin(p * 1.65)
-        cv = (1.0 - math.cos(p * 1.65)) * 0.5
-
-        transforms = (
-            (256.0, 52.0, 1.0, 1.0, wv * 1.8, dy - cv * 2.2),
-            (304.0, 144.0, 1.0, 1.0, cv * 1.5, dy),
-            (92.0, 228.0, 1.0 + 0.018 * wv, 1.0 + 0.018 * wv, -wv * 2.6, dy),
-            (256.0, 228.0, 1.0 + 0.014 * cv, 1.0 + 0.014 * cv, 0.0, dy),
-            (420.0, 228.0, 1.0 - 0.018 * wv, 1.0 - 0.018 * wv, wv * 2.6, dy),
-            (222.0, 356.0, 1.0, 1.0, 0.0, dy + math.sin(p * 1.4 + 0.55) * 2.2),
-        )
-
-        stroke_pen = QPen(QColor(8, 10, 18, 105), 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        bp.setPen(stroke_pen)
-
-        paths = _get_idle_qpaths()
-        for idx, path in enumerate(paths):
-            cx, cy, sx, sy, tx, ty = transforms[idx]
-            bp.save()
-            bp.translate(cx + tx, cy + ty)
-            if abs(sx - 1.0) > 1e-5 or abs(sy - 1.0) > 1e-5:
-                bp.scale(sx, sy)
-            bp.translate(-cx, -cy)
-            bp.setBrush(g1 if idx % 2 == 0 else g2)
-            bp.drawPath(path)
-            bp.restore()
-
-        if self._sheen_op > 0.001:
-            bp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
-            bp.setPen(Qt.NoPen)
-            bp.save()
-            bp.translate(self._sheen_x, 0.0)
-            bp.translate(256.0, 256.0)
-            bp.rotate(28.0)
-            bp.translate(-256.0, -256.0)
-            sheen_grad = QLinearGradient(-160.0, 0.0, 10.0, 0.0)
-            peak_a = max(0, min(255, int(round(255.0 * 0.72 * self._sheen_op))))
-            sheen_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-            sheen_grad.setColorAt(0.5, QColor(255, 255, 255, peak_a))
-            sheen_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-            bp.setBrush(sheen_grad)
-            bp.drawRect(QRectF(-160.0, -90.0, 170.0, 700.0))
-            bp.restore()
-
-        bp.end()
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        if abs(self._scale - 1.0) > 0.001:
-            cx, cy = w * 0.5, h * 0.5
-            painter.translate(cx, cy)
-            painter.scale(self._scale, self._scale)
-            painter.translate(-cx, -cy)
-        painter.drawPixmap(0, 0, buf)
-        painter.end()
-
-
 class AnimatedSeparator(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -394,11 +213,11 @@ class AnimatedSeparator(QWidget):
                 for col in tri_colors
             )
 
-    def tick(self, active=False):
-        speed = 0.016 if active else 0.006
-        self.phase = (self.phase + speed) % 1.0
+    def tick(self, dt: float, active: bool = False):
+        speed = 0.55 if active else 0.22
+        self.phase = (self.phase + dt * speed) % 1.0
         if self.intensity > 0.005:
-            self.intensity *= 0.93
+            self.intensity *= max(0.0, 1.0 - dt * 4.2)
         else:
             self.intensity = 0.0
         self.update()
@@ -411,7 +230,7 @@ class AnimatedSeparator(QWidget):
         w = float(self.width())
         if w <= 4.0:
             return
-        c0, c1, c2 = self.tri_colors
+        c0, _, c2 = self.tri_colors
         painter = QPainter(self)
         painter.setPen(Qt.NoPen)
 
@@ -463,298 +282,6 @@ class _SubtleDivider(QWidget):
         painter.end()
 
 
-class IslandContainer(QFrame):
-    _PAD_L = 20.0
-    _PAD_T = 14.0
-    _PAD_R = 20.0
-    _PAD_B = 22.0
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.tri_colors = ((0, 224, 255), (26, 128, 255), (152, 92, 246))
-        self.phase = 0.0
-        self.border_energy = 1.0
-        self.dismiss_progress = 0.0
-        self.breathe = 0.0
-        self.completion_wave = -1.0
-        self.corner_radius = 24.0
-
-        self._static_pixmap = None
-        self._static_size = None
-        self._static_bucket = None
-        self._static_dpr = 1.0
-        self._is_resizing = False
-
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setMinimumSize(0, 0)
-
-    def minimumSizeHint(self):
-        return QSize(0, 0)
-
-    def set_resizing(self, active: bool):
-        active = bool(active)
-        if self._is_resizing != active:
-            self._is_resizing = active
-            if not active:
-                self._static_pixmap = None
-                self.update()
-
-    def _tri_bucket(self, tri_colors=None):
-        src = tri_colors if tri_colors is not None else self.tri_colors
-        return tuple(
-            tuple((int(c) // 16) * 16 for c in col)
-            for col in src
-        )
-
-    def _dynamic_region(self):
-        w, h = self.width(), self.height()
-        if w <= 120 or h <= 120:
-            return QRegion(self.rect())
-        pl, pt, pr, pb = int(self._PAD_L), int(self._PAD_T), int(self._PAD_R), int(self._PAD_B)
-        inner_exclude = QRect(pl + 26, pt + 26, max(1, w - pl - pr - 52), max(1, h - pt - pb - 52))
-        region = QRegion(self.rect()) - QRegion(inner_exclude)
-        region += QRect(pl, pt, min(230, w - pl - pr), min(185, h - pt - pb))
-        return region
-
-    def update_visuals(
-        self,
-        tri_colors,
-        phase,
-        border_energy=1.0,
-        dismiss_progress=0.0,
-        breathe=0.0,
-        completion_wave=-1.0,
-    ):
-        if tri_colors is not None and len(tri_colors) == 3:
-            new_tri = tuple(
-                tuple(max(0, min(255, int(round(c)))) for c in col)
-                for col in tri_colors
-            )
-        else:
-            new_tri = self.tri_colors
-
-        bucket_changed = self._tri_bucket(new_tri) != self._static_bucket
-        self.tri_colors = new_tri
-        self.phase = phase
-        self.border_energy = max(0.0, min(1.0, float(border_energy)))
-        self.dismiss_progress = max(0.0, min(1.0, float(dismiss_progress)))
-        self.breathe = breathe
-        self.completion_wave = completion_wave
-
-        if bucket_changed or self._static_size != self.size() or self._is_resizing:
-            self.update()
-        else:
-            self.update(self._dynamic_region())
-
-    def _draw_static_layers(self, painter, size, bucket):
-        rect = QRectF(0.0, 0.0, float(size.width()), float(size.height()))
-        island_rect = rect.adjusted(self._PAD_L, self._PAD_T, -self._PAD_R, -self._PAD_B)
-        radius = self.corner_radius
-        c0, c1, c2 = bucket
-
-        painter.setPen(Qt.NoPen)
-        shadow_layers = (
-            (-11.0, -5.0, 11.0, 14.0, 32.0, 5),
-            (-8.0, -3.5, 8.0, 11.0, 30.0, 9),
-            (-5.5, -2.0, 5.5, 8.0, 28.0, 14),
-            (-3.0, -1.0, 3.0, 5.0, 26.0, 21),
-            (-1.0, 0.0, 1.0, 2.5, 24.8, 30),
-        )
-        for dl, dt, dr, db, s_rad, alpha in shadow_layers:
-            s_rect = island_rect.adjusted(dl, dt, dr, db)
-            painter.setBrush(QColor(0, 0, 0, alpha))
-            painter.drawRoundedRect(s_rect, s_rad, s_rad)
-
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(island_rect, radius, radius)
-
-        painter.save()
-        painter.setClipPath(clip_path)
-
-        bg_grad = QLinearGradient(island_rect.topLeft(), island_rect.bottomLeft())
-        bg_grad.setColorAt(0.0, QColor(20, 23, 33, 248))
-        bg_grad.setColorAt(0.16, QColor(12, 14, 21, 252))
-        bg_grad.setColorAt(0.76, QColor(11, 13, 19, 254))
-        bg_grad.setColorAt(1.0, QColor(10, 12, 18, 255))
-        painter.setBrush(bg_grad)
-        painter.drawRect(island_rect)
-
-        header_h = min(62.0, island_rect.height())
-        header_band = QRectF(island_rect.left(), island_rect.top(), island_rect.width(), header_h)
-        header_sheen = QLinearGradient(header_band.topLeft(), header_band.bottomLeft())
-        header_sheen.setColorAt(0.0, QColor(255, 255, 255, 13))
-        header_sheen.setColorAt(0.55, QColor(255, 255, 255, 3))
-        header_sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setBrush(header_sheen)
-        painter.drawRect(header_band)
-
-        orb_center = QPointF(island_rect.left() + 43.0, island_rect.top() + 32.0)
-        orb_halo = QRadialGradient(orb_center, min(220.0, max(140.0, island_rect.width() * 0.34)))
-        orb_halo.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 32))
-        orb_halo.setColorAt(0.38, QColor(c1[0], c1[1], c1[2], 13))
-        orb_halo.setColorAt(0.76, QColor(c2[0], c2[1], c2[2], 3))
-        orb_halo.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-        painter.setBrush(orb_halo)
-        painter.drawRect(island_rect)
-
-        top_right_bloom = QRadialGradient(
-            QPointF(island_rect.right() - 60.0, island_rect.top() + 24.0),
-            min(180.0, island_rect.width() * 0.28),
-        )
-        top_right_bloom.setColorAt(0.0, QColor(c2[0], c2[1], c2[2], 12))
-        top_right_bloom.setColorAt(0.60, QColor(c1[0], c1[1], c1[2], 4))
-        top_right_bloom.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-        painter.setBrush(top_right_bloom)
-        painter.drawRect(island_rect)
-
-        shine_rect = QRectF(
-            island_rect.left() + 22.0,
-            island_rect.top() + 0.9,
-            max(0.0, island_rect.width() - 44.0),
-            1.0,
-        )
-        shine_grad = QLinearGradient(shine_rect.topLeft(), shine_rect.topRight())
-        shine_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        shine_grad.setColorAt(0.14, QColor(c0[0], c0[1], c0[2], 78))
-        shine_grad.setColorAt(0.48, QColor(255, 255, 255, 76))
-        shine_grad.setColorAt(0.86, QColor(c2[0], c2[1], c2[2], 44))
-        shine_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setBrush(shine_grad)
-        painter.drawRect(shine_rect)
-
-        painter.restore()
-
-    def _ensure_static(self):
-        current_size = self.size()
-        if current_size.width() <= 0 or current_size.height() <= 0:
-            return False
-        current_bucket = self._tri_bucket()
-        dpr = self.devicePixelRatioF()
-        if (
-            self._static_pixmap is not None
-            and self._static_size == current_size
-            and self._static_bucket == current_bucket
-            and self._static_dpr == dpr
-        ):
-            return True
-        px_w = max(1, int(round(current_size.width() * dpr)))
-        px_h = max(1, int(round(current_size.height() * dpr)))
-        pixmap = QPixmap(px_w, px_h)
-        pixmap.setDevicePixelRatio(dpr)
-        pixmap.fill(Qt.transparent)
-        p = QPainter(pixmap)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        self._draw_static_layers(p, current_size, current_bucket)
-        p.end()
-        self._static_pixmap = pixmap
-        self._static_size = current_size
-        self._static_bucket = current_bucket
-        self._static_dpr = dpr
-        return True
-
-    def paintEvent(self, event):
-        current_size = self.size()
-        if current_size.width() <= 0 or current_size.height() <= 0:
-            return
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setClipRegion(event.region())
-
-        if self._is_resizing:
-            self._draw_static_layers(painter, current_size, self._tri_bucket())
-        else:
-            if not self._ensure_static():
-                painter.end()
-                return
-            painter.drawPixmap(0, 0, self._static_pixmap)
-
-        rect = QRectF(self.rect())
-        island_rect = rect.adjusted(self._PAD_L, self._PAD_T, -self._PAD_R, -self._PAD_B)
-        radius = self.corner_radius
-        c0, c1, c2 = self.tri_colors
-        energy = self.border_energy
-
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(island_rect, radius, radius)
-        painter.save()
-        painter.setClipPath(clip_path, Qt.IntersectClip)
-        painter.setPen(Qt.NoPen)
-
-        orb_center = QPointF(island_rect.left() + 43.0, island_rect.top() + 32.0)
-        orb_pulse = QRadialGradient(orb_center, 105.0)
-        orb_pulse.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], int(14 + 14 * self.breathe + 8 * energy)))
-        orb_pulse.setColorAt(0.48, QColor(c1[0], c1[1], c1[2], int(5 + 5 * self.breathe)))
-        orb_pulse.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-        painter.setBrush(orb_pulse)
-        painter.drawRect(QRectF(island_rect.left(), island_rect.top(), 220.0, 175.0))
-
-        if 0.0 <= self.completion_wave < 1.0:
-            cw = self.completion_wave
-            cw_ease = cw * cw * (3.0 - 2.0 * cw)
-            cw_env = math.sin(cw * math.pi)
-            band_w = island_rect.width() * 0.36
-            band_x = island_rect.left() - band_w + cw_ease * (island_rect.width() + band_w * 2.0)
-            top_wave = QLinearGradient(band_x, island_rect.top(), band_x + band_w, island_rect.top())
-            top_wave.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 0))
-            top_wave.setColorAt(0.5, QColor(255, 255, 255, int(165 * cw_env)))
-            top_wave.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 0))
-            painter.setBrush(top_wave)
-            painter.drawRect(QRectF(island_rect.left() + 16.0, island_rect.top() + 0.8, island_rect.width() - 32.0, 1.8))
-
-        if self.dismiss_progress > 0.01:
-            rem = 1.0 - self.dismiss_progress
-            bar_max_w = island_rect.width() - 64.0
-            bar_w = max(0.0, bar_max_w * rem)
-            bar_h = 2.0
-            center_x = island_rect.center().x()
-            bar_rect = QRectF(center_x - bar_w * 0.5, island_rect.bottom() - 3.6, bar_w, bar_h)
-
-            bar_grad = QLinearGradient(bar_rect.topLeft(), bar_rect.topRight())
-            bar_grad.setColorAt(0.0, QColor(c0[0], c0[1], c0[2], 95))
-            bar_grad.setColorAt(0.5, QColor(c1[0], c1[1], c1[2], 185))
-            bar_grad.setColorAt(1.0, QColor(c2[0], c2[1], c2[2], 210))
-            painter.setBrush(bar_grad)
-            painter.drawRoundedRect(bar_rect, 1.0, 1.0)
-
-            head_glow = QRadialGradient(QPointF(bar_rect.right(), bar_rect.center().y()), 5.5)
-            head_glow.setColorAt(0.0, QColor(255, 255, 255, 210))
-            head_glow.setColorAt(0.5, QColor(c0[0], c0[1], c0[2], 115))
-            head_glow.setColorAt(1.0, QColor(c0[0], c0[1], c0[2], 0))
-            painter.setBrush(head_glow)
-            painter.drawEllipse(QPointF(bar_rect.right(), bar_rect.center().y()), 5.5, 5.5)
-
-        painter.restore()
-
-        cx = island_rect.center().x()
-        cy = island_rect.center().y()
-        span = max(island_rect.width(), island_rect.height()) * 0.65
-        dx = math.cos(self.phase) * span
-        dy = math.sin(self.phase) * span
-
-        border_grad = QLinearGradient(QPointF(cx - dx, cy - dy), QPointF(cx + dx, cy + dy))
-        border_grad.setColorAt(0.0, QColor(255, 255, 255, int(62 + 32 * energy)))
-        border_grad.setColorAt(0.22, QColor(c0[0], c0[1], c0[2], int(68 + 56 * energy)))
-        border_grad.setColorAt(0.52, QColor(255, 255, 255, 24))
-        border_grad.setColorAt(0.78, QColor(c2[0], c2[1], c2[2], int(54 + 44 * energy)))
-        border_grad.setColorAt(1.0, QColor(255, 255, 255, 32))
-
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(border_grad, 1.05))
-        painter.drawRoundedRect(
-            island_rect.adjusted(0.55, 0.55, -0.55, -0.55), radius, radius
-        )
-
-        inner_rect = island_rect.adjusted(1.55, 1.55, -1.55, -1.55)
-        bevel_grad = QLinearGradient(inner_rect.topLeft(), inner_rect.bottomLeft())
-        bevel_grad.setColorAt(0.0, QColor(255, 255, 255, 22))
-        bevel_grad.setColorAt(0.30, QColor(255, 255, 255, 6))
-        bevel_grad.setColorAt(1.0, QColor(0, 0, 0, 26))
-        painter.setPen(QPen(bevel_grad, 0.75))
-        painter.drawRoundedRect(inner_rect, radius - 1.55, radius - 1.55)
-        painter.end()
-
-
 class PremiumCopyButton(QPushButton):
     def __init__(self, font_family="Segoe UI", parent=None):
         super().__init__(parent)
@@ -773,6 +300,7 @@ class PremiumCopyButton(QPushButton):
         self._icon_check = _render_svg_icon(_SVG_CHECK, self._icon_size, QColor(110, 245, 155))
 
         self.hover_timer = QTimer(self)
+        self.hover_timer.setTimerType(Qt.PreciseTimer)
         self.hover_timer.setInterval(16)
         self.hover_timer.timeout.connect(self.animate_hover)
 
@@ -800,11 +328,12 @@ class PremiumCopyButton(QPushButton):
         self.copied_state = True
         self.update()
         self.reset_timer.start(1600)
+        play_ui_sfx("tap")
 
         if self._scale_anim is not None:
             self._scale_anim.stop()
         self._scale_anim = QPropertyAnimation(self, b"visualScale")
-        self._scale_anim.setDuration(300)
+        self._scale_anim.setDuration(280)
         self._scale_anim.setKeyValueAt(0.0, 1.0)
         self._scale_anim.setKeyValueAt(0.28, 0.90)
         self._scale_anim.setKeyValueAt(0.64, 1.05)
@@ -922,6 +451,7 @@ class PremiumCloseButton(QPushButton):
         self._rotation_anim = None
 
         self.hover_timer = QTimer(self)
+        self.hover_timer.setTimerType(Qt.PreciseTimer)
         self.hover_timer.setInterval(16)
         self.hover_timer.timeout.connect(self.animate_hover)
 
@@ -1032,6 +562,7 @@ class PremiumSpeakerButton(QPushButton):
         self._icon_mute = _render_svg_icon(_SVG_MUTE, self._icon_size, QColor(248, 250, 252))
 
         self.hover_timer = QTimer(self)
+        self.hover_timer.setTimerType(Qt.PreciseTimer)
         self.hover_timer.setInterval(16)
         self.hover_timer.timeout.connect(self.animate_hover)
 
@@ -1172,6 +703,7 @@ class ImagePreviewOverlay(QWidget):
         self.anim_progress = 0.0
         self.anim_target = 0.0
         self.anim_timer = QTimer(self)
+        self.anim_timer.setTimerType(Qt.PreciseTimer)
         self.anim_timer.setInterval(16)
         self.anim_timer.timeout.connect(self._tick_anim)
         self.setMouseTracking(True)
@@ -1360,27 +892,39 @@ class ImagePreviewOverlay(QWidget):
 
 
 class TypingPopup(QWidget):
-    def __init__(self, fallback_text="", max_width=760):
+    def __init__(self, fallback_text="", max_width=720, embedded=False):
         super().__init__()
         qInstallMessageHandler(_popup_qt_message_handler)
 
+        self.embedded = bool(embedded)
+        self._cleaned = False
+        self._win32_applied_hwnd = 0
+
         self.max_width = max_width
-        self.chrome_height = 186
-        self.padding_h = 176
+        self.chrome_height = 176
+        self.padding_h = 196
+        self.max_allowed_height = 820
+
+        self.target_width = 580
+        self.current_width = 580.0
+        self._width_velocity = 0.0
         self.target_height = self.padding_h
         self.current_height = float(self.padding_h)
         self._height_velocity = 0.0
-        self.max_allowed_height = 820
+        self._anchor_center_x = None
+        self._anchor_top_y = None
+        self._last_layout_w = -1
 
         self.glow_phase = 0.0
+        self._beam_phase = 0.0
         self.border_energy = 1.0
-        init_tri = _TRI_PALETTES["typing"]
+        init_tri = get_tri_colors("typing")
         self.current_tri = [[float(c) for c in col] for col in init_tri]
         self.target_tri = [list(col) for col in init_tri]
         self.current_rgb = [float(c) for c in init_tri[0]]
         self.target_rgb = list(init_tri[0])
         self._last_visual_mode = None
-        self._visual_tick = 0
+        self._last_tick = time.perf_counter()
 
         self._last_mtime = 0.0
         self._poll_tick_counter = 0
@@ -1391,43 +935,18 @@ class TypingPopup(QWidget):
         self._completion_wave = -1.0
         self._prev_status = ""
 
-        self.master_timer = QTimer(self)
-        self.master_timer.timeout.connect(self.master_tick)
-
-        self.parse_debounce_timer = QTimer(self)
-        self.parse_debounce_timer.setSingleShot(True)
-        self.parse_debounce_timer.timeout.connect(self._execute_parse)
-
-        self.eng_font_id = QFontDatabase.addApplicationFont("Data/fonts/english.ttf")
-        eng_fams = QFontDatabase.applicationFontFamilies(self.eng_font_id) if self.eng_font_id != -1 else []
-        self.eng_font = eng_fams[0] if eng_fams else "Segoe UI"
-
-        self.hin_font_id = QFontDatabase.addApplicationFont("Data/fonts/devangri.ttf")
-        hin_fams = QFontDatabase.applicationFontFamilies(self.hin_font_id) if self.hin_font_id != -1 else []
-        self.hin_font = hin_fams[0] if hin_fams else "Nirmala UI"
-
-        self.code_font_id = QFontDatabase.addApplicationFont("Data/fonts/code.ttf")
-        code_fams = QFontDatabase.applicationFontFamilies(self.code_font_id) if self.code_font_id != -1 else []
-        self.code_font = code_fams[0] if code_fams else "Consolas"
-
-        fallback_chain = [self.hin_font, "Nirmala UI", "Segoe UI Emoji", "Segoe UI", "Mangal"]
-        try:
-            QFont.insertSubstitutions(self.eng_font, fallback_chain)
-            QFont.insertSubstitutions("MS Shell Dlg 2", fallback_chain)
-            QFont.insertSubstitutions("Sansation", fallback_chain)
-            QFont.insertSubstitutions(
-                self.code_font,
-                [self.hin_font, "Nirmala UI", "Segoe UI Emoji", "Consolas", "Courier New"],
-            )
-        except Exception:
-            pass
+        install_substitutions()
+        self.eng_font = get_ui_font()
+        self.hin_font = get_hindi_font()
+        self.code_font = get_code_font()
 
         self.current_raw_text = ""
         self.clean_copy_text = ""
         self.pending_raw_text = ""
-        self.status = "typing"
-        self.idle_counter = 0
+        self.status = "idle" if self.embedded else "typing"
+        self.idle_elapsed = 0.0
         self.worker = None
+        self._retired_workers = []
         self.is_fading_out = False
         self.anim_group = None
         self.out_anim_group = None
@@ -1444,29 +963,83 @@ class TypingPopup(QWidget):
         self._cached_plain_text = None
         self._word_sync_poll_counter = 0
 
+        self.master_timer = QTimer(self)
+        self.master_timer.setTimerType(Qt.PreciseTimer)
+        self.master_timer.setInterval(16)
+        self.master_timer.timeout.connect(self.master_tick)
+
+        self.parse_debounce_timer = QTimer(self)
+        self.parse_debounce_timer.setSingleShot(True)
+        self.parse_debounce_timer.timeout.connect(self._execute_parse)
+
         self._word_highlight_timer = QTimer(self)
+        self._word_highlight_timer.setTimerType(Qt.PreciseTimer)
         self._word_highlight_timer.setInterval(33)
         self._word_highlight_timer.timeout.connect(self._tick_word_highlight)
 
         self.init_ui()
-        self.start_animations()
 
-        self.file_watcher = QFileSystemWatcher(self)
-        if os.path.exists(TYPING_STATUS_FILE):
-            self.file_watcher.addPath(TYPING_STATUS_FILE)
-        if os.path.exists(TTS_STATUS_FILE):
-            self.file_watcher.addPath(TTS_STATUS_FILE)
-        self.file_watcher.fileChanged.connect(self.on_status_file_changed)
-
-        self.master_timer.start(16)
-        self.check_status_file()
-        self.check_tts_status()
+        if not self.embedded:
+            self.file_watcher = QFileSystemWatcher(self)
+            if os.path.exists(TYPING_STATUS_FILE):
+                self.file_watcher.addPath(TYPING_STATUS_FILE)
+            if os.path.exists(TTS_STATUS_FILE):
+                self.file_watcher.addPath(TTS_STATUS_FILE)
+            self.file_watcher.fileChanged.connect(self.on_status_file_changed)
+            self.start_animations()
+            self._last_tick = time.perf_counter()
+            self.master_timer.start()
+            self.check_status_file()
+            self.check_tts_status()
+        else:
+            self.file_watcher = None
+            self.hide()
 
     def minimumSizeHint(self):
         return QSize(0, 0)
 
     def sizeHint(self):
-        return QSize(self.max_width, int(self.current_height))
+        return QSize(int(round(self.current_width)), int(round(self.current_height)))
+
+    def _apply_win32_flags(self):
+        if platform.system() != "Windows":
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd or hwnd == self._win32_applied_hwnd:
+                return
+            user32 = ctypes.windll.user32
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            h_win = wintypes.HWND(hwnd)
+            ex_style = user32.GetWindowLongW(h_win, _GWL_EXSTYLE)
+            new_style = ex_style | _WS_EX_NOACTIVATE | _WS_EX_LAYERED | _WS_EX_TOOLWINDOW
+            if new_style != ex_style:
+                user32.SetWindowLongW(h_win, _GWL_EXSTYLE, new_style)
+            user32.SetWindowDisplayAffinity(h_win, wintypes.DWORD(_WDA_EXCLUDEFROMCAPTURE))
+            user32.SetWindowPos(
+                h_win,
+                wintypes.HWND(_HWND_TOPMOST),
+                0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+            )
+            self._win32_applied_hwnd = hwnd
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_win32_flags()
 
     def _effective_visual_mode(self):
         if self.status == "typing":
@@ -1479,7 +1052,7 @@ class TypingPopup(QWidget):
         if mode == self._last_visual_mode:
             return
         self._last_visual_mode = mode
-        tri = _TRI_PALETTES.get(mode, _TRI_PALETTES["completed"])
+        tri = get_tri_colors(mode)
         self.target_tri = [list(col) for col in tri]
         self.target_rgb = list(tri[0])
         r, g, b = tri[0]
@@ -1532,13 +1105,21 @@ class TypingPopup(QWidget):
             self.text_browser.viewport().update()
 
     def init_ui(self):
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setWindowTitle("JarvisTypingPopup")
+        self.setObjectName("JarvisTypingPopup")
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus
+        )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setMinimumSize(0, 0)
         self.setStyleSheet("background: transparent; border: none; outline: none;")
 
         self.outer_layout = QVBoxLayout(self)
-        self.outer_layout.setContentsMargins(4, 4, 4, 4)
+        self.outer_layout.setContentsMargins(4, 3, 4, 3)
         self.outer_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
         self.container = IslandContainer(self)
@@ -1546,7 +1127,8 @@ class TypingPopup(QWidget):
         self.container.setMinimumSize(0, 0)
 
         self.wrapper_layout = QVBoxLayout(self.container)
-        self.wrapper_layout.setContentsMargins(20, 14, 20, 22)
+        _ig = IslandContainer.island_grip_margins()
+        self.wrapper_layout.setContentsMargins(_ig[0], _ig[1], _ig[2], _ig[3])
         self.wrapper_layout.setSpacing(0)
         self.wrapper_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
@@ -1557,7 +1139,7 @@ class TypingPopup(QWidget):
         self.wrapper_layout.addWidget(self.inner_island)
 
         self.container_layout = QVBoxLayout(self.inner_island)
-        self.container_layout.setContentsMargins(26, 15, 26, 15)
+        self.container_layout.setContentsMargins(22, 14, 22, 14)
         self.container_layout.setSpacing(10)
         self.container_layout.setSizeConstraint(QVBoxLayout.SetNoConstraint)
 
@@ -1678,17 +1260,58 @@ class TypingPopup(QWidget):
         )
 
         self._apply_mode_chrome("typing")
-
         self.setWindowOpacity(0.0)
         self.setCursor(Qt.ArrowCursor)
+        self._sync_screen_bounds()
+        self.setGeometry(self._compute_rect(self.current_width, self.current_height))
 
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.max_allowed_height = int(screen.height() * 0.82)
-        self.x_pos = (screen.width() - self.max_width) // 2
-        self.start_y = screen.top() + 34
+    def _sync_screen_bounds(self):
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+        else:
+            avail = QRect(0, 0, 1280, 720)
+        self._avail_geom = avail
+        self.max_allowed_height = max(320, int(avail.height() * 0.82))
+        self._rich_width = min(self.max_width, max(440, avail.width() - 32))
+        self.start_y = avail.top() + 14
+        rich_media_w = max(320, min(616, self._rich_width - 96))
+        self.text_browser.set_media_width(rich_media_w, hr_w=max(240, int(self.target_width) - 96))
 
-        self.setFixedWidth(self.max_width)
-        self.setGeometry(self.x_pos, self.start_y, self.max_width, int(self.current_height))
+    def _compute_rect(self, w_f: float, h_f: float) -> QRect:
+        avail = getattr(self, "_avail_geom", QRect(0, 0, 1280, 720))
+        w = max(440, min(int(round(w_f)), avail.width() - 16))
+        h = max(self.padding_h, min(int(round(h_f)), self.max_allowed_height))
+
+        if self.custom_pos is not None:
+            x = self.custom_pos.x()
+            y = self.custom_pos.y()
+        elif self._anchor_center_x is not None and self._anchor_top_y is not None:
+            x = int(round(self._anchor_center_x - w * 0.5))
+            y = int(round(self._anchor_top_y))
+        else:
+            x = avail.x() + (avail.width() - w) // 2
+            y = self.start_y
+
+        x = max(avail.x() + 8, min(avail.x() + avail.width() - w - 8, x))
+        y = max(avail.top() + 4, min(avail.top() + avail.height() - h - 8, y))
+        return QRect(x, y, w, h)
+
+    def _choose_target_width(self, raw_text: str) -> int:
+        self._sync_screen_bounds()
+        rich_w = self._rich_width
+        _, clean = self._extract_emotion_and_clean(raw_text)
+        s = clean.strip()
+        if not s:
+            return min(rich_w, 580)
+        if _RICH_CONTENT_RE.search(s) or self._has_rich_media_or_code:
+            return rich_w
+        line_count = s.count("\n") + 1
+        if len(s) > 250 or line_count >= 5:
+            return rich_w
+        if len(s) > 105 or line_count >= 3:
+            return min(rich_w, 600)
+        return min(rich_w, 540)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1752,7 +1375,6 @@ class TypingPopup(QWidget):
     def _apply_tts_status_data(self, data):
         speaking = bool(data.get("speaking", False))
         text = str(data.get("text", ""))
-
         self.tts_last_text = text
 
         if speaking != self.tts_is_speaking:
@@ -1766,7 +1388,7 @@ class TypingPopup(QWidget):
                 self._word_char_spans = None
                 self._word_sync_sentence_id = -1
                 self._current_highlight_idx = -1
-                if not self._word_highlight_timer.isActive():
+                if self.isVisible() and not self._word_highlight_timer.isActive():
                     self._word_highlight_timer.start()
             elif not speaking and was_speaking:
                 self._word_highlight_timer.stop()
@@ -1954,58 +1576,58 @@ class TypingPopup(QWidget):
             return
         super().keyPressEvent(event)
 
-    def start_animations(self):
+    def start_animations(self, from_handoff: bool = False):
         if self.out_anim_group is not None and self.out_anim_group.state() == QParallelAnimationGroup.Running:
             self.out_anim_group.stop()
 
         self.is_fading_out = False
+        self._sync_screen_bounds()
         if not self.master_timer.isActive():
-            self.master_timer.start(16)
+            self._last_tick = time.perf_counter()
+            self.master_timer.start()
 
-        target_x = self.custom_pos.x() if self.custom_pos is not None else self.x_pos
-        target_y = self.custom_pos.y() if self.custom_pos is not None else self.start_y
+        target_rect = self._compute_rect(self.current_width, self.current_height)
+        start_y_offset = 0 if from_handoff else -14
+        start_pos = QPoint(target_rect.x(), target_rect.y() + start_y_offset)
 
-        self.resize(self.max_width, int(round(self.current_height)))
-        self.move(target_x, target_y - 16)
+        self.setGeometry(QRect(start_pos.x(), start_pos.y(), target_rect.width(), target_rect.height()))
         self.show()
+        self._apply_win32_flags()
         self.raise_()
+        self.status_orb.set_state(self.current_rgb, self.glow_phase, "idle")
+        self.check_tts_status()
 
-        self.status_orb.orbScale = 0.45
+        if self.anim_group is not None and self.anim_group.state() == QParallelAnimationGroup.Running:
+            self.anim_group.stop()
 
         self.anim_group = QParallelAnimationGroup(self)
 
         fade_in = QPropertyAnimation(self, b"windowOpacity")
-        fade_in.setDuration(220)
+        fade_in.setDuration(170 if from_handoff else 210)
         fade_in.setStartValue(self.windowOpacity())
         fade_in.setEndValue(1.0)
         fade_in.setEasingCurve(QEasingCurve.OutCubic)
-
-        slide_down = QPropertyAnimation(self, b"pos")
-        slide_down.setDuration(280)
-        slide_down.setStartValue(QPoint(target_x, target_y - 16))
-        slide_down.setEndValue(QPoint(target_x, target_y))
-        slide_down.setEasingCurve(QEasingCurve.OutQuint)
-
-        scale_orb = QPropertyAnimation(self.status_orb, b"orbScale")
-        scale_orb.setDuration(340)
-        scale_orb.setStartValue(0.45)
-        scale_orb.setEndValue(1.0)
-        scale_orb.setEasingCurve(QEasingCurve.OutBack)
-
         self.anim_group.addAnimation(fade_in)
-        self.anim_group.addAnimation(slide_down)
-        self.anim_group.addAnimation(scale_orb)
+
+        if not from_handoff:
+            slide_down = QPropertyAnimation(self, b"pos")
+            slide_down.setDuration(250)
+            slide_down.setStartValue(start_pos)
+            slide_down.setEndValue(QPoint(target_rect.x(), target_rect.y()))
+            slide_down.setEasingCurve(QEasingCurve.OutQuint)
+            self.anim_group.addAnimation(slide_down)
+
         self.anim_group.start()
 
     def on_status_file_changed(self, path):
         if os.path.basename(path) == os.path.basename(TTS_STATUS_FILE):
             QTimer.singleShot(6, self.check_tts_status)
-            if os.path.exists(TTS_STATUS_FILE) and TTS_STATUS_FILE not in self.file_watcher.files():
+            if self.file_watcher is not None and os.path.exists(TTS_STATUS_FILE) and TTS_STATUS_FILE not in self.file_watcher.files():
                 self.file_watcher.addPath(TTS_STATUS_FILE)
             return
 
         QTimer.singleShot(6, self.check_status_file)
-        if os.path.exists(TYPING_STATUS_FILE) and TYPING_STATUS_FILE not in self.file_watcher.files():
+        if self.file_watcher is not None and os.path.exists(TYPING_STATUS_FILE) and TYPING_STATUS_FILE not in self.file_watcher.files():
             self.file_watcher.addPath(TYPING_STATUS_FILE)
 
     def _extract_emotion_and_clean(self, raw_text):
@@ -2019,21 +1641,71 @@ class TypingPopup(QWidget):
     def check_status_file(self):
         self._read_json_nonblocking(TYPING_STATUS_FILE, self._apply_status_file_data)
 
-    def _apply_status_file_data(self, data):
+    def process_typing_update(self, data: dict, handoff_rect=None):
+        if not isinstance(data, dict):
+            return
+        new_status = str(data.get("status") or "idle").strip().lower()
+        new_text = str(data.get("text") or "")
+        immediate = bool(data.get("immediate", False))
+
+        if new_status in ("idle", "hide"):
+            self.hide_popup(immediate=immediate, stop_tts=False)
+            return
+
+        was_inactive = (not self.isVisible()) or self.is_fading_out or self.windowOpacity() < 0.1
+        from_handoff = False
+        if was_inactive:
+            self._last_rendered_html = ""
+            self.current_raw_text = ""
+            self._has_rich_media_or_code = False
+            self.idle_elapsed = 0.0
+            self.auto_scroll_enabled = True
+            self._sync_screen_bounds()
+            desired_w = self._choose_target_width(new_text)
+            self.target_width = desired_w
+
+            if isinstance(handoff_rect, QRect) and handoff_rect.width() >= 300 and handoff_rect.height() >= 120:
+                from_handoff = True
+                self.custom_pos = None
+                self._anchor_center_x = float(handoff_rect.center().x())
+                self._anchor_top_y = float(handoff_rect.top())
+                self.current_width = float(handoff_rect.width())
+                self.current_height = float(max(self.padding_h, min(handoff_rect.height(), self.max_allowed_height)))
+                self.target_height = int(round(self.current_height))
+            else:
+                self._anchor_center_x = None
+                self._anchor_top_y = None
+                self.current_width = float(desired_w)
+                self.current_height = float(self.padding_h)
+                self.target_height = self.padding_h
+            self._width_velocity = 0.0
+            self._height_velocity = 0.0
+
+        self._apply_status_file_data(
+            {"status": new_status, "text": new_text},
+            from_handoff=from_handoff,
+        )
+
+    def _apply_status_file_data(self, data, from_handoff: bool = False):
         new_text = str(data.get("text", ""))
-        new_status = str(data.get("status", "idle"))
+        new_status = str(data.get("status", "idle")).strip().lower()
+
+        if new_status in ("idle", "hide"):
+            if self.isVisible() and not self.is_fading_out:
+                self.fade_out(stop_tts=False)
+            return
 
         if new_status in ("typing", "completed"):
-            self.idle_counter = 0
+            self.idle_elapsed = 0.0
             if not self.isVisible() or self.is_fading_out or self.windowOpacity() < 0.1:
-                self.start_animations()
+                self.start_animations(from_handoff=from_handoff)
 
         text_changed = new_text != self.current_raw_text
         status_changed = new_status != self.status
 
         if status_changed:
             self.status = new_status
-            self.idle_counter = 0
+            self.idle_elapsed = 0.0
             self._apply_mode_chrome(self._effective_visual_mode())
             if self.status == "completed":
                 self.separator.pulse()
@@ -2043,41 +1715,87 @@ class TypingPopup(QWidget):
             self.current_raw_text = new_text
             mood, cleaned = self._extract_emotion_and_clean(new_text)
             self.clean_copy_text = cleaned
+            self.target_width = self._choose_target_width(new_text)
             if mood:
                 self.mood_pill.setText(mood)
                 self.mood_pill.show()
             else:
                 self.mood_pill.clear()
                 self.mood_pill.hide()
-            self.render_markdown_async(new_text)
+            if not new_text.strip():
+                self._last_rendered_html = ""
+                self.text_browser.clear()
+                self.target_height = self.padding_h
+            else:
+                self.render_markdown_async(new_text)
         elif status_changed and self.status == "completed" and self.current_raw_text:
             self.render_markdown_async(self.current_raw_text)
 
+    def _retire_worker(self, w):
+        if w is None:
+            return
+        w.is_cancelled = True
+        try:
+            w.finished_signal.disconnect(self.on_markdown_parsed)
+        except Exception:
+            pass
+        if w.isRunning():
+            if w not in self._retired_workers:
+                self._retired_workers.append(w)
+                w.finished.connect(lambda old_w=w: self._on_retired_worker_done(old_w))
+        else:
+            w.deleteLater()
+
+    def _on_retired_worker_done(self, w):
+        if w in self._retired_workers:
+            self._retired_workers.remove(w)
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
+
     def render_markdown_async(self, raw_text):
         self.pending_raw_text = raw_text
-        self.parse_debounce_timer.start(24)
+        self.parse_debounce_timer.start(22)
 
     def _execute_parse(self):
         if not self.pending_raw_text:
             return
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.is_cancelled = True
-            self.parse_debounce_timer.start(14)
-            return
+        if self.worker is not None:
+            if self.worker.isRunning():
+                self._retire_worker(self.worker)
+                self.worker = None
+            else:
+                try:
+                    self.worker.deleteLater()
+                except Exception:
+                    pass
+                self.worker = None
 
-        self.worker = ParserWorker(
+        rich_media_w = max(320, min(616, self._rich_width - 96))
+        hr_w = max(240, min(616, int(self.target_width) - 96))
+        self.text_browser.set_media_width(rich_media_w, hr_w=hr_w)
+
+        w = ParserWorker(
             self.pending_raw_text,
             self.eng_font,
             self.hin_font,
             is_streaming=(self.status == "typing"),
             code_font=self.code_font,
+            media_width=rich_media_w,
+            hr_width=hr_w,
         )
-        self.worker.finished_signal.connect(self.on_markdown_parsed)
-        self.worker.start()
+        w.finished_signal.connect(self.on_markdown_parsed)
+        self.worker = w
+        w.start()
 
     def on_markdown_parsed(self, code_snippets, final_html):
+        if not self.isVisible() or self.is_fading_out:
+            return
         self.text_browser.code_snippets = list(code_snippets or [])
         self._has_rich_media_or_code = bool(self.text_browser.code_snippets) or ("<img " in final_html)
+        if self._has_rich_media_or_code:
+            self.target_width = self._rich_width
 
         if final_html == self._last_rendered_html:
             self.update_layout_height()
@@ -2090,7 +1808,7 @@ class TypingPopup(QWidget):
         self.text_browser.setUpdatesEnabled(False)
         doc = self.text_browser.document()
         doc.setDocumentMargin(0.0)
-        doc.setTextWidth(float(self.max_width - 100))
+        doc.setTextWidth(float(max(240, int(self.target_width) - 92)))
         self.text_browser.setHtml(final_html)
         self.text_browser.normalize_document_layout()
 
@@ -2114,25 +1832,30 @@ class TypingPopup(QWidget):
         self.text_browser.setUpdatesEnabled(True)
 
     def master_tick(self):
-        self._poll_tick_counter += 1
-        if self._poll_tick_counter >= 9:
-            self._poll_tick_counter = 0
-            try:
-                if os.path.exists(TYPING_STATUS_FILE):
-                    mtime = os.path.getmtime(TYPING_STATUS_FILE)
-                    if mtime != self._last_mtime:
-                        self._last_mtime = mtime
-                        self.check_status_file()
-            except Exception:
-                pass
+        now = time.perf_counter()
+        dt = min(0.04, max(0.001, now - self._last_tick))
+        self._last_tick = now
+
+        if not self.embedded:
+            self._poll_tick_counter += 1
+            if self._poll_tick_counter >= 9:
+                self._poll_tick_counter = 0
+                try:
+                    if os.path.exists(TYPING_STATUS_FILE):
+                        mtime = os.path.getmtime(TYPING_STATUS_FILE)
+                        if mtime != self._last_mtime:
+                            self._last_mtime = mtime
+                            self.check_status_file()
+                except Exception:
+                    pass
 
         self._tts_poll_counter += 1
-        if self._tts_poll_counter >= 11:
+        if self._tts_poll_counter >= 10:
             self._tts_poll_counter = 0
             self.check_tts_status()
 
         self._word_sync_poll_counter += 1
-        if self._word_sync_poll_counter >= 5:
+        if self._word_sync_poll_counter >= 4:
             self._word_sync_poll_counter = 0
             self._poll_word_sync()
 
@@ -2148,28 +1871,31 @@ class TypingPopup(QWidget):
         else:
             self.auto_scroll_enabled = True
 
+        effective_target_w = float(self.target_width)
         effective_target_h = float(max(self.padding_h, self.target_height))
-        diff_h = effective_target_h - self.current_height
-        height_animating = abs(diff_h) > 0.35 or abs(self._height_velocity) > 0.15
+        geom_animating = (
+            abs(effective_target_w - self.current_width) > 0.4
+            or abs(self._width_velocity) > 0.2
+            or abs(effective_target_h - self.current_height) > 0.4
+            or abs(self._height_velocity) > 0.2
+        )
 
-        if height_animating:
-            self.container.set_resizing(True)
-            spring_force = diff_h * 0.24
-            self._height_velocity = (self._height_velocity + spring_force) * 0.58
-            self.current_height += self._height_velocity
-            if abs(effective_target_h - self.current_height) < 0.45:
-                self.current_height = effective_target_h
-                self._height_velocity = 0.0
-            new_h = int(round(self.current_height))
-            if self.height() != new_h:
-                self.resize(self.max_width, new_h)
+        if geom_animating and (self.anim_group is None or self.anim_group.state() != QParallelAnimationGroup.Running):
+            self.container.set_interactive_resizing(True)
+            self.current_width, self._width_velocity = _spring_step(
+                self.current_width, self._width_velocity, effective_target_w, 260.0, 24.5, dt
+            )
+            self.current_height, self._height_velocity = _spring_step(
+                self.current_height, self._height_velocity, effective_target_h, 270.0, 25.0, dt
+            )
+            new_rect = self._compute_rect(self.current_width, self.current_height)
+            if new_rect != self.geometry():
+                self.setGeometry(new_rect)
+                if abs(new_rect.width() - self._last_layout_w) >= 4:
+                    self._last_layout_w = new_rect.width()
+                    self.update_layout_height()
         else:
-            self.container.set_resizing(False)
-            if int(round(self.current_height)) != int(effective_target_h):
-                self.current_height = effective_target_h
-                self._height_velocity = 0.0
-                if self.height() != int(effective_target_h):
-                    self.resize(self.max_width, int(effective_target_h))
+            self.container.set_interactive_resizing(False)
 
         if effective_target_h < self.max_allowed_height:
             if cur_v != 0:
@@ -2180,7 +1906,7 @@ class TypingPopup(QWidget):
             if cur_v < max_v:
                 if abs(self._smooth_scroll_y - cur_v) > 4.0:
                     self._smooth_scroll_y = float(cur_v)
-                step = max(1.0, (max_v - self._smooth_scroll_y) * 0.25)
+                step = max(1.0, (max_v - self._smooth_scroll_y) * min(1.0, dt * 15.0))
                 self._smooth_scroll_y = min(float(max_v), self._smooth_scroll_y + step)
                 if max_v - self._smooth_scroll_y < 1.0:
                     self._smooth_scroll_y = float(max_v)
@@ -2207,16 +1933,16 @@ class TypingPopup(QWidget):
         ):
             if not (hasattr(self, "preview_overlay") and self.preview_overlay.isVisible()):
                 word_count = len(self.clean_copy_text.split())
-                max_idle_ticks = 620 if self._has_rich_media_or_code else 440
+                max_idle_s = 10.5 if self._has_rich_media_or_code else 7.5
                 if 0 < word_count < 45:
-                    self.idle_counter += 1
-                    warn_start = max_idle_ticks - 150
-                    if self.idle_counter > warn_start:
-                        dismiss_progress = (self.idle_counter - warn_start) / 150.0
-                    if self.idle_counter >= max_idle_ticks:
+                    self.idle_elapsed += dt
+                    warn_start = max_idle_s - 2.6
+                    if self.idle_elapsed > warn_start:
+                        dismiss_progress = min(1.0, (self.idle_elapsed - warn_start) / 2.6)
+                    if self.idle_elapsed >= max_idle_s:
                         self.fade_out(stop_tts=False)
         else:
-            self.idle_counter = 0
+            self.idle_elapsed = 0.0
 
         if self.status != self._prev_status:
             if self.status == "completed":
@@ -2225,25 +1951,26 @@ class TypingPopup(QWidget):
                 self._completion_wave = -1.0
             self._prev_status = self.status
 
-        self._visual_tick = (self._visual_tick + 1) % 2
-        if self._visual_tick != 0 and not height_animating:
-            return
-
         active_motion = visual_mode in ("typing", "speaking")
         target_energy = 1.0 if active_motion else 0.25
-        self.border_energy += (target_energy - self.border_energy) * 0.14
+        self.border_energy += (target_energy - self.border_energy) * min(1.0, dt * 8.5)
 
-        self.glow_phase += 0.020 + (0.044 * self.border_energy)
-        if self.glow_phase > math.pi * 2:
-            self.glow_phase -= math.pi * 2
+        self.glow_phase = (self.glow_phase + dt * (0.68 + 1.35 * self.border_energy)) % (math.pi * 2.0)
+        if active_motion:
+            beam_speed = 0.72 if visual_mode == "typing" else 0.52
+            self._beam_phase = (self._beam_phase + dt * beam_speed) % 1.0
+            beam_val = self._beam_phase
+        else:
+            beam_val = -1.0
 
+        color_rate = min(1.0, dt * 11.0)
         for idx in range(3):
             for c_i in range(3):
                 diff = self.target_tri[idx][c_i] - self.current_tri[idx][c_i]
-                if abs(diff) < 0.5:
+                if abs(diff) < 0.4:
                     self.current_tri[idx][c_i] = float(self.target_tri[idx][c_i])
                 else:
-                    self.current_tri[idx][c_i] += diff * 0.22
+                    self.current_tri[idx][c_i] += diff * color_rate
 
         self.current_rgb = [
             self.current_tri[0][0],
@@ -2251,13 +1978,11 @@ class TypingPopup(QWidget):
             self.current_tri[0][2],
         ]
 
-        self._breath_phase += 0.042
-        if self._breath_phase > math.pi * 2:
-            self._breath_phase -= math.pi * 2
+        self._breath_phase = (self._breath_phase + dt * 2.4) % (math.pi * 2.0)
         breathe = 0.5 + 0.5 * math.sin(self._breath_phase)
 
         if 0.0 <= self._completion_wave < 1.0:
-            self._completion_wave += 0.052
+            self._completion_wave += dt * 1.65
             if self._completion_wave >= 1.0:
                 self._completion_wave = -1.0
 
@@ -2270,18 +1995,19 @@ class TypingPopup(QWidget):
         if self.footer_voice_dot.isVisible():
             self.footer_voice_dot.set_visual(tri_snapshot[0], breathe)
 
-        self.status_orb.set_state(tri_snapshot, visual_mode)
+        self.status_orb.set_state(self.current_rgb, self.glow_phase, "idle")
         self.speak_btn.set_accent(tri_snapshot, self.glow_phase)
         self.copy_btn.set_tri_colors(tri_snapshot)
         self.separator.set_tri_colors(tri_snapshot)
-        self.separator.tick(active=active_motion)
+        self.separator.tick(dt, active=active_motion)
         self.container.update_visuals(
-            tri_snapshot,
+            self.current_rgb,
             self.glow_phase,
-            self.border_energy,
-            dismiss_progress,
-            breathe,
-            self._completion_wave,
+            tri_colors=tri_snapshot,
+            border_energy=self.border_energy,
+            beam_phase=beam_val,
+            completion_wave=self._completion_wave,
+            dismiss_progress=dismiss_progress,
         )
 
     def update_layout_height(self):
@@ -2289,7 +2015,7 @@ class TypingPopup(QWidget):
         if doc is None:
             return
         doc.setDocumentMargin(0.0)
-        exact_text_w = float(self.max_width - 100)
+        exact_text_w = float(max(240, int(self.target_width) - 92))
         if abs(doc.textWidth() - exact_text_w) > 0.5:
             doc.setTextWidth(exact_text_w)
 
@@ -2303,9 +2029,56 @@ class TypingPopup(QWidget):
         if abs(new_target - self.target_height) >= 1:
             self.target_height = new_target
 
+    def _finalize_hidden(self):
+        self.is_fading_out = False
+        self.status = "idle"
+        self.idle_elapsed = 0.0
+        self.current_raw_text = ""
+        self.clean_copy_text = ""
+        self.pending_raw_text = ""
+        self._last_rendered_html = ""
+        self._has_rich_media_or_code = False
+        self._anchor_center_x = None
+        self._anchor_top_y = None
+        self.custom_pos = None
+        self._completion_wave = -1.0
+        self._prev_status = ""
+
+        if self.master_timer.isActive():
+            self.master_timer.stop()
+        if self._word_highlight_timer.isActive():
+            self._word_highlight_timer.stop()
+        if self.parse_debounce_timer.isActive():
+            self.parse_debounce_timer.stop()
+        self._clear_word_highlight()
+        self.status_orb.stop_animation()
+        self.text_browser.pause_animations()
+        self.container.set_interactive_resizing(False)
+
+        if hasattr(self, "preview_overlay") and self.preview_overlay.isVisible():
+            self.preview_overlay.hide()
+
+        if self.embedded:
+            self.setWindowOpacity(0.0)
+            self.hide()
+        else:
+            QApplication.quit()
+
     def _on_fade_out_finished(self):
         if self.is_fading_out:
-            QApplication.quit()
+            self._finalize_hidden()
+
+    def hide_popup(self, immediate: bool = False, stop_tts: bool = False):
+        if stop_tts and (self.tts_is_speaking or self.speak_btn.speaking):
+            self._write_tts_command("stop")
+        if immediate:
+            if self.anim_group is not None and self.anim_group.state() == QParallelAnimationGroup.Running:
+                self.anim_group.stop()
+            if self.out_anim_group is not None and self.out_anim_group.state() == QParallelAnimationGroup.Running:
+                self.out_anim_group.stop()
+            self._finalize_hidden()
+            return
+        self.fade_out(stop_tts=stop_tts)
 
     def fade_out(self, stop_tts=False):
         if not self.isVisible() or self.is_fading_out:
@@ -2320,35 +2093,59 @@ class TypingPopup(QWidget):
 
         self._word_highlight_timer.stop()
         self._clear_word_highlight()
-
         self.master_timer.stop()
         self.parse_debounce_timer.stop()
+        self.status_orb.stop_animation()
 
         self.out_anim_group = QParallelAnimationGroup(self)
 
         fade_out = QPropertyAnimation(self, b"windowOpacity")
-        fade_out.setDuration(210)
+        fade_out.setDuration(190)
         fade_out.setStartValue(self.windowOpacity())
         fade_out.setEndValue(0.0)
         fade_out.setEasingCurve(QEasingCurve.InOutQuad)
 
         slide_up = QPropertyAnimation(self, b"pos")
-        slide_up.setDuration(230)
+        slide_up.setDuration(210)
         slide_up.setStartValue(self.pos())
-        slide_up.setEndValue(QPoint(self.x(), self.y() - 16))
+        slide_up.setEndValue(QPoint(self.x(), self.y() - 14))
         slide_up.setEasingCurve(QEasingCurve.InCubic)
-
-        scale_orb = QPropertyAnimation(self.status_orb, b"orbScale")
-        scale_orb.setDuration(190)
-        scale_orb.setStartValue(self.status_orb.orbScale)
-        scale_orb.setEndValue(0.0)
-        scale_orb.setEasingCurve(QEasingCurve.InBack)
 
         self.out_anim_group.addAnimation(fade_out)
         self.out_anim_group.addAnimation(slide_up)
-        self.out_anim_group.addAnimation(scale_orb)
         self.out_anim_group.finished.connect(self._on_fade_out_finished)
         self.out_anim_group.start()
+
+    def stop_all(self):
+        if self._cleaned:
+            return
+        self._cleaned = True
+        if self.anim_group is not None and self.anim_group.state() == QParallelAnimationGroup.Running:
+            self.anim_group.stop()
+        if self.out_anim_group is not None and self.out_anim_group.state() == QParallelAnimationGroup.Running:
+            self.out_anim_group.stop()
+        if self.master_timer.isActive():
+            self.master_timer.stop()
+        if self._word_highlight_timer.isActive():
+            self._word_highlight_timer.stop()
+        if self.parse_debounce_timer.isActive():
+            self.parse_debounce_timer.stop()
+        self.status_orb.stop_animation()
+        self.text_browser.abort_pending_requests()
+        if self.worker is not None:
+            self.worker.is_cancelled = True
+            if self.worker.isRunning():
+                self.worker.wait(250)
+        for old_w in list(self._retired_workers):
+            old_w.is_cancelled = True
+            if old_w.isRunning():
+                old_w.wait(150)
+        self._retired_workers.clear()
+        self.hide()
+
+    def closeEvent(self, event):
+        self.stop_all()
+        super().closeEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -2362,6 +2159,8 @@ class TypingPopup(QWidget):
             new_pos = QPoint(self.x() + delta.x(), self.y() + delta.y())
             self.move(new_pos)
             self.custom_pos = new_pos
+            self._anchor_center_x = None
+            self._anchor_top_y = None
             self.oldPos = event.globalPos()
             event.accept()
 

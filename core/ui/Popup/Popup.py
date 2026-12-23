@@ -23,9 +23,17 @@ qInstallMessageHandler(suppress_qt_warnings)
 QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
-from PopupUI import TypingPopup
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+try:
+    from core.ui.Popup.PopupUI import TypingPopup
+except ImportError:
+    from PopupUI import TypingPopup
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    popup = TypingPopup()
+    popup = TypingPopup(embedded=False)
     sys.exit(app.exec_())

@@ -21,11 +21,11 @@ def _encode_resource_payload(url):
 class ParserWorker(QThread):
     finished_signal = pyqtSignal(list, str)
 
-    CARD_W = 656
+    CARD_W = 616
     CARD_H = 316
-    IMG_W = 656
+    IMG_W = 616
     IMG_H = 308
-    HR_W = 656
+    HR_W = 616
     HR_H = 10
 
     IMAGE_EXT_RE = re.compile(
@@ -48,13 +48,25 @@ class ParserWorker(QThread):
         re.IGNORECASE,
     )
 
-    def __init__(self, full_text, eng_font, hin_font, is_streaming=False, code_font=None):
+    def __init__(
+        self,
+        full_text,
+        eng_font,
+        hin_font,
+        is_streaming=False,
+        code_font=None,
+        media_width=616,
+        hr_width=None,
+    ):
         super().__init__()
         self.full_text = str(full_text or "")
         self.eng_font = eng_font
         self.hin_font = hin_font
         self.code_font = code_font or "Cascadia Code"
         self.is_streaming = bool(is_streaming)
+        self.card_w = max(320, min(656, int(media_width or self.CARD_W)))
+        self.img_w = self.card_w
+        self.hr_w = max(240, min(656, int(hr_width if hr_width is not None else self.card_w)))
         self.protected_elements = {}
         self.code_snippets = []
         self.is_cancelled = False
@@ -97,7 +109,7 @@ class ParserWorker(QThread):
     def build_hr_html(self):
         return (
             f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
-            f'<img src="divider://hr" width="{self.HR_W}" height="{self.HR_H}" alt="divider"></p>'
+            f'<img src="divider://hr" width="{self.hr_w}" height="{self.HR_H}" alt="divider"></p>'
         )
 
     def build_image_card_html(self, img_url, alt="img_preview", caption_text="", caption_url=""):
@@ -115,7 +127,7 @@ class ParserWorker(QThread):
             f'{header_html}'
             f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
             f'<a href="imgpreview:{encoded_preview}" style="text-decoration:none;">'
-            f'<img src="img:{encoded}" width="{self.IMG_W}" height="{self.IMG_H}" alt="{alt}"></a></p>'
+            f'<img src="img:{encoded}" width="{self.img_w}" height="{self.IMG_H}" alt="{alt}"></a></p>'
         )
         return self.protect_block(card_html)
 
@@ -132,7 +144,7 @@ class ParserWorker(QThread):
             f'{header_html}'
             f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
             f'<a href="{url}" style="text-decoration:none;">'
-            f'<img src="preview:{encoded}" width="{self.CARD_W}" height="{self.CARD_H}" alt="link_preview"></a></p>'
+            f'<img src="preview:{encoded}" width="{self.card_w}" height="{self.CARD_H}" alt="link_preview"></a></p>'
         )
         return self.protect_block(card_html)
 
@@ -140,11 +152,11 @@ class ParserWorker(QThread):
         if kind == "image":
             return self.protect_block(
                 f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
-                f'<img src="loading://image" width="{self.IMG_W}" height="{self.IMG_H}" alt="loading_image"></p>'
+                f'<img src="loading://image" width="{self.img_w}" height="{self.IMG_H}" alt="loading_image"></p>'
             )
         return self.protect_block(
             f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
-            f'<img src="loading://preview" width="{self.CARD_W}" height="{self.CARD_H}" alt="loading_preview"></p>'
+            f'<img src="loading://preview" width="{self.card_w}" height="{self.CARD_H}" alt="loading_preview"></p>'
         )
 
     def normalize_streaming_fences(self, text):
@@ -266,7 +278,7 @@ class ParserWorker(QThread):
                         f'<a href="{url}" style="text-decoration:none; color:#7DD3FC; font-weight:600;">{display_text} ↗</a></p>'
                         f'<p style="margin-top: 4px; margin-bottom: 6px; line-height: 100%;">'
                         f'<a href="{url}" style="text-decoration:none;">'
-                        f'<img src="img:{_encode_resource_payload(f"https://img.youtube.com/vi/{vid_id}/maxresdefault.jpg")}" width="{self.IMG_W}" height="{self.IMG_H}" alt="yt_preview"></a></p>'
+                        f'<img src="img:{_encode_resource_payload(f"https://img.youtube.com/vi/{vid_id}/maxresdefault.jpg")}" width="{self.img_w}" height="{self.IMG_H}" alt="yt_preview"></a></p>'
                     )
 
             clean_disp = display_text.strip()
@@ -316,7 +328,7 @@ class ParserWorker(QThread):
             lambda m: self.protect_block(
                 f'<p style="margin-top: 6px; margin-bottom: 6px; line-height: 100%;">'
                 f'<a href="{m.group(1)}" style="text-decoration:none;">'
-                f'<img src="img:{_encode_resource_payload(f"https://img.youtube.com/vi/{m.group(2)}/maxresdefault.jpg")}" width="{self.IMG_W}" height="{self.IMG_H}" alt="yt_preview"></a></p>'
+                f'<img src="img:{_encode_resource_payload(f"https://img.youtube.com/vi/{m.group(2)}/maxresdefault.jpg")}" width="{self.img_w}" height="{self.IMG_H}" alt="yt_preview"></a></p>'
             ),
             text,
         )

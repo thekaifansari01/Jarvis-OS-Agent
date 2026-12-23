@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import base64
 import urllib.parse
@@ -38,11 +39,11 @@ def _encode_resource_payload(url):
 
 
 class AsyncTextBrowser(QTextBrowser):
-    CARD_W = 656
+    CARD_W = 616
     CARD_H = 316
-    IMG_W = 656
+    IMG_W = 616
     IMG_H = 308
-    HR_W = 656
+    HR_W = 616
     HR_H = 10
 
     _CODE_TABLE_MARKER = QColor(1, 2, 3)
@@ -72,6 +73,8 @@ class AsyncTextBrowser(QTextBrowser):
         self._word_highlight_span = None
         self._hr_divider_img = None
         self._hr_divider_dpr = 0.0
+        self._hr_divider_w = 0
+        self._meta_save_lock = threading.Lock()
         self.MAX_CACHE_SIZE = 100
         self.MAX_RAW_CACHE_SIZE = 35
         self.CACHE_TTL = 30
@@ -273,9 +276,52 @@ class AsyncTextBrowser(QTextBrowser):
                 cursor = QTextCursor(last_block)
                 cursor.setBlockFormat(fmt)
 
+    def set_media_width(self, media_w: int, hr_w=None):
+        mw = max(320, min(656, int(media_w or 616)))
+        hw = max(240, min(656, int(hr_w if hr_w is not None else mw)))
+        if mw != self.CARD_W:
+            self.CARD_W = mw
+            self.IMG_W = mw
+            self.image_cache.clear()
+        if hw != self.HR_W:
+            self.HR_W = hw
+            self._hr_divider_img = None
+            self._hr_divider_w = 0
+
+    def pause_animations(self):
+        if self.shimmer_timer.isActive():
+            self.shimmer_timer.stop()
+        if self._reveal_timer.isActive():
+            self._reveal_timer.stop()
+        if self.scroll_fade_timer.isActive():
+            self.scroll_fade_timer.stop()
+        self.active_placeholders.clear()
+        self._revealing_images.clear()
+        self.scroll_indicator_alpha = 0.0
+
+    def abort_pending_requests(self):
+        self.pause_animations()
+        self.pending_requests.clear()
+        for reply, timer in list(self.active_replies.items()):
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+            try:
+                if reply is not None and reply.isRunning():
+                    reply.abort()
+            except Exception:
+                pass
+        self.active_replies.clear()
+
     def _get_hr_divider_image(self):
         dpr = self._get_dpr()
-        if self._hr_divider_img is not None and abs(self._hr_divider_dpr - dpr) < 0.01:
+        if (
+            self._hr_divider_img is not None
+            and abs(self._hr_divider_dpr - dpr) < 0.01
+            and self._hr_divider_w == self.HR_W
+        ):
             return self._hr_divider_img
 
         w, h = self.HR_W, self.HR_H
@@ -296,6 +342,7 @@ class AsyncTextBrowser(QTextBrowser):
 
         self._hr_divider_img = img
         self._hr_divider_dpr = dpr
+        self._hr_divider_w = w
         return img
 
     def _get_code_card_rects(self):
@@ -660,11 +707,25 @@ class AsyncTextBrowser(QTextBrowser):
         return img
 
     def save_meta_cache(self):
-        try:
-            with open(self.meta_cache_file, "w", encoding="utf-8") as f:
-                json.dump(self.meta_cache, f)
-        except Exception:
-            pass
+        snapshot = dict(self.meta_cache)
+        path = self.meta_cache_file
+        lock = self._meta_save_lock
+
+        def _write():
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with lock:
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(snapshot, f)
+                    os.replace(tmp, path)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_write, daemon=True, name="MetaCacheSave").start()
 
     def _build_request(self, target_url, accept_images=False):
         req = QNetworkRequest(QUrl(target_url))
@@ -1365,7 +1426,10 @@ class AsyncTextBrowser(QTextBrowser):
         painter.end()
 
     def _trigger_debounced_reflow(self):
-        QTimer.singleShot(10, self.parent_popup.update_layout_height)
+        def _safe_reflow():
+            if self.parent_popup is not None and self.parent_popup.isVisible():
+                self.parent_popup.update_layout_height()
+        QTimer.singleShot(10, _safe_reflow)
 
     def on_network_reply(self, reply):
         timer = self.active_replies.pop(reply, None)
