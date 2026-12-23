@@ -61,8 +61,9 @@ FAST_BRAIN_API_KEY          = _env("FAST_BRAIN_API_KEY")
 FAST_BRAIN_MODEL            = _env("FAST_BRAIN_MODEL", "gpt-4o-mini")
 FAST_BRAIN_ENDPOINT         = _env("FAST_BRAIN_ENDPOINT", "https://api.openai.com/v1")
 FAST_BRAIN_THINKING_ENABLED = _env_bool("FAST_BRAIN_THINKING_ENABLED", False)
+FAST_BRAIN_MAX_TOKENS       = max(512, min(8192, _env_int("FAST_BRAIN_MAX_TOKENS", 3072)))
 FAST_GUI_ENABLED            = _env_bool("FAST_GUI_ENABLED", True)
-FAST_GUI_MAX_STEPS          = max(1, min(6, _env_int("FAST_GUI_MAX_STEPS", 4)))
+FAST_GUI_MAX_STEPS          = max(1, min(10, _env_int("FAST_GUI_MAX_STEPS", 6)))
 _raw_fast_gui_vision_mode   = _env("FAST_GUI_VISION_MODE", "auto").lower()
 FAST_GUI_VISION_MODE        = _raw_fast_gui_vision_mode if _raw_fast_gui_vision_mode in ("auto", "on", "off") else "auto"
 FAST_LOCAL_REFLEX_ENABLED   = _env_bool("FAST_LOCAL_REFLEX_ENABLED", True)
@@ -127,7 +128,7 @@ GUI_VISION_MODE          = _raw_gui_vision_mode if _raw_gui_vision_mode in ("aut
 
 
 CONFIG = {
-    "AGENT_MAX_STEPS":            _env_int("AGENT_MAX_STEPS", 300),
+    "AGENT_MAX_STEPS":            max(10, min(200, _env_int("AGENT_MAX_STEPS", 200))),
     "AGENT_TIMEOUT":              _env_int("AGENT_TIMEOUT", 14400),
     "AGENT_RETRY_LIMIT":          _env_int("AGENT_RETRY_LIMIT", 4),
     "AGENT_SCRATCHPAD_MAX_CHARS": _env_int("AGENT_SCRATCHPAD_MAX_CHARS", 1000000),
@@ -165,7 +166,7 @@ __all__ = [
     "FALLBACK_API_KEY", "FALLBACK_BASE_URL", "FALLBACK_MODEL", "FALLBACK_THINKING_ENABLED",
     "GEMINI_EMBEDDING_MODEL",
     "FAST_BRAIN_API_KEY", "FAST_BRAIN_MODEL", "FAST_BRAIN_ENDPOINT",
-    "FAST_BRAIN_THINKING_ENABLED", "FAST_GUI_ENABLED", "FAST_GUI_MAX_STEPS",
+    "FAST_BRAIN_THINKING_ENABLED", "FAST_BRAIN_MAX_TOKENS", "FAST_GUI_ENABLED", "FAST_GUI_MAX_STEPS",
     "FAST_GUI_VISION_MODE", "FAST_LOCAL_REFLEX_ENABLED", "FAST_PREWARM_ENABLED",
     "JARVIS_UI_SFX",
     "ROUTER_API_KEY", "ROUTER_MODEL", "ROUTER_ENDPOINT",
