@@ -2,6 +2,7 @@ import sys
 import os
 import re
 import math
+import time
 import ctypes
 import platform
 from ctypes import wintypes
@@ -41,6 +42,23 @@ from .core.FontRegistry import (
     install_substitutions, get_ui_font, get_hindi_font, get_code_font,
 )
 from .core.Theme import ACCENT_PALETTE, MOTION, get_tri_colors
+
+try:
+    from core.ui.Popup.PopupUI import TypingPopup
+except Exception:
+    TypingPopup = None
+
+
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_NOACTIVATE = 0x08000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_HWND_TOPMOST = -1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
 
 
 class _GlowingDot(QWidget):
@@ -210,7 +228,8 @@ class AgentPanel(QWidget):
         self._interaction_origin = None
         self._override_cursor_active = False
         self._cleaned = False
-        self._capture_excluded_hwnd = 0
+        self._win32_applied_hwnd = 0
+        self._win32_interactive = None
 
         self.DEFAULT_WIDTH = 580
         self.DEFAULT_HEIGHT = 196
@@ -253,6 +272,10 @@ class AgentPanel(QWidget):
         self.font_code = get_code_font()
 
         self.gradient_phase = 0.0
+        self._beam_phase = 0.0
+        self._border_energy = 1.0
+        self._completion_wave = -1.0
+        self._last_glow_tick = time.perf_counter()
         self.current_action_type = "idle"
         self.awaiting_confirmation = False
         self.active_confirm_id = None
@@ -265,6 +288,7 @@ class AgentPanel(QWidget):
         self.target_rgb = list(init_tri[0])
 
         self.rgb_timer = QTimer(self)
+        self.rgb_timer.setTimerType(Qt.PreciseTimer)
         self.rgb_timer.timeout.connect(self.update_glow_effect)
 
         self.thought_render_timer = QTimer(self)
@@ -314,11 +338,13 @@ class AgentPanel(QWidget):
 
         self.fast_hud_pill = FastHudPill()
         self.screen_overlay = ScreenActionOverlay()
+        self.typing_popup = TypingPopup(embedded=True) if TypingPopup is not None else None
 
         self.zmq_listener = AgentZmqListener()
         self.zmq_listener.status_received.connect(self.process_status_update)
         self.zmq_listener.fast_status_received.connect(self.process_fast_status_update)
         self.zmq_listener.gui_overlay_received.connect(self.process_gui_overlay_update)
+        self.zmq_listener.typing_status_received.connect(self.process_typing_status_update)
         self.zmq_listener.confirmation_requested.connect(self.show_confirmation_preview)
         self.zmq_listener.start()
 
@@ -348,6 +374,8 @@ class AgentPanel(QWidget):
             self.fast_hud_pill.stop_all()
         if hasattr(self, "screen_overlay"):
             self.screen_overlay.stop_all()
+        if getattr(self, "typing_popup", None) is not None:
+            self.typing_popup.stop_all()
         if hasattr(self, "zmq_listener") and self.zmq_listener.isRunning():
             self.zmq_listener.stop()
 
@@ -400,30 +428,60 @@ class AgentPanel(QWidget):
         if hasattr(self, "thought_viewer"):
             self.thought_viewer.set_accent(list(tri[0]), tri)
 
-    def _apply_capture_exclusion(self):
+    def _apply_win32_flags(self, interactive: bool = False):
         if platform.system() != "Windows":
             return
         try:
             hwnd = int(self.winId())
-            if not hwnd or hwnd == self._capture_excluded_hwnd:
+            if not hwnd:
+                return
+            if hwnd == self._win32_applied_hwnd and self._win32_interactive == interactive:
                 return
             user32 = ctypes.windll.user32
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
             user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
             user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-            user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(0x00000011))
-            self._capture_excluded_hwnd = hwnd
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            h_win = wintypes.HWND(hwnd)
+            ex_style = user32.GetWindowLongW(h_win, _GWL_EXSTYLE)
+            base_style = ex_style | _WS_EX_LAYERED | _WS_EX_TOOLWINDOW
+            if interactive:
+                new_style = base_style & ~_WS_EX_NOACTIVATE
+            else:
+                new_style = base_style | _WS_EX_NOACTIVATE
+            if new_style != ex_style:
+                user32.SetWindowLongW(h_win, _GWL_EXSTYLE, new_style)
+            if hwnd != self._win32_applied_hwnd:
+                user32.SetWindowDisplayAffinity(h_win, wintypes.DWORD(_WDA_EXCLUDEFROMCAPTURE))
+            user32.SetWindowPos(
+                h_win,
+                wintypes.HWND(_HWND_TOPMOST),
+                0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+            self._win32_applied_hwnd = hwnd
+            self._win32_interactive = interactive
         except Exception:
             pass
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._apply_capture_exclusion()
+        self._apply_win32_flags(interactive=self.awaiting_confirmation)
 
     def initUI(self):
         self.setWindowTitle("JarvisAgentPanel")
         self.setObjectName("JarvisAgentPanel")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
         self.setMinimumSize(0, 0)
         self.setStyleSheet("background: transparent; border: none; outline: none;")
@@ -930,11 +988,17 @@ class AgentPanel(QWidget):
 
     def get_extra_cards_height(self, for_width: int) -> int:
         if self.awaiting_confirmation and self.preview_card.isVisible():
-            extra_height = 192
+            meta_h = max(24, self.preview_badge.sizeHint().height(), self.preview_to_label.sizeHint().height())
+            body_h = max(86, self.preview_body_edit.minimumHeight())
+            btn_h = max(32, self.send_btn.height(), self.cancel_btn.height()) + 4
+            extra_height = 27 + meta_h + 9 + body_h + 9 + btn_h + 8
             if self.preview_subject_input.isVisible():
-                extra_height += 41
+                extra_height += max(32, self.preview_subject_input.sizeHint().height()) + 9
             if self.preview_attachment_label.isVisible():
-                extra_height += 33
+                extra_height += max(24, self.preview_attachment_label.sizeHint().height()) + 9
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                extra_height = min(extra_height, max(200, int(screen.availableGeometry().height() * 0.52)))
             if self.preview_card.height() != extra_height:
                 self.preview_card.setFixedHeight(extra_height)
             return extra_height
@@ -1247,24 +1311,42 @@ class AgentPanel(QWidget):
                 self.show_panel(animate=True)
 
     def update_glow_effect(self):
-        self.gradient_phase += MOTION["phase_increment"]
-        if self.gradient_phase >= math.pi * 2:
-            self.gradient_phase -= math.pi * 2
+        now = time.perf_counter()
+        dt = min(0.04, max(0.001, now - self._last_glow_tick))
+        self._last_glow_tick = now
+
+        active_motion = self.current_action_type not in ("done", "idle") or self.awaiting_confirmation
+        target_energy = 1.0 if active_motion else 0.28
+        self._border_energy += (target_energy - self._border_energy) * min(1.0, dt * 8.5)
+
+        self.gradient_phase = (self.gradient_phase + dt * (0.65 + 1.25 * self._border_energy)) % (math.pi * 2.0)
+        if active_motion and not self.awaiting_confirmation:
+            beam_speed = 0.80 if self.current_action_type in ("agentic_gui", "search", "deep_task") else 0.56
+            self._beam_phase = (self._beam_phase + dt * beam_speed) % 1.0
+            beam_val = self._beam_phase
+        else:
+            beam_val = -1.0
+
+        if 0.0 <= self._completion_wave < 1.0:
+            self._completion_wave += dt * 1.75
+            if self._completion_wave >= 1.0:
+                self._completion_wave = -1.0
 
         target_tri = get_tri_colors(self.current_action_type)
         self.target_tri = target_tri
         self.target_rgb = list(target_tri[0])
 
+        color_rate = min(1.0, dt * 11.0)
         max_diff = 0.0
         for idx in range(3):
             for c_i in range(3):
                 diff = target_tri[idx][c_i] - self.current_tri[idx][c_i]
                 if abs(diff) > max_diff:
                     max_diff = abs(diff)
-                if abs(diff) < 0.5:
+                if abs(diff) < 0.4:
                     self.current_tri[idx][c_i] = float(target_tri[idx][c_i])
                 else:
-                    self.current_tri[idx][c_i] += diff * 0.18
+                    self.current_tri[idx][c_i] += diff * color_rate
 
         self.current_rgb = [
             self.current_tri[0][0],
@@ -1275,17 +1357,29 @@ class AgentPanel(QWidget):
         tri_snapshot = tuple(tuple(col) for col in self.current_tri)
         dot_pulse = (
             0.5 + 0.5 * math.sin(self.gradient_phase * 2.0)
-            if self.current_action_type not in ("done", "idle")
+            if active_motion
             else 0.35
         )
         self.meta_live_dot.set_visual(tri_snapshot[0], dot_pulse)
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
-        self.container.update_visuals(self.current_rgb, self.gradient_phase, tri_snapshot)
+        self.container.update_visuals(
+            self.current_rgb,
+            self.gradient_phase,
+            tri_colors=tri_snapshot,
+            border_energy=self._border_energy,
+            beam_phase=beam_val,
+            completion_wave=self._completion_wave,
+        )
         self.header_hairline.set_tri_colors(tri_snapshot)
         if self.obs_card.isVisible():
             self.obs_card.set_accent(self.current_rgb, tri_snapshot)
 
-        if max_diff < 0.5 and self.current_action_type in ("done", "idle") and not self.awaiting_confirmation:
+        if (
+            max_diff < 0.4
+            and self._completion_wave < 0.0
+            and not active_motion
+            and abs(self._border_energy - target_energy) < 0.02
+        ):
             self.rgb_timer.stop()
 
     def _orb_mode(self):
@@ -1308,6 +1402,7 @@ class AgentPanel(QWidget):
 
     def start_pulse_animation(self):
         if not self.rgb_timer.isActive():
+            self._last_glow_tick = time.perf_counter()
             self.rgb_timer.start(MOTION["rgb_tick_ms"])
 
     def keyPressEvent(self, event):
@@ -1359,8 +1454,8 @@ class AgentPanel(QWidget):
             return QRect(self.custom_pos.x(), self.custom_pos.y(), fixed_width, fixed_height)
 
         screen = QApplication.primaryScreen().availableGeometry()
-        x = (screen.width() - fixed_width) // 2
-        y = screen.top() + 18
+        x = screen.x() + (screen.width() - fixed_width) // 2
+        y = screen.top() + 14
         return QRect(x, y, fixed_width, fixed_height)
 
     def show_confirmation_preview(self, data: dict):
@@ -1382,8 +1477,7 @@ class AgentPanel(QWidget):
         body = str(data.get("body", ""))
         attachments = data.get("attachments") or []
 
-        if not self.rgb_timer.isActive():
-            self.rgb_timer.start(MOTION["rgb_tick_ms"])
+        self.start_pulse_animation()
 
         theme_styles = {
             "whatsapp": (
@@ -1513,10 +1607,13 @@ class AgentPanel(QWidget):
             self.preview_attachment_label.clear()
             self.preview_attachment_label.hide()
 
+        if self.typing_popup is not None and self.typing_popup.isVisible():
+            self.typing_popup.hide_popup(immediate=True, stop_tts=False)
         self.obs_card.hide()
         self.preview_card.show()
         self._invalidate_height_cache()
         self.show_panel()
+        self._apply_win32_flags(interactive=True)
         self.activateWindow()
         self.preview_body_edit.setFocus()
 
@@ -1545,8 +1642,7 @@ class AgentPanel(QWidget):
 
         self._apply_state_chrome(self.current_action_type)
 
-        if not self.rgb_timer.isActive():
-            self.rgb_timer.start(MOTION["rgb_tick_ms"])
+        self.start_pulse_animation()
 
         self.zmq_listener.send_decision({
             "request_id": req_id,
@@ -1560,6 +1656,7 @@ class AgentPanel(QWidget):
             self.show_confirmation_preview(next_data)
             return
 
+        self._apply_win32_flags(interactive=False)
         self.pulse_dot.set_state(self.current_rgb, self.gradient_phase, self._orb_mode())
         self.show_panel()
 
@@ -1574,6 +1671,28 @@ class AgentPanel(QWidget):
                 kind = str(data.get("kind") or "click").lower()
                 if kind != "clear":
                     self.fast_hud_pill.trigger_action_pulse(kind)
+
+    def process_typing_status_update(self, data: dict):
+        if not isinstance(data, dict) or self.typing_popup is None:
+            return
+        t_status = str(data.get("status") or "idle").strip().lower()
+        if t_status in ("idle", "hide"):
+            self.typing_popup.process_typing_update(data)
+            return
+
+        if self.awaiting_confirmation:
+            return
+
+        if hasattr(self, "fast_hud_pill") and self.fast_hud_pill.isVisible():
+            self.fast_hud_pill.hide_hud(immediate=True)
+
+        handoff_rect = None
+        if self.isVisible() and self.windowOpacity() > 0.15:
+            handoff_rect = QRect(self.geometry())
+            self.hide_timer.stop()
+            self.hide_panel(fast_handoff=True)
+
+        self.typing_popup.process_typing_update(data, handoff_rect=handoff_rect)
 
     def process_fast_status_update(self, data: dict):
         if not isinstance(data, dict):
@@ -1592,6 +1711,10 @@ class AgentPanel(QWidget):
             self.hide_timer.stop()
             self.hide_panel()
 
+        if self.typing_popup is not None and self.typing_popup.isVisible():
+            if self.typing_popup.status == "completed":
+                self.typing_popup.hide_popup(immediate=False, stop_tts=False)
+
         self.fast_hud_pill.process_fast_update(data)
 
     def show_panel(self, animate=True):
@@ -1603,8 +1726,7 @@ class AgentPanel(QWidget):
         if self.hide_anim_group.state() == QPropertyAnimation.Running:
             self.hide_anim_group.stop()
 
-        if not self.rgb_timer.isActive():
-            self.rgb_timer.start(MOTION["rgb_tick_ms"])
+        self.start_pulse_animation()
 
         if self.is_dragging or self.is_resizing:
             return
@@ -1642,7 +1764,7 @@ class AgentPanel(QWidget):
                 start_geom = self.geometry()
 
             self.show()
-            self._apply_capture_exclusion()
+            self._apply_win32_flags(interactive=self.awaiting_confirmation)
             self.raise_()
 
             self._fade_in_anim.setStartValue(self.windowOpacity())
@@ -1687,7 +1809,7 @@ class AgentPanel(QWidget):
                     self.resize_anim.setEndValue(new_geometry)
                     self.resize_anim.start()
 
-    def hide_panel(self):
+    def hide_panel(self, fast_handoff=False):
         if not self.isVisible():
             return
 
@@ -1699,7 +1821,14 @@ class AgentPanel(QWidget):
             self.resize_anim.stop()
 
         curr_geom = self.geometry()
-        end_geom = QRect(curr_geom.x(), curr_geom.y() - 20, curr_geom.width(), curr_geom.height())
+        if fast_handoff:
+            end_geom = curr_geom
+            self._fade_out_anim.setDuration(140)
+            self._hide_geom_anim.setDuration(140)
+        else:
+            end_geom = QRect(curr_geom.x(), curr_geom.y() - 20, curr_geom.width(), curr_geom.height())
+            self._fade_out_anim.setDuration(MOTION["fade_out_ms"])
+            self._hide_geom_anim.setDuration(210)
 
         self._fade_out_anim.setStartValue(self.windowOpacity())
         self._fade_out_anim.setEndValue(0.0)
@@ -1721,6 +1850,9 @@ class AgentPanel(QWidget):
         self._raw_detail_text = ""
         self._last_raw_action = ""
         self._session_thought_floor = 0
+        self._completion_wave = -1.0
+        self._beam_phase = 0.0
+        self._win32_interactive = None
         self.last_status = None
         self.current_step = -1
         self.detail_pill.clear()
@@ -1878,7 +2010,7 @@ class AgentPanel(QWidget):
 
         if status_sig == self.last_status:
             if self.isVisible() and step == 0:
-                self.hide_timer.start(4000)
+                self.hide_timer.start(2400)
             return
 
         self.last_status = status_sig
@@ -1889,6 +2021,23 @@ class AgentPanel(QWidget):
         action_changed = (action != self._last_raw_action)
         self._last_raw_action = action
 
+        if not is_task_complete:
+            if self.typing_popup is not None and self.typing_popup.isVisible():
+                self.typing_popup.hide_popup(immediate=False, stop_tts=False)
+        else:
+            if (
+                self.typing_popup is not None
+                and self.typing_popup.isVisible()
+                and not self.typing_popup.is_fading_out
+            ):
+                self.current_step = -1
+                self.last_tag_text = ""
+                self._session_thought_floor = 0
+                self.hide_timer.stop()
+                if self.isVisible():
+                    self.hide_panel(fast_handoff=True)
+                return
+
         formatted_tokens = self.format_tokens(tokens)
         self.token_label.setText(f"{formatted_tokens} tok")
 
@@ -1896,10 +2045,10 @@ class AgentPanel(QWidget):
             self.current_step = -1
             self.last_tag_text = ""
             self.current_action_type = "done"
+            self._completion_wave = 0.0
             self._session_thought_floor = 0
             self._invalidate_height_cache()
-        if not self.rgb_timer.isActive():
-            self.rgb_timer.start(MOTION["rgb_tick_ms"])
+        self.start_pulse_animation()
 
         if is_task_complete:
             self.phase_label.setText("Done")
@@ -1974,7 +2123,7 @@ class AgentPanel(QWidget):
             self.schedule_thought_render(thought if thought else "")
 
         if is_task_complete:
-            self.hide_timer.start(4000)
+            self.hide_timer.start(2400)
         else:
             self.hide_timer.stop()
 
