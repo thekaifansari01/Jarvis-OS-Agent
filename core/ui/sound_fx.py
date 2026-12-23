@@ -129,11 +129,50 @@ def _build_resolve_wav() -> bytes:
     return _pack_pcm_wav(samples)
 
 
+def _build_wake_wav() -> bytes:
+    dur = 0.095
+    n = int(_SAMPLE_RATE * dur)
+    samples = []
+    for i in range(n):
+        t = i / float(_SAMPLE_RATE)
+        val = 0.0
+        if t < 0.052:
+            p1 = t / 0.052
+            e1 = math.sin(min(1.0, p1 / 0.14) * math.pi * 0.5) * math.exp(-p1 * 4.5)
+            val += math.sin(2.0 * math.pi * 587.33 * t) * e1 * 0.12
+        if t >= 0.028:
+            lt = t - 0.028
+            p2 = min(1.0, lt / 0.067)
+            e2 = math.sin(min(1.0, p2 / 0.14) * math.pi * 0.5) * math.exp(-p2 * 4.2)
+            val += (
+                math.sin(2.0 * math.pi * 880.0 * lt) * 0.76
+                + math.sin(2.0 * math.pi * 1760.0 * lt) * 0.24
+            ) * e2 * 0.14
+        samples.append(val)
+    return _pack_pcm_wav(samples)
+
+
+def _build_followup_wav() -> bytes:
+    dur = 0.046
+    n = int(_SAMPLE_RATE * dur)
+    samples = []
+    for i in range(n):
+        t = i / float(_SAMPLE_RATE)
+        p = i / float(max(1, n - 1))
+        env = math.sin(min(1.0, p / 0.16) * math.pi * 0.5) * math.exp(-p * 5.2)
+        freq = 540.0 + 140.0 * p
+        val = math.sin(2.0 * math.pi * freq * t) * env * 0.085
+        samples.append(val)
+    return _pack_pcm_wav(samples)
+
+
 _BUILDERS = {
     "engage": _build_engage_wav,
     "tap": _build_tap_wav,
     "brake": _build_brake_wav,
     "resolve": _build_resolve_wav,
+    "wake": _build_wake_wav,
+    "followup": _build_followup_wav,
 }
 
 
@@ -158,7 +197,7 @@ def play_ui_sfx(cue: str) -> None:
         return
     now = time.monotonic()
     with _LOCK:
-        if name != "brake" and (now - _LAST_PLAY_TS) < 0.045:
+        if name not in ("brake", "wake") and (now - _LAST_PLAY_TS) < 0.045:
             return
         wav = _get_wav_bytes(name)
         if not wav:
