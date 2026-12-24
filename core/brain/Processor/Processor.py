@@ -602,27 +602,29 @@ def _try_reflex_open_close_apps(
     )
 
 
-_LV_TARGET = r"(?:live\s+vision(?:\s+mode)?|screen\s+vision(?:\s+mode)?|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode|लाइव\s+वि[जज़]न(?:\s+मोड)?)"
+_LV_TARGET = r"(?:live\s+vision(?:\s+mode)?|screen\s+vision(?:\s+mode)?|live\s+screen(?:\s+mode)?|live\s+mode|screen\s+(?:co-?pilot|mode)|vision\s+mode|लाइव\s+वि[जज़]न(?:\s+मोड)?|लाइव\s+मोड)"
 
 _LIVE_VISION_ON_RE = re.compile(
-    rf"^(?:(?:turn\s+on|switch\s+on|start|enable|activate|on|own|chalu\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
-    rf"{_LV_TARGET}\s+(?:on|own|start|chalu|enable|activate|shuru|ओन|ऑन|चालू|शुरू)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
+    rf"^(?:(?:turn\s+on|switch\s+on|start|enable|activate|on|own|one|chalu\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
+    rf"{_LV_TARGET}\s+(?:on|own|one|start|chalu|enable|activate|shuru|ओन|ऑन|चालू|शुरू)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
     re.IGNORECASE,
 )
 
 _LIVE_VISION_OFF_RE = re.compile(
-    rf"^(?:(?:turn\s+off|switch\s+off|stop|disable|deactivate|close|off|band\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
+    rf"^(?:(?:turn\s+off|switch\s+off|stop|disable|deactivate|close|off|of|band\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
     rf"{_LV_TARGET}\s+(?:off|of|stop|band|disable|deactivate|close|ऑफ|ऑफ़|बंद)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
     re.IGNORECASE,
 )
 
 _ENG_LIVE_VISION_ON_RE = re.compile(
-    r"\b(turn\s+on|switch\s+on|activate|enable|start)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|vision\s+mode|screen\s+co-?pilot)\b",
+    r"\b(?:(?:turn\s+on|switch\s+on|activate|enable|start)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|live\s+mode|vision\s+mode|screen\s+mode|screen\s+co-?pilot)|"
+    r"(?:start|begin)\s+(?:watching|seeing|looking\s+at)\s+(?:my\s+|the\s+)?screen)\b",
     re.IGNORECASE,
 )
 
 _ENG_LIVE_VISION_OFF_RE = re.compile(
-    r"\b(turn\s+off|switch\s+off|deactivate|disable|stop|close)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|vision\s+mode|screen\s+co-?pilot)\b",
+    r"\b(?:(?:turn\s+off|switch\s+off|deactivate|disable|stop|close)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|live\s+mode|vision\s+mode|screen\s+mode|screen\s+co-?pilot)|"
+    r"stop\s+(?:watching|seeing|looking\s+at)\s+(?:my\s+|the\s+)?screen)\b",
     re.IGNORECASE,
 )
 

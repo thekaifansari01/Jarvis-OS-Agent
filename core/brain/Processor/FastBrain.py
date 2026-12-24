@@ -111,15 +111,15 @@ _LEAKED_INTERNAL_TAG_RE = re.compile(
 
 _VISION_QUERY_RE = re.compile(
     r"(?:\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at\s+(?:my\s+|the\s+)?screen|can\s+you\s+see\s+(?:my\s+|the\s+)?screen|"
-    r"what\s+do\s+you\s+see(?:\s+on\s+(?:my\s+|the\s+)?screen)?|describe\s+(?:my\s+|this\s+|the\s+)?(?:screen|page|ui|design|layout)|"
-    r"how\s+(?:does|is)\s+(?:this\s+|the\s+|my\s+)?(?:ui|design|layout|page|screen|website|interface)(?:\s+look(?:ing)?)?|"
-    r"(?:review|rate|critique|feedback\s+on)\s+(?:this\s+|the\s+|my\s+)?(?:ui|design|layout|page|screen)|"
-    r"read\s+(?:my\s+|this\s+|the\s+)?(?:screen|page|error)|explain\s+(?:this\s+|the\s+)?(?:screen|error|code|chart|graph|ui|page)|"
-    r"summarize\s+(?:this\s+|the\s+)?(?:screen|page)|what(?:'s|\s+is)\s+this\s+error|what(?:'s|\s+is)\s+wrong\s+(?:here|on\s+(?:my\s+)?screen)|"
+    r"what\s+(?:do|can|are)\s+you\s+see(?:ing)?(?:\s+on\s+(?:my\s+|the\s+)?screen)?|"
+    r"(?:analyze|analyse|inspect|describe|review|rate|critique|feedback\s+on|summarize|explain)\s+(?:(?:my|this|the|current|visible|open)\s+){0,2}(?:screen|page|website|site|webpage|web\s+page|ui|design|layout|interface|tab|window|chart|graph|error)|"
+    r"how\s+(?:does|is)\s+(?:this\s+|the\s+|my\s+)?(?:ui|design|layout|page|screen|website|site|interface)(?:\s+look(?:ing)?)?|"
+    r"read\s+(?:(?:my|this|the|visible|current)\s+){0,2}(?:screen|page|website|site|error)|"
+    r"what(?:'s|\s+is)\s+this\s+error|what(?:'s|\s+is)\s+wrong\s+(?:here|on\s+(?:my\s+)?screen)|"
     r"screen\s+pe\s+kya|screen\s+par\s+kya|screen\s+dekh|screen\s+padh|screen\s+samjha|screen\s+bata|"
-    r"tumhe\s+screen\s+dikh|screen\s+dikh\s+rah[ai]|kya\s+dikh\s+raha\s+hai|yahan\s+kya\s+likha|"
+    r"tumhe\s+screen\s+dikh|screen\s+dikh\s+rah[ai]|kya\s+dikh\s+raha\s+hai|kya\s+dekh\s+(?:pa\s+)?rah[aei]|yahan\s+kya\s+likha|"
     r"(?:ye|yeh|is)\s+(?:kya\s+)?error|error\s+(?:kya|kyun|samjha|bata)|"
-    r"(?:ye|yeh|is)\s+(?:ui|design|layout|page|chart|graph)\s+(?:kaisa|kaisi|samjha|bata|summary)|"
+    r"(?:(?:ye|yeh|is)\s+)?(?:ui|design|layout|page|website|site|webpage|chart|graph|tab|window)\s+(?:ko\s+)?(?:kaisa|kaisi|samjha|bata|summary|analyze|analyse|review|describe|explain|dekh|padh)|"
     r"abhi\s+jo\s+(?:error|popup|message)\s+aaya)\b)",
     re.IGNORECASE,
 )
@@ -306,7 +306,10 @@ fast_client = _PROVIDER_POOL[0][0] if _PROVIDER_POOL else None
 def is_live_vision_query(command: str) -> bool:
     if not LIVE_VISION_ENABLED:
         return False
-    return bool(_VISION_QUERY_RE.search(command or ""))
+    cmd = command or ""
+    if "http://" in cmd.lower() or "https://" in cmd.lower():
+        return False
+    return bool(_VISION_QUERY_RE.search(cmd))
 
 
 def _wants_previous_vision_frame(command: str) -> bool:
@@ -1789,7 +1792,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.extend(recent_messages)
         messages.append({"role": "user", "content": first_user_content})
 
-        tools = None if is_proactive_reveal else _build_fast_brain_tools()
+        tools = None if (is_proactive_reveal or use_vision_pool) else _build_fast_brain_tools()
         is_action_likely = (not is_proactive_reveal) and (not use_vision_pool) and (is_gui_likely or has_action_intent)
         allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
 
