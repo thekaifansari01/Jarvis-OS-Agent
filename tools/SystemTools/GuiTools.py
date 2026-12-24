@@ -191,6 +191,15 @@ _UIA_COM_LOCK = threading.RLock()
 _MSS_MODULE = None
 _MSS_CHECKED = False
 
+_VISION_LOCK = threading.RLock()
+_VISION_FRAME_BUFFER = deque(maxlen=2)
+_VISION_PREWARM_DONE = threading.Event()
+_VISION_PREWARM_DONE.set()
+_VISION_PREWARM_RUNNING = False
+_VISION_PREWARM_START = 0.0
+_VISION_MAX_WIDTH = 1024
+_VISION_JPEG_QUALITY = 78
+
 
 def set_gui_vision_enabled(enabled: bool) -> None:
     global _VISION_ENABLED
@@ -1628,6 +1637,20 @@ def _encode_fast_jpeg(img, elements):
         max_width=_FAST_JPEG_MAX_WIDTH,
         quality=_FAST_JPEG_QUALITY,
     )
+
+
+def _encode_clean_jpeg(img, max_width=_VISION_MAX_WIDTH, quality=_VISION_JPEG_QUALITY):
+    orig_w, orig_h = img.size
+    if orig_w > max_width:
+        scale = max_width / float(orig_w)
+        work = img.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), _RESAMPLE_BILINEAR)
+    else:
+        work = img
+    if work.mode != "RGB":
+        work = work.convert("RGB")
+    buf = io.BytesIO()
+    work.save(buf, format="JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), work.size[0], work.size[1]
 
 
 def _format_elements_listing(elements):
@@ -3871,3 +3894,135 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
     except Exception as e:
         logger.error(f"Fast GUI execution error: {e}")
         return _resp(False, "error", f"Fast GUI error: {e}")
+
+
+def _capture_vision_frame_sync(target_hwnd=None):
+    t_start = time.perf_counter()
+    screenshot = _capture_rgb()
+    if screenshot is None:
+        return None
+
+    screen_size = screenshot.size
+    fg_info = _get_hwnd_window_info(target_hwnd, screen_size) if target_hwnd else _get_foreground_window_info(screen_size)
+    fg_hwnd = int(fg_info.get("hwnd") or 0)
+
+    if not fg_hwnd or fg_info.get("is_overlay") or _is_jarvis_or_terminal_window(fg_hwnd):
+        fallback_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
+        if fallback_hwnd:
+            fg_info = _get_hwnd_window_info(fallback_hwnd, screen_size)
+            fg_hwnd = int(fg_info.get("hwnd") or 0)
+
+    frame_hash = _compute_screen_hash(screenshot)
+    now_mono = time.monotonic()
+    now_wall = time.time()
+
+    with _VISION_LOCK:
+        if _VISION_FRAME_BUFFER and _VISION_FRAME_BUFFER[-1].get("hash") == frame_hash:
+            reused = _VISION_FRAME_BUFFER[-1]
+            reused["ts"] = now_mono
+            reused["wall_ts"] = now_wall
+            if fg_hwnd:
+                reused["hwnd"] = fg_hwnd
+                reused["title"] = str(fg_info.get("title") or reused.get("title") or "Unknown")[:80]
+                reused["process"] = str(fg_info.get("process") or reused.get("process") or "")
+            return dict(reused)
+
+    img_b64, enc_w, enc_h = _encode_clean_jpeg(screenshot)
+    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+
+    frame = {
+        "ts": now_mono,
+        "wall_ts": now_wall,
+        "hash": frame_hash,
+        "hwnd": fg_hwnd,
+        "title": str(fg_info.get("title") or "Unknown")[:80],
+        "process": str(fg_info.get("process") or ""),
+        "screen_size": screen_size,
+        "encoded_size": (enc_w, enc_h),
+        "img_b64": img_b64,
+    }
+
+    with _VISION_LOCK:
+        _VISION_FRAME_BUFFER.append(frame)
+
+    logger.debug(
+        f"Vision frame captured ({elapsed_ms}ms | {enc_w}x{enc_h}) | Window='{frame['title'][:40]}'"
+    )
+    return dict(frame)
+
+
+def prewarm_vision_frame(target_hwnd=None, async_run=True):
+    global _VISION_PREWARM_RUNNING, _VISION_PREWARM_START
+
+    now = time.monotonic()
+    with _VISION_LOCK:
+        if _VISION_PREWARM_RUNNING and (now - _VISION_PREWARM_START) < 1.2:
+            return
+        if _VISION_FRAME_BUFFER and (now - float(_VISION_FRAME_BUFFER[-1].get("ts", 0.0))) < 0.35:
+            return
+        _VISION_PREWARM_RUNNING = True
+        _VISION_PREWARM_START = now
+        _VISION_PREWARM_DONE.clear()
+
+    def _worker():
+        global _VISION_PREWARM_RUNNING
+        try:
+            _capture_vision_frame_sync(target_hwnd=target_hwnd)
+        except Exception as e:
+            logger.debug(f"Vision frame prewarm failed: {e}")
+        finally:
+            with _VISION_LOCK:
+                _VISION_PREWARM_RUNNING = False
+                _VISION_PREWARM_DONE.set()
+
+    if async_run:
+        threading.Thread(target=_worker, daemon=True, name="VisionFramePrewarm").start()
+    else:
+        _worker()
+
+
+def get_vision_frame(
+    max_age_s: float = 4.5,
+    force_refresh: bool = False,
+    include_previous: bool = False,
+    prev_max_age_s: float = 20.0,
+    target_hwnd: int = 0,
+):
+    if not force_refresh and not _VISION_PREWARM_DONE.is_set():
+        _VISION_PREWARM_DONE.wait(timeout=0.35)
+
+    frame = None
+    now_mono = time.monotonic()
+
+    if not force_refresh:
+        with _VISION_LOCK:
+            cand = dict(_VISION_FRAME_BUFFER[-1]) if _VISION_FRAME_BUFFER else None
+        if cand is not None and (now_mono - float(cand.get("ts", 0.0))) <= max_age_s:
+            cur_fg = capture_foreground_hwnd()
+            cand_hwnd = int(cand.get("hwnd") or 0)
+            if not cur_fg or not cand_hwnd or cur_fg == cand_hwnd:
+                frame = cand
+
+    if frame is None:
+        frame = _capture_vision_frame_sync(target_hwnd=target_hwnd or None)
+
+    if frame is None:
+        return None
+
+    out = dict(frame)
+    if include_previous:
+        with _VISION_LOCK:
+            prev_cand = dict(_VISION_FRAME_BUFFER[-2]) if len(_VISION_FRAME_BUFFER) >= 2 else None
+        if (
+            prev_cand is not None
+            and prev_cand.get("hash") != out.get("hash")
+            and (time.monotonic() - float(prev_cand.get("ts", 0.0))) <= prev_max_age_s
+        ):
+            out["previous_frame"] = prev_cand
+
+    return out
+
+
+def clear_vision_frame_buffer():
+    with _VISION_LOCK:
+        _VISION_FRAME_BUFFER.clear()

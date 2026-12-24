@@ -1483,6 +1483,15 @@ class UnifiedVoiceAssistant:
 
         active_brain = self._get_active_brain()
 
+        if active_brain != "agentic" and source in ("wake", "manual", "follow_up"):
+            try:
+                import core.brain.config as _cfg
+                if getattr(_cfg, "LIVE_VISION_ENABLED", True):
+                    from tools.SystemTools.GuiTools import prewarm_vision_frame
+                    prewarm_vision_frame(async_run=True)
+            except Exception:
+                pass
+
         if source in ("wake", "manual"):
             try:
                 from core.brain.config import FAST_PREWARM_ENABLED
