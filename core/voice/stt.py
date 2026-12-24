@@ -224,7 +224,107 @@ class DynamicVocabularyManager:
         "स्टॉप": "stop",
         "एग्जिट": "exit",
         "क्विट": "quit",
+        "लाइव": "live",
+        "विज़न": "vision",
+        "विजन": "vision",
+        "वीजन": "vision",
+        "ओन": "on",
+        "ऑन": "on",
+        "ऑफ": "off",
+        "ऑफ़": "off",
+        "स्क्रीन": "screen",
+        "टाइप": "type",
+        "पेज": "page",
+        "रेपो": "repo",
+        "अनस्टार": "unstar",
+        "अनिष्टार": "unstar",
+        "अनिस्टार": "unstar",
+        "स्टार": "star",
+        "बटन": "button",
+        "लिंक": "link",
+        "बॉक्स": "box",
+        "बार": "bar",
+        "एरर": "error",
+        "कोड": "code",
+        "डिज़ाइन": "design",
+        "डिजाइन": "design",
+        "लेआउट": "layout",
+        "चार्ट": "chart",
+        "ग्राफ": "graph",
+        "इमेज": "image",
+        "फोटो": "photo",
+        "ब्राउज़र": "browser",
+        "ब्राउजर": "browser",
+        "न्यू": "new",
+        "फिक्स": "fix",
+        "एडिट": "edit",
+        "यह": "ye",
+        "ये": "ye",
+        "इस": "is",
+        "उस": "us",
+        "उसमें": "usmein",
+        "इसमें": "ismein",
+        "में": "mein",
+        "पर": "par",
+        "पे": "pe",
+        "को": "ko",
+        "से": "se",
+        "का": "ka",
+        "की": "ki",
+        "के": "ke",
+        "और": "aur",
+        "क्या": "kya",
+        "क्यों": "kyun",
+        "कैसा": "kaisa",
+        "कैसी": "kaisi",
+        "कैसे": "kaise",
+        "कहाँ": "kahan",
+        "कहां": "kahan",
+        "लग": "lag",
+        "रहा": "raha",
+        "रही": "rahi",
+        "रहे": "rahe",
+        "है": "hai",
+        "हैं": "hain",
+        "था": "tha",
+        "थी": "thi",
+        "करो": "karo",
+        "कर": "kar",
+        "दो": "do",
+        "करदो": "kardo",
+        "खोलो": "kholo",
+        "खोल": "khol",
+        "बंद": "band",
+        "चालू": "chalu",
+        "शुरू": "shuru",
+        "चलाओ": "chalao",
+        "बजाओ": "bajao",
+        "बढ़ाओ": "badhao",
+        "कम": "kam",
+        "नीचे": "neeche",
+        "ऊपर": "upar",
+        "दिख": "dikh",
+        "दिखाओ": "dikhao",
+        "देखो": "dekho",
+        "बताओ": "batao",
+        "समझाओ": "samjhao",
+        "पढ़ो": "padho",
+        "लिखा": "likha",
+        "यहाँ": "yahan",
+        "यहां": "yahan",
+        "वहाँ": "wahan",
+        "वहां": "wahan",
+        "अभी": "abhi",
+        "पहले": "pehle",
+        "बदला": "badla",
+        "नया": "naya",
     }
+
+    PHRASE_PHONETIC_REPAIRS = (
+        (re.compile(r"\bown\s+(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\b", re.IGNORECASE), r"on \1"),
+        (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+own\b", re.IGNORECASE), r"\1 on"),
+        (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+of\b", re.IGNORECASE), r"\1 off"),
+    )
 
     DIRECT_PHONETIC_ALIASES = {
         "kaf": "kaif",
@@ -635,13 +735,15 @@ class DynamicVocabularyManager:
                 repaired.append(raw_tok)
                 continue
 
+            clean_suffix = suffix.replace("।", ".").replace("॥", ".")
+
             if low in self.DEVANAGARI_TECH_MAP:
                 fixed = self.DEVANAGARI_TECH_MAP[low]
-                repaired.append(f"{prefix}{fixed}{suffix}")
+                repaired.append(f"{prefix}{fixed}{clean_suffix}")
                 continue
 
             if not (low.isascii() and low.isalpha()):
-                repaired.append(raw_tok)
+                repaired.append(f"{prefix}{core}{clean_suffix}")
                 continue
 
             if low in self.DIRECT_PHONETIC_ALIASES:
@@ -667,7 +769,10 @@ class DynamicVocabularyManager:
             repaired.append(raw_tok)
 
         repaired = self._resolve_word_vs_world(repaired)
-        return " ".join(repaired).strip()
+        merged = " ".join(repaired).strip()
+        for pat, repl in self.PHRASE_PHONETIC_REPAIRS:
+            merged = pat.sub(repl, merged)
+        return merged.strip()
 
 
 class UnifiedVoiceAssistant:
@@ -686,6 +791,20 @@ class UnifiedVoiceAssistant:
         "chhod do", "no thanks", "nahi", "khatam",
         "बस", "बस करो", "रहने दो", "कुछ नहीं", "छोड़ दो", "नहीं", "खत्म", "ठीक है बस"
     }
+
+    WHISPER_HALLUCINATION_PHRASES = (
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subscribe to my channel",
+        "like and subscribe",
+        "subtitles by",
+        "translated by",
+        "amara.org",
+        "mbc news",
+        "देखने के लिए धन्यवाद",
+        "चैनल को सब्सक्राइब",
+    )
 
     _VIS_BANDS_HZ = (
         (95.0, 320.0),
@@ -1569,6 +1688,35 @@ class UnifiedVoiceAssistant:
             return False
         return bool(re.search(r"\bjarvis\b", clean_text))
 
+    def _is_hallucinated_transcript(self, text: str) -> bool:
+        clean = _CMD_PUNCT_RE.sub(" ", str(text or "").lower()).strip()
+        if not clean:
+            return False
+        words = clean.split()
+        if len(words) <= 12 and any(phrase in clean for phrase in self.WHISPER_HALLUCINATION_PHRASES):
+            return True
+        if len(words) >= 3:
+            consec = 1
+            for i in range(1, len(words)):
+                if words[i] == words[i - 1]:
+                    consec += 1
+                    if consec >= 3:
+                        return True
+                else:
+                    consec = 1
+        if len(words) >= 6:
+            bigram_counts = {}
+            for i in range(len(words) - 1):
+                bg = (words[i], words[i + 1])
+                bigram_counts[bg] = bigram_counts.get(bg, 0) + 1
+                if bigram_counts[bg] >= 3:
+                    return True
+        if len(words) >= 10:
+            unique_ratio = len(set(words)) / float(len(words))
+            if unique_ratio < 0.48:
+                return True
+        return False
+
     def _is_frame_clear_speech(self, pcm_data: bytes, raw_rms: float, strict: bool = False) -> bool:
         ambient = self.ambient_tracker.floor
         if self.silero_vad.available:
@@ -2010,7 +2158,11 @@ class UnifiedVoiceAssistant:
             self.command_queue.put("")
             return
 
-        if full_command and normalized_cmd not in self.IGNORE_COMMANDS and len(normalized_cmd) >= 2:
+        is_hallucinated = bool(full_command) and self._is_hallucinated_transcript(full_command)
+        if is_hallucinated:
+            logger.warning(f"🚫 Rejected Whisper hallucination loop -> '{full_command}'")
+
+        if full_command and not is_hallucinated and normalized_cmd not in self.IGNORE_COMMANDS and len(normalized_cmd) >= 2:
             logger.info(f"✅ Valid command accepted -> '{full_command}'")
             with self._state_lock:
                 self._follow_up_empty_streak = 0

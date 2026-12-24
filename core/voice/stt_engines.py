@@ -36,6 +36,9 @@ GROQ_WHISPER_MODEL = "whisper-large-v3"
 GROQ_WHISPER_FALLBACK_MODEL = "whisper-large-v3-turbo"
 
 _PUNCT_STRIP_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
+_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]"
+)
 
 _WHISPER_HALLUCINATION_EXACT = {
     "", "you", "thank you", "thanks", "thanks for watching",
@@ -234,9 +237,9 @@ class AmbientNoiseTracker:
 
 class GroqWhisperSTT:
     DEFAULT_PROMPT = (
-        "Jarvis, मैं Kaif Ansari हूँ। Chrome, Brave, Notepad, VSCode, GitHub, "
-        "YouTube, WhatsApp, Settings, Terminal, volume और brightness जैसे काम "
-        "Hinglish में बोलता हूँ — जैसे open करो, बंद कर दो, check करो, चलाओ।"
+        "Jarvis, Kaif Ansari speaking in Roman Hinglish: Chrome, Brave, Notepad, VSCode, "
+        "GitHub, YouTube, WhatsApp, Settings, Terminal, Live Vision, UI, screen, repo, "
+        "unstar, open karo, band kar do, check karo, samjhao, type karo, chalao."
     )
 
     def __init__(
@@ -343,7 +346,7 @@ class GroqWhisperSTT:
                 if len(extra_terms) >= 6:
                     break
             if extra_terms:
-                prompt = f"{prompt} {', '.join(extra_terms)}।"
+                prompt = f"{prompt} {', '.join(extra_terms)}."
         return prompt[:420], extra_terms
 
     @staticmethod
@@ -360,13 +363,13 @@ class GroqWhisperSTT:
         if text_joined in ("jarvis kaif ansari", "kaif ansari"):
             return True
 
-        if len(text_tokens) >= 5 and text_joined in prompt_joined:
+        if len(text_tokens) >= 7 and text_joined in prompt_joined:
             return True
 
         if len(text_tokens) >= 6:
             prompt_set = set(prompt_tokens)
             overlap = sum(1 for t in text_tokens if t in prompt_set) / float(len(text_tokens))
-            if overlap >= 0.85 and (avg_no_speech > 0.35 or len(text_tokens) >= 8):
+            if overlap >= 0.85 and (avg_no_speech > 0.35 or len(text_tokens) >= 9):
                 return True
 
         if extra_terms and len(text_tokens) >= 3:
@@ -390,18 +393,31 @@ class GroqWhisperSTT:
         if len(tokens) >= 4 and len(set(tokens)) == 1:
             return True
 
+        if len(tokens) >= 6:
+            bg_counts = {}
+            for i in range(len(tokens) - 1):
+                bg = (tokens[i], tokens[i + 1])
+                bg_counts[bg] = bg_counts.get(bg, 0) + 1
+                if bg_counts[bg] >= 3:
+                    return True
+
+        if len(tokens) >= 10 and (len(set(tokens)) / float(len(tokens))) < 0.48:
+            return True
+
         avg_no_speech = 0.0
         if segments:
             avg_no_speech = sum(float(s.get("no_speech_prob", 0.0) or 0.0) for s in segments) / len(segments)
             avg_logprob = sum(float(s.get("avg_logprob", 0.0) or 0.0) for s in segments) / len(segments)
             max_comp = max(float(s.get("compression_ratio", 0.0) or 0.0) for s in segments)
-            if max_comp > 2.45:
+            if max_comp > 2.40:
                 return True
-            if max_comp > 2.15 and avg_logprob < -0.65:
+            if max_comp > 2.10 and avg_logprob < -0.60:
                 return True
-            if avg_no_speech > 0.78 and avg_logprob < -0.80:
+            if avg_no_speech > 0.72 and avg_logprob < -0.75:
                 return True
-            if avg_no_speech > 0.88:
+            if avg_no_speech > 0.85:
+                return True
+            if avg_logprob < -1.15:
                 return True
 
         if self._is_prompt_leak(norm, prompt, extra_terms, avg_no_speech):
@@ -426,20 +442,25 @@ class GroqWhisperSTT:
         padded_pcm = self._pad_pcm_silence(norm_pcm, pad_ms=150)
         wav_bytes = self._pcm_to_wav_bytes(padded_pcm)
 
+        forced_lang = (os.getenv("GROQ_STT_LANGUAGE") or "").strip().lower()
+
         for model_name in models:
             t0 = time.perf_counter()
             try:
+                req_data = {
+                    "model": model_name,
+                    "prompt": prompt,
+                    "temperature": "0.0",
+                    "response_format": "verbose_json",
+                }
+                if forced_lang and forced_lang != "auto":
+                    req_data["language"] = forced_lang
+
                 resp = self._session.post(
                     GROQ_TRANSCRIPTION_URL,
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                    data={
-                        "model": model_name,
-                        "language": "hi",
-                        "prompt": prompt,
-                        "temperature": "0.0",
-                        "response_format": "verbose_json",
-                    },
+                    data=req_data,
                     timeout=(3.0, 12.0),
                 )
 
@@ -447,6 +468,24 @@ class GroqWhisperSTT:
                     payload = resp.json()
                     text = str(payload.get("text") or "").strip()
                     segments = payload.get("segments") or []
+
+                    if text and not forced_lang and _FOREIGN_SCRIPT_RE.search(text):
+                        retry_data = dict(req_data)
+                        retry_data["language"] = "en"
+                        retry_resp = self._session.post(
+                            GROQ_TRANSCRIPTION_URL,
+                            headers={"Authorization": f"Bearer {self.api_key}"},
+                            files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+                            data=retry_data,
+                            timeout=(3.0, 12.0),
+                        )
+                        if retry_resp.status_code == 200:
+                            retry_payload = retry_resp.json()
+                            retry_text = str(retry_payload.get("text") or "").strip()
+                            if retry_text and not _FOREIGN_SCRIPT_RE.search(retry_text):
+                                text = retry_text
+                                segments = retry_payload.get("segments") or []
+
                     elapsed_ms = int((time.perf_counter() - t0) * 1000)
                     if self._is_hallucination(text, segments, prompt, extra_terms):
                         logger.info(f"Groq Whisper [{model_name}] filtered hallucination ({elapsed_ms}ms): '{text}'")
