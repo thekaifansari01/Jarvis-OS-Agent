@@ -14,7 +14,14 @@ from core.ui.terminalUi import terminal_ui
 from core.ui.typing_status import update_typing_status, is_popup_running, launch_popup
 from core.ui.agent_status import update_fast_status
 from core.ui.telegram_status import send_telegram_update, clear_telegram_context
-from core.brain.Processor.FastBrain import fetch_from_groq, make_result, clean_json_string
+from core.brain.Processor.FastBrain import (
+    fetch_from_groq,
+    make_result,
+    clean_json_string,
+    is_live_vision_active,
+    set_live_vision_mode,
+    is_live_vision_query,
+)
 from core.brain.Processor.AgenticBrain import run_agentic_loop
 from core.brain.prompts import (
     VALID_PROMPT_DOMAINS,
@@ -153,7 +160,8 @@ class GenericSemanticRouter:
             "- Direct media playback: 'Play [song/video] on YouTube'.\n"
             "- Simple real-time web lookups: weather forecasts, live scores, quick definitions, or breaking news.\n"
             "- Simple factual 'How-to' queries: 'How to boil an egg', 'How to tie a tie'.\n"
-            "- Quick 1-4 step active-screen GUI actions: clicking a visible button/link, typing into a search/input box, scrolling, pressing shortcuts/tabs, toggling a UI switch, or switching/focusing an open window.\n\n"
+            "- Quick 1-6 step active-screen GUI actions: clicking a visible button/link, typing into a search/input box, scrolling, pressing shortcuts/tabs, toggling a UI switch, or switching/focusing an open window.\n"
+            "- Live active-screen visual Q&A: reading or explaining errors, code, charts, UI, or pages currently visible on screen (without editing files or running terminal commands).\n\n"
             "### AGENTIC BRAIN RULES (ROUTE TO 'AGENTIC' IF REQUIRED)\n"
             "- Technical/Complex 'How-to' queries: 'How does my database work', 'How to code this script'.\n"
             "- Mobile Device Control & File Transfers.\n"
@@ -162,9 +170,10 @@ class GenericSemanticRouter:
             "- Terminal commands, pip/npm, or git.\n"
             "- Long-term memory retrieval: searching personal facts, notes, vault, or calendar.\n"
             "- Advanced research: webpage scraping, arxiv search, YouTube transcript analysis, or deep research.\n"
-            "- Complex GUI workflows (downloading/installing apps, setup wizards, long multi-page forms, multi-app pipelines), image generation/editing, or visual screen/image analysis/explanation.\n\n"
+            "- Complex GUI workflows (downloading/installing apps, setup wizards, long multi-page forms, multi-app pipelines), image generation/editing, or inspecting saved local image files.\n\n"
             "### FEW-SHOT EXAMPLES\n"
             "User: 'Hello Jarvis, tumhe kisne banaya hai?' -> {\"route\": \"FAST\", \"english_query\": \"who created jarvis\", \"domains\": [\"creator_identity\"]}\n"
+            "User: 'Screen pe ye kya error aa raha hai samjhao' -> {\"route\": \"FAST\", \"english_query\": \"explain the error currently visible on screen\", \"domains\": [\"general_none\"]}\n"
             "User: 'Hi Jarvis, volume badha do' -> {\"route\": \"FAST\", \"english_query\": \"increase system volume\", \"domains\": [\"general_none\"]}\n"
             "User: 'Mera 7 din ka study plan banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"create a 7 day study schedule plan\", \"domains\": [\"scheduling\"]}\n"
             "User: 'Jarvis, Kaif ko email bhej do ki main late aaunga' -> {\"route\": \"AGENTIC\", \"english_query\": \"send email to Kaif about being late\", \"domains\": [\"communication\"]}\n"
@@ -340,10 +349,12 @@ _TIER1_SENSITIVE_PATTERNS = [
 
 _TIER1_AGENTIC_PATTERNS = [
     r'\b(write|run|execute|create|make|generate|edit|banao|likho|chalao|build|fix|debug).{0,35}(python|rust|php|html|css|js|javascript|typescript|script|code|file|folder|dir|react|app|server|api|backend|dashboard|website|image|photo|picture|pic|wallpaper|logo|poster|art|illustration)\b',
+    r'\b(python|rust|php|html|css|js|javascript|typescript|script|code|file|folder|dir|react|server|api|backend|dashboard|website).{0,35}(write|run|execute|create|make|generate|edit|banao|likho|chalao|build|fix|debug|modify|refactor)\b',
     r'\b(image|photo|picture|pic|wallpaper|logo|poster|art|illustration).{0,30}(generate|create|make|edit|banao|bana\s*do|bnado)\b',
     r'\b(send|write|bhejo|bhej|read|check|fetch|draft|reply).{0,30}(email|mail|gmail|whatsapp|msg|message|telegram|inbox|chat)\b',
     r'\b(email|mail|gmail|whatsapp|telegram).{0,30}(bhejo|bhej|send|check|padho|read|fetch|dikhao|history)\b',
-    r'\b(analyze|analyse|read|describe|explain|dekho|dikhao|batao).{0,30}(image|photo|picture|screenshot|screen\s+pe\s+kya|what\s+is\s+on\s+(?:my\s+)?screen)\b',
+    r'\b(analyze|analyse|read|describe|explain|dekho|dikhao|batao).{0,30}(?:this\s+|saved\s+|last\s+)?(image|photo|picture|pic)\b',
+    r'\b(image|photo|picture|pic).{0,30}(analyze|analyse|read|describe|explain|dekho|dikhao|batao)\b',
     r'\b(search|find|check|yaad|recall|batao|kahan).{0,30}(memory|history|vault|notes|kal|parso|pichle|last\s+week)\b',
     r'\b(mere|mera|meri|my)\s+(father|papa|mother|mummy|brother|bhai|sister|behen|friend|dost|college|school|number|phone|email|birthday|dob|city|address|laptop|project|bare\s+mein)\b',
     r'\b(terminal|cmd|powershell|pip\s+install|npm\s+install|git\s+(?:clone|pull|push|commit|status)|subprocess)\b',
@@ -407,6 +418,12 @@ def _classify_local_route_confident(command: str) -> Optional[str]:
             if not has_chain and len(cmd_lower) <= 130:
                 return "FAST"
             return None
+
+    if is_live_vision_query(cmd_lower) and not has_chain and len(cmd_lower) <= 180:
+        return "FAST"
+
+    if is_live_vision_active() and not has_chain and len(cmd_lower) <= 180:
+        return "FAST"
 
     if FAST_GUI_ENABLED and len(cmd_lower) <= 130:
         for pattern in _TIER1_FAST_GUI_PATTERNS:
@@ -596,6 +613,61 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
         return None
 
     start_ts = time.perf_counter()
+
+    _lv_on = re.match(
+        r"^(?:(?:turn\s+on|start|enable|activate)\s+(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)|"
+        r"(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)\s+(?:on|start|chalu|enable|activate|shuru)(?:\s+kar(?:o|do)?)?)$",
+        cleaned,
+    )
+    if _lv_on:
+        ok, status_code = set_live_vision_mode(True)
+        if ok:
+            try:
+                ephemeral = memory_instance.ephemeral if (memory_instance and hasattr(memory_instance, "ephemeral")) else {}
+                if isinstance(ephemeral, dict) and ephemeral.get("command_source") == "voice" and not ephemeral.get("command_mute_voice"):
+                    from core.voice.stt import open_follow_up_window
+                    open_follow_up_window(duration_s=10.0)
+            except Exception:
+                pass
+            return _finalize_reflex_response(
+                "[cheerful] Live screen vision on kar diya — ab jo screen pe dikh raha hai seedha poochho.",
+                start_ts,
+                "live_vision",
+                "live vision on",
+                memory_instance=memory_instance,
+                metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Live Vision ON"]},
+                show_popup=False,
+            )
+        reason_reply = (
+            "[calm] Bhai, LIVE_VISION_ENABLED .env mein off hai."
+            if status_code == "disabled"
+            else "[sad] Bhai, screen vision ke liye .env mein GROQ_API_KEY, GEMINI_API_KEY, ya VISION_API_KEY add karo."
+        )
+        return _finalize_reflex_response(
+            reason_reply,
+            start_ts,
+            "live_vision",
+            f"live vision unavailable ({status_code})",
+            memory_instance=memory_instance,
+            show_popup=False,
+        )
+
+    _lv_off = re.match(
+        r"^(?:(?:turn\s+off|stop|disable|deactivate|close)\s+(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)|"
+        r"(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)\s+(?:off|stop|band|disable|deactivate)(?:\s+kar(?:o|do)?)?)$",
+        cleaned,
+    )
+    if _lv_off:
+        set_live_vision_mode(False)
+        return _finalize_reflex_response(
+            "[calm] Live screen vision band kar diya.",
+            start_ts,
+            "live_vision",
+            "live vision off",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Live Vision OFF"]},
+            show_popup=False,
+        )
 
     app_reflex = _try_reflex_open_close_apps(cleaned, start_ts, memory_instance)
     if app_reflex is not None:

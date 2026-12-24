@@ -25,6 +25,14 @@ from core.brain.config import (
     FAST_GUI_MAX_STEPS,
     FAST_GUI_VISION_MODE,
     FAST_PREWARM_ENABLED,
+    LIVE_VISION_ENABLED,
+    LIVE_VISION_TTL_SECONDS,
+    VISION_API_KEY,
+    VISION_ENDPOINT,
+    VISION_MODEL,
+    GROQ_VISION_MODEL,
+    GEMINI_VISION_MODEL,
+    GEMINI_API_KEY,
     PRIMARY_API_KEY,
     PRIMARY_BASE_URL,
     PRIMARY_MODEL,
@@ -42,8 +50,11 @@ FAST_MODEL = FAST_BRAIN_MODEL
 _STATE_LOCK = threading.Lock()
 _THINKING_UNSUPPORTED_KEYS = set()
 _VISION_UNSUPPORTED_KEYS = set()
+_VISION_TOOLS_UNSUPPORTED_KEYS = set()
 _PROVIDER_COOLDOWN_UNTIL: Dict[Tuple[str, str], float] = {}
 _PROVIDER_COOLDOWN_SECONDS = 60.0
+_LIVE_VISION_UNTIL = 0.0
+_LIVE_VISION_AURA_TIMER = None
 
 FAST_SEARCH_SUMMARY_PROMPT = (
     "You are Jarvis, an ultra-fast, sharp, witty AI assistant built by Kaif Ansari (Mindly). "
@@ -77,7 +88,25 @@ _HALLUCINATED_ACTION_RE = re.compile(
 )
 
 _LEAKED_INTERNAL_TAG_RE = re.compile(
-    r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
+    r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|LIVE_VISION_SCREEN|LIVE_VISION_PREV_FRAME|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
+    re.IGNORECASE,
+)
+
+_VISION_QUERY_RE = re.compile(
+    r"(?:\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|look\s+at\s+(?:my\s+)?screen|can\s+you\s+see\s+(?:my\s+)?screen|"
+    r"read\s+(?:my\s+|this\s+)?(?:screen|page|error)|explain\s+(?:this\s+|the\s+)?(?:screen|error|code|chart|graph|ui|page)|"
+    r"summarize\s+(?:this\s+|the\s+)?(?:screen|page)|what\s+is\s+this\s+error|what(?:'s|\s+is)\s+wrong\s+(?:here|on\s+(?:my\s+)?screen)|"
+    r"screen\s+pe\s+kya|screen\s+par\s+kya|screen\s+dekh|screen\s+padh|screen\s+samjha|screen\s+bata|"
+    r"tumhe\s+screen\s+dikh|screen\s+dikh\s+rah[ai]|kya\s+dikh\s+raha\s+hai|yahan\s+kya\s+likha|"
+    r"(?:ye|yeh|is)\s+(?:kya\s+)?error|error\s+(?:kya|kyun|samjha|bata)|"
+    r"(?:ye|yeh|is)\s+(?:ui|design|layout|page|chart|graph)\s+(?:kaisa|kaisi|samjha|bata|summary)|"
+    r"abhi\s+jo\s+(?:error|popup|message)\s+aaya)\b)",
+    re.IGNORECASE,
+)
+
+_VISION_PREV_FRAME_RE = re.compile(
+    r"\b(abhi\s+jo|just\s+(?:popped|appeared|disappeared|flashed|changed)|gayab\s+ho\s+gaya|"
+    r"kya\s+badla|what\s+changed|pehle\s+kya\s+tha|before\s+this)\b",
     re.IGNORECASE,
 )
 
@@ -201,8 +230,165 @@ def _build_provider_pool() -> List[Tuple[Any, str, str, str]]:
     return pool
 
 
+def _resolve_groq_vision_key() -> str:
+    env_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    if FAST_BRAIN_API_KEY and "api.groq.com" in str(FAST_BRAIN_ENDPOINT or "").lower():
+        return str(FAST_BRAIN_API_KEY).strip()
+    return ""
+
+
+def _build_vision_provider_pool(base_pool: List[Tuple[Any, str, str, str]]) -> List[Tuple[Any, str, str, str]]:
+    pool: List[Tuple[Any, str, str, str]] = []
+    seen = set()
+
+    groq_key = _resolve_groq_vision_key()
+    candidates = [
+        ("vision_custom", VISION_API_KEY, VISION_ENDPOINT, VISION_MODEL, 22.0),
+        ("groq_vision", groq_key, "https://api.groq.com/openai/v1", GROQ_VISION_MODEL, 22.0),
+        ("gemini_vision", GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/openai", GEMINI_VISION_MODEL, 22.0),
+    ]
+
+    for label, api_key, base_url, model, timeout_s in candidates:
+        if not api_key or not base_url or not model:
+            continue
+        norm_url = str(base_url).rstrip("/")
+        key = (norm_url.lower(), str(model).strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            client = openai.OpenAI(
+                api_key=api_key,
+                base_url=norm_url,
+                timeout=timeout_s,
+                max_retries=0,
+            )
+            pool.append((client, norm_url, str(model).strip(), label))
+        except Exception as e:
+            logger.warning(f"Failed initializing Vision provider '{label}': {e}")
+
+    for spec in base_pool:
+        key = (str(spec[1]).rstrip("/").lower(), str(spec[2]).strip().lower())
+        if key not in seen:
+            seen.add(key)
+            pool.append(spec)
+
+    return pool
+
+
 _PROVIDER_POOL = _build_provider_pool()
+_VISION_PROVIDER_POOL = _build_vision_provider_pool(_PROVIDER_POOL)
 fast_client = _PROVIDER_POOL[0][0] if _PROVIDER_POOL else None
+
+
+def is_live_vision_query(command: str) -> bool:
+    if not LIVE_VISION_ENABLED:
+        return False
+    return bool(_VISION_QUERY_RE.search(command or ""))
+
+
+def _wants_previous_vision_frame(command: str) -> bool:
+    return bool(_VISION_PREV_FRAME_RE.search(command or ""))
+
+
+def _get_ordered_vision_providers() -> List[Tuple[Any, str, str, str]]:
+    if not _VISION_PROVIDER_POOL:
+        return []
+    now = time.monotonic()
+    healthy = []
+    cooling = []
+    with _STATE_LOCK:
+        for spec in _VISION_PROVIDER_POOL:
+            key = _provider_key(spec[1], spec[2])
+            if key in _VISION_UNSUPPORTED_KEYS:
+                continue
+            until = _PROVIDER_COOLDOWN_UNTIL.get(key, 0.0)
+            if now < until:
+                cooling.append((until, spec))
+            else:
+                healthy.append(spec)
+    cooling.sort(key=lambda item: item[0])
+    return healthy + [spec for _, spec in cooling]
+
+
+def has_vision_provider() -> bool:
+    return bool(_get_ordered_vision_providers())
+
+
+def _expire_live_vision_aura() -> None:
+    global _LIVE_VISION_UNTIL, _LIVE_VISION_AURA_TIMER
+    expired = False
+    with _STATE_LOCK:
+        if time.monotonic() >= _LIVE_VISION_UNTIL:
+            _LIVE_VISION_UNTIL = 0.0
+            _LIVE_VISION_AURA_TIMER = None
+            expired = True
+    if expired:
+        try:
+            from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+            sync_gui_aura_for_foreground(active=False, owner="live_vision")
+        except Exception:
+            pass
+
+
+def is_live_vision_active() -> bool:
+    if not LIVE_VISION_ENABLED:
+        return False
+    with _STATE_LOCK:
+        return time.monotonic() < _LIVE_VISION_UNTIL
+
+
+def set_live_vision_mode(enabled: bool, ttl_seconds: Optional[float] = None) -> Tuple[bool, str]:
+    global _LIVE_VISION_UNTIL, _LIVE_VISION_AURA_TIMER
+    if enabled:
+        if not LIVE_VISION_ENABLED:
+            return False, "disabled"
+        if not has_vision_provider():
+            return False, "no_provider"
+        ttl = float(ttl_seconds or LIVE_VISION_TTL_SECONDS)
+        with _STATE_LOCK:
+            if _LIVE_VISION_AURA_TIMER is not None:
+                try:
+                    _LIVE_VISION_AURA_TIMER.cancel()
+                except Exception:
+                    pass
+            _LIVE_VISION_UNTIL = time.monotonic() + ttl
+            t = threading.Timer(ttl + 0.5, _expire_live_vision_aura)
+            t.daemon = True
+            t.start()
+            _LIVE_VISION_AURA_TIMER = t
+        try:
+            from tools.SystemTools.GuiTools import prewarm_vision_frame, sync_gui_aura_for_foreground
+            prewarm_vision_frame(async_run=True)
+            sync_gui_aura_for_foreground(active=True, mode="search", owner="live_vision", scope="full")
+        except Exception:
+            pass
+        logger.info(f"Live Screen Vision Co-Pilot ENABLED (ttl={int(ttl)}s).")
+        return True, "on"
+
+    with _STATE_LOCK:
+        _LIVE_VISION_UNTIL = 0.0
+        if _LIVE_VISION_AURA_TIMER is not None:
+            try:
+                _LIVE_VISION_AURA_TIMER.cancel()
+            except Exception:
+                pass
+            _LIVE_VISION_AURA_TIMER = None
+    try:
+        from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground, clear_vision_frame_buffer
+        sync_gui_aura_for_foreground(active=False, owner="live_vision")
+        clear_vision_frame_buffer()
+    except Exception:
+        pass
+    logger.info("Live Screen Vision Co-Pilot DISABLED.")
+    return True, "off"
+
+
+def refresh_live_vision_ttl() -> None:
+    if is_live_vision_active():
+        set_live_vision_mode(True, ttl_seconds=LIVE_VISION_TTL_SECONDS)
 
 
 def make_result(response, **kwargs):
@@ -732,6 +918,19 @@ def _stream_completion(
     return buffer, tool_calls_map, aborted
 
 
+def _is_tools_unsupported_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    markers = (
+        "does not support tools",
+        "tool use is not supported",
+        "function calling is not supported",
+        "tools are not supported",
+        "unsupported parameter: tools",
+        "no endpoints found that support tool use",
+    )
+    return any(m in low for m in markers)
+
+
 def _invoke_fast_llm(
     messages: List[Dict[str, Any]],
     tools: Optional[list] = None,
@@ -743,8 +942,11 @@ def _invoke_fast_llm(
     reply_prefix: str = "",
     check_abort: bool = False,
     tool_choice: str = "auto",
+    prefer_vision_pool: bool = False,
 ) -> Tuple[str, Dict[int, Dict[str, str]], bool]:
-    ordered_specs = _get_ordered_providers()
+    ordered_specs = _get_ordered_vision_providers() if prefer_vision_pool else _get_ordered_providers()
+    if not ordered_specs and prefer_vision_pool:
+        ordered_specs = _get_ordered_providers()
     if not ordered_specs:
         raise RuntimeError("No Fast Brain provider client configured.")
 
@@ -768,6 +970,9 @@ def _invoke_fast_llm(
         supports_parallel_flag = ("api.groq.com" in endpoint_l) or ("api.openai.com" in endpoint_l)
         tool_retry_done = False
         active_tool_choice = tool_choice
+        with _STATE_LOCK:
+            allow_tools_for_spec = _provider_key(endpoint, model) not in _VISION_TOOLS_UNSUPPORTED_KEYS
+        active_tools = tools if (tools is not None and (not prefer_vision_pool or allow_tools_for_spec)) else None
 
         for _ in range(3):
             if is_fast_gui_aborted is not None and is_fast_gui_aborted():
@@ -781,8 +986,8 @@ def _invoke_fast_llm(
             }
             if max_tokens is not None:
                 req_kwargs["max_tokens"] = max_tokens
-            if tools is not None:
-                req_kwargs["tools"] = tools
+            if active_tools is not None:
+                req_kwargs["tools"] = active_tools
                 req_kwargs["tool_choice"] = active_tool_choice
                 if supports_parallel_flag:
                     req_kwargs["parallel_tool_calls"] = True
@@ -827,8 +1032,19 @@ def _invoke_fast_llm(
                     logger.info(f"Fast Brain ({model}) ignored thinking override — retrying cleanly.")
                     continue
 
+                if active_tools is not None and prefer_vision_pool and _is_tools_unsupported_error(err_str):
+                    with _STATE_LOCK:
+                        _VISION_TOOLS_UNSUPPORTED_KEYS.add(_provider_key(endpoint, model))
+                    active_tools = None
+                    logger.info(f"Vision provider ({model}) does not support tools — retrying direct visual answer.")
+                    continue
+
                 if _is_vision_error(err_str) and any(isinstance(m.get("content"), list) for m in working_messages):
                     _mark_fast_vision_unsupported(endpoint, model)
+                    if prefer_vision_pool and (spec_idx + 1 < total_specs):
+                        next_model = ordered_specs[spec_idx + 1][2]
+                        logger.info(f"Vision provider ({model}) rejected image — switching to {next_model}.")
+                        break
                     working_messages = _strip_images_from_messages(working_messages)
                     logger.info(f"Fast Brain ({model}) is text-only — switched Fast GUI to text mode.")
                     continue
@@ -1383,6 +1599,32 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 gui_hist.pop()
             recent_messages = gui_hist
 
+        is_live_copilot = is_live_vision_active()
+        is_explicit_visual_qa = is_live_vision_query(raw_command)
+        is_visual_qa = (
+            LIVE_VISION_ENABLED
+            and (not is_proactive_reveal)
+            and (not is_gui_likely)
+            and (is_explicit_visual_qa or (is_live_copilot and not _needs_action_tool(raw_command)))
+        )
+
+        if is_visual_qa and is_live_copilot:
+            refresh_live_vision_ttl()
+
+        if is_visual_qa and is_explicit_visual_qa and not has_vision_provider():
+            no_vis_msg = "[calm] Bhai, screen dekhne ke liye .env mein GROQ_API_KEY, GEMINI_API_KEY, ya VISION_API_KEY add karo."
+            if not is_remote_silent:
+                update_fast_reply(no_vis_msg, streaming=False, auto_hide_ms=4200)
+            terminal_ui.show_response(
+                no_vis_msg,
+                brain="FAST",
+                elapsed_s=time.perf_counter() - start_ts,
+                tags=response_tags,
+            )
+            send_telegram_update(final_response=no_vis_msg)
+            clear_telegram_context()
+            return make_result(no_vis_msg, priority="high", agent_executed=True)
+
         if not is_remote_silent:
             if is_gui_likely:
                 update_fast_status(
@@ -1394,6 +1636,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     show_esc=not skip_init_snapshot,
                     aura=None,
                 )
+            elif is_visual_qa:
+                update_fast_status("search", "Live Vision", "Reading screen", aura=False)
             elif is_proactive_reveal:
                 update_fast_status("thinking", "Fast Brain", "Reading message", aura=False)
             else:
@@ -1401,6 +1645,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
         initial_screen_block = ""
         initial_screen_img_b64 = None
+        initial_vision_images: List[str] = []
 
         if is_gui_likely and not skip_init_snapshot:
             try:
@@ -1453,9 +1698,41 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             user_block_parts.append(initial_screen_block)
         user_block_parts.append(f"[USER MESSAGE]\n{raw_command}")
 
+        if is_visual_qa and has_vision_provider():
+            try:
+                from tools.SystemTools.GuiTools import get_vision_frame
+                want_prev = _wants_previous_vision_frame(raw_command)
+                v_frame = get_vision_frame(max_age_s=4.5, include_previous=want_prev)
+                if v_frame and v_frame.get("img_b64"):
+                    v_title = str(v_frame.get("title") or "Unknown")
+                    v_proc = str(v_frame.get("process") or "")
+                    v_sz = v_frame.get("screen_size") or (0, 0)
+                    proc_part = f" ({v_proc})" if v_proc else ""
+                    prev_frame = v_frame.get("previous_frame")
+                    if prev_frame and prev_frame.get("img_b64"):
+                        initial_vision_images.append(prev_frame["img_b64"])
+                        user_block_parts.insert(
+                            -1,
+                            f"[LIVE_VISION_PREV_FRAME]\nEarlier Window: \"{prev_frame.get('title', 'Unknown')}\"",
+                        )
+                    initial_vision_images.append(v_frame["img_b64"])
+                    user_block_parts.insert(
+                        -1,
+                        f"[LIVE_VISION_SCREEN]\nActive Window: \"{v_title}\"{proc_part} | Screen: {v_sz[0]}x{v_sz[1]} | "
+                        f"Clean unmarked screenshot attached for direct visual Q&A.",
+                    )
+            except Exception as v_err:
+                logger.warning(f"Live vision frame attach skipped: {v_err}")
+
+        use_vision_pool = bool(is_visual_qa and initial_vision_images)
         user_text_payload = "\n\n".join(user_block_parts)
-        if initial_screen_img_b64:
+        if initial_vision_images:
             first_user_content: Any = [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                for b64 in initial_vision_images
+            ] + [{"type": "text", "text": user_text_payload}]
+        elif initial_screen_img_b64:
+            first_user_content = [
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{initial_screen_img_b64}"}},
                 {"type": "text", "text": user_text_payload},
             ]
@@ -1467,14 +1744,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.append({"role": "user", "content": first_user_content})
 
         tools = None if is_proactive_reveal else _build_fast_brain_tools()
-        is_action_likely = (not is_proactive_reveal) and (is_gui_likely or _needs_action_tool(raw_command))
+        is_action_likely = (not is_proactive_reveal) and (not use_vision_pool) and (is_gui_likely or _needs_action_tool(raw_command))
         allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
 
-        ordered_now = _get_ordered_providers()
+        ordered_now = _get_ordered_vision_providers() if use_vision_pool else _get_ordered_providers()
         active_model_name = ordered_now[0][2] if ordered_now else FAST_MODEL
         logger.info(
             f"📤 Sending to Fast Brain | model={active_model_name} | history_turns={len(recent_messages)} | "
-            f"gui_ctx={bool(initial_screen_block)} | img={bool(initial_screen_img_b64)} | proactive_reveal={is_proactive_reveal}"
+            f"gui_ctx={bool(initial_screen_block)} | img={bool(initial_screen_img_b64 or initial_vision_images)} | "
+            f"live_vision={use_vision_pool} | proactive_reveal={is_proactive_reveal}"
         )
 
         max_reflex_steps = 1 if is_proactive_reveal else FAST_GUI_MAX_STEPS
@@ -1510,6 +1788,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 allow_live_popup=allow_live_popup,
                 check_abort=guard_started,
                 tool_choice=step_tool_choice,
+                prefer_vision_pool=(use_vision_pool and step_idx == 1),
             )
 
             if stream_aborted:
