@@ -170,7 +170,7 @@ _FAST_UIA_BUDGET_S = 0.38
 _FAST_BROWSER_UIA_BUDGET_S = 0.48
 _FAST_JPEG_MAX_WIDTH = 1280
 _FAST_JPEG_QUALITY = 80
-_MAX_FAST_OCR_WIDTH = 640
+_MAX_FAST_OCR_WIDTH = 800
 
 _VK_ESCAPE = 0x1B
 
@@ -3411,17 +3411,32 @@ def _build_fast_snapshot_sync(
             target_hwnd=fg_hwnd or target_hwnd,
         )
 
-    run_ocr = (ocr_req == "on") or (ocr_req == "auto" and len(uia_els) == 0 and not encode_image)
+    body_top_y = int(screen_size[1] * 0.14)
+    body_uia_count = sum(1 for el in uia_els if _element_center(el)[1] > body_top_y)
+    needs_browser_body_ocr = is_browser and (body_uia_count < 6)
+    needs_sparse_app_ocr = (len(uia_els) < 4) or (body_uia_count < 2 and len(uia_els) < 10)
+    run_ocr = (ocr_req == "on") or (ocr_req == "auto" and (needs_browser_body_ocr or needs_sparse_app_ocr))
+
     text_els = []
     ocr_used = False
     if run_ocr:
         ocr_used = True
+        ocr_crop = crop_rect
+        if ocr_req == "auto" and is_browser and len(uia_els) >= 4:
+            top_cut = int(screen_size[1] * 0.11)
+            if ocr_crop is None:
+                ocr_crop = (0, top_cut, screen_size[0], screen_size[1])
+            else:
+                cx1, cy1, cx2, cy2 = ocr_crop
+                ny1 = max(cy1, top_cut)
+                if (cy2 - ny1) >= 120:
+                    ocr_crop = (cx1, ny1, cx2, cy2)
         unexcluded_overlay_rects = [
             ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
         ]
         text_els = _detect_text_elements(
             screenshot,
-            crop_rect,
+            ocr_crop,
             1.0,
             unexcluded_overlay_rects,
             max_width=_MAX_FAST_OCR_WIDTH,
@@ -3521,7 +3536,7 @@ def get_fast_snapshot(
     target_hwnd: int = 0,
 ):
     if not force_refresh and not _FAST_PREWARM_DONE.is_set():
-        _FAST_PREWARM_DONE.wait(timeout=0.55)
+        _FAST_PREWARM_DONE.wait(timeout=0.90)
 
     snap = None
     if not force_refresh and scope == "auto" and ocr_mode == "auto":
@@ -3617,6 +3632,52 @@ def _wait_for_fast_settle(
         prev_img = curr_img
 
     return prev_img, changed
+
+
+_FOCUS_SHIFT_HOTKEYS = (
+    frozenset({"ctrl", "t"}),
+    frozenset({"ctrl", "l"}),
+    frozenset({"ctrl", "n"}),
+    frozenset({"ctrl", "w"}),
+    frozenset({"ctrl", "k"}),
+    frozenset({"ctrl", "f"}),
+    frozenset({"ctrl", "shift", "t"}),
+    frozenset({"alt", "tab"}),
+    frozenset({"alt", "d"}),
+    frozenset({"win", "r"}),
+)
+
+
+def _sequence_step_settle_s(sub: dict, next_sub: dict = None, default_s: float = 0.04) -> float:
+    try:
+        explicit = float(sub.get("wait_after_action") or 0.0)
+        if explicit > 0.0:
+            return max(0.04, min(explicit, 3.0))
+    except (ValueError, TypeError):
+        pass
+
+    act = str(sub.get("action") or "").strip()
+    if act == "focus_window":
+        return 0.20
+
+    if act == "hotkey":
+        raw_keys = sub.get("keys")
+        if isinstance(raw_keys, str):
+            k_list = [k.strip().lower() for k in re.split(r"[\s+,]+", raw_keys) if k.strip()]
+        elif isinstance(raw_keys, list):
+            k_list = [str(k).strip().lower() for k in raw_keys if str(k or "").strip()]
+        else:
+            k_list = []
+        norm_set = frozenset(_KEY_ALIASES.get(k, k) for k in k_list)
+        if norm_set in _FOCUS_SHIFT_HOTKEYS:
+            return 0.18
+
+    if act in ("click_by_id", "double_click_by_id", "click", "left_click", "double_click"):
+        next_act = str((next_sub or {}).get("action") or "").strip()
+        if next_act in ("type", "hotkey", "press_key"):
+            return 0.08
+
+    return default_s
 
 
 def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
@@ -3798,7 +3859,8 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
                 if target_xy is not None:
                     last_target_xy = target_xy
                 if idx < len(steps):
-                    time.sleep(0.04)
+                    next_step = steps[idx] if isinstance(steps[idx], dict) else None
+                    time.sleep(_sequence_step_settle_s(sub, next_step, default_s=0.04))
 
             _invalidate_all_caches()
 

@@ -95,6 +95,15 @@ _HALLUCINATED_ACTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_STALLING_ACTION_RE = re.compile(
+    r"\b(let\s+me\s+(?:fix|click|try|do|tap|press|type|unstar|star|open|close|scroll|select|retry)|"
+    r"i(?:'ll|\s+will)\s+(?:fix|click|try|do|tap|press|type|unstar|star|open|close|scroll|select|retry)|"
+    r"missed\s+the\s+(?:coordinates|element|button|target)|"
+    r"abhi\s+(?:kar|fix|click|unstar|star|type)\s+rah[aei]|"
+    r"right\s+now\s*[.!]*$|ek\s+second\s+ruk(?:na|o)?|one\s+second\s*[.!]*$)\b",
+    re.IGNORECASE,
+)
+
 _LEAKED_INTERNAL_TAG_RE = re.compile(
     r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|LIVE_VISION_SCREEN|LIVE_VISION_PREV_FRAME|CLEAN_INTENT|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
     re.IGNORECASE,
@@ -1796,8 +1805,11 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         handoff_steps: List[str] = []
         final_response_text = ""
         executed_any_tool = False
+        succeeded_any_tool = False
         used_quick_search = False
-        hallucination_retried = False
+        last_tool_failed = False
+        recovery_retries = 0
+        force_tool_next = False
         hud_terminal_emitted = False
 
         for step_idx in range(1, max_reflex_steps + 1):
@@ -1812,8 +1824,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             use_stream = is_proactive_reveal or (not is_action_likely and step_idx == 1)
             step_max_tokens = FAST_BRAIN_MAX_TOKENS
-            step_temp = 0.0 if hallucination_retried else (0.2 if is_proactive_reveal else (0.15 if not use_stream else 0.35))
-            step_tool_choice = "required" if (hallucination_retried and not executed_any_tool and tools is not None) else "auto"
+            step_temp = 0.0 if (force_tool_next or last_tool_failed) else (0.2 if is_proactive_reveal else (0.15 if not use_stream else 0.35))
+            step_tool_choice = "required" if (force_tool_next and tools is not None) else "auto"
+            force_tool_next = False
 
             final_text, tool_calls_map, stream_aborted = _invoke_fast_llm(
                 messages=messages,
@@ -1842,42 +1855,70 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             if not has_tool_calls:
                 stripped_reply = final_text.strip()
-                bad_no_tool = bool(stripped_reply) and (
+                looks_like_fake_or_stall = bool(stripped_reply) and (
                     _HALLUCINATED_ACTION_RE.search(stripped_reply) is not None
+                    or _STALLING_ACTION_RE.search(stripped_reply) is not None
                     or _has_degenerate_output(stripped_reply)
                 )
-                if (
-                    is_action_likely
-                    and not executed_any_tool
-                    and not hallucination_retried
-                    and step_idx < max_reflex_steps
-                    and bad_no_tool
-                ):
-                    hallucination_retried = True
+                is_stalling_after_error = last_tool_failed and looks_like_fake_or_stall
+                is_unexecuted_hallucination = is_action_likely and (not succeeded_any_tool) and looks_like_fake_or_stall
+
+                if (is_stalling_after_error or is_unexecuted_hallucination) and recovery_retries < 2 and step_idx < max_reflex_steps:
+                    recovery_retries += 1
+                    force_tool_next = True
                     ordered_cur = _get_ordered_providers()
-                    if len(ordered_cur) > 1:
+                    should_cooldown = (len(ordered_cur) > 1) and ((not last_tool_failed) or recovery_retries >= 2)
+                    if should_cooldown:
                         _mark_provider_cooldown(ordered_cur[0][1], ordered_cur[0][2], _PROVIDER_COOLDOWN_SECONDS)
                         logger.warning(
-                            f"⚠️ Fast Brain ({ordered_cur[0][2]}) claimed action or degenerated with 0 tool calls — "
-                            f"cooling down and retrying on {ordered_cur[1][2]}."
+                            f"⚠️ Fast Brain ({ordered_cur[0][2]}) stalled/claimed action with 0 tool calls "
+                            f"(retry {recovery_retries}/2) — cooling down and switching to {ordered_cur[1][2]}."
                         )
                     else:
-                        logger.warning("⚠️ Fast Brain claimed action or degenerated with 0 tool calls — running corrective turn.")
-                    safe_prev = _sanitize_fast_reply(stripped_reply)[:240] or "Opening requested app."
+                        logger.warning(
+                            f"⚠️ Fast Brain stalled/claimed action with 0 tool calls "
+                            f"(retry {recovery_retries}/2, last_tool_failed={last_tool_failed}) — forcing corrective tool call."
+                        )
+                    safe_prev = _sanitize_fast_reply(stripped_reply)[:240] or "Retrying requested action."
                     messages.append({"role": "assistant", "content": safe_prev})
-                    correction_prompt = (
-                        "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui or system_controller. "
-                        "NOTHING was executed! You MUST invoke gui (call focus_window first if the target app is in [OPEN_WINDOWS]) "
-                        "or system_controller now, OR call escalate_to_agentic, OR honestly tell the user the target is not visible."
-                        if is_gui_likely
-                        else (
+                    if last_tool_failed:
+                        correction_prompt = (
+                            "[SYSTEM CORRECTION] Your previous tool call FAILED and NOTHING was executed. "
+                            "Do NOT apologize or promise to do it in plain text. "
+                            "You MUST invoke the corrected 'gui' call RIGHT NOW using a valid element_id + expected_text "
+                            "from Detected Elements (or exact integer x and y), OR call 'escalate_to_agentic'."
+                        )
+                    elif is_gui_likely:
+                        correction_prompt = (
+                            "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui or system_controller. "
+                            "NOTHING was executed! You MUST invoke gui (call focus_window first if the target app is in [OPEN_WINDOWS]) "
+                            "or system_controller now, OR call escalate_to_agentic, OR honestly tell the user the target is not visible."
+                        )
+                    else:
+                        correction_prompt = (
                             "[SYSTEM CORRECTION] You replied WITHOUT calling any tool! "
                             "NOTHING was executed on the system. Do NOT emit [ACTIVE_SCREEN] or fake status text. "
                             "Invoke 'system_controller', 'quick_web_search', 'gui', or 'escalate_to_agentic' RIGHT NOW."
                         )
-                    )
                     messages.append({"role": "user", "content": correction_prompt})
                     continue
+
+                if is_stalling_after_error and is_gui_likely:
+                    logger.info("🔀 Fast Brain stalled after GUI tool failure — warm-escalating to Agentic Brain.")
+                    if guard_started:
+                        from tools.SystemTools.GuiTools import stop_fast_gui_guard
+                        stop_fast_gui_guard()
+                        guard_started = False
+                    return _handle_escalate_to_agentic(
+                        json.dumps({
+                            "agent_reply": "[focused] Bhai, is UI step ko Agentic Brain se accurately complete kar raha hoon...",
+                            "reason": "Fast Brain stalled after GUI tool error",
+                        }),
+                        raw_command,
+                        memory_instance,
+                        handoff_steps=handoff_steps,
+                        from_gui=True,
+                    )
 
                 final_response_text = _sanitize_fast_reply(stripped_reply) or "[calm] Done bhai."
                 break
@@ -1934,6 +1975,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             safety_reply = None
             opened_app_this_turn = False
             ran_gui_this_turn = False
+            step_had_tool_failure = False
 
             for idx, tool_call in enumerate(execution_order, 1):
                 tool_name = tool_call.get("name", "").strip()
@@ -1955,6 +1997,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         ephemeral=ephemeral,
                         is_remote_silent=is_remote_silent,
                     )
+                    if str(obs_text or "").startswith("Error"):
+                        step_had_tool_failure = True
+                    else:
+                        succeeded_any_tool = True
                     handoff_steps.append(f"system_controller -> {obs_text[:180]}")
                     tool_result_messages.append({
                         "role": "tool",
@@ -1976,6 +2022,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
                 elif tool_name == "quick_web_search":
                     executed_any_tool = True
+                    succeeded_any_tool = True
                     used_quick_search = True
                     prefix = "\n\n".join(response_parts)
                     search_response = _handle_quick_web_search(
@@ -2006,6 +2053,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     try:
                         gui_args = json.loads(tool_args_str)
                     except Exception as e:
+                        step_had_tool_failure = True
                         err_obs = f"Invalid gui JSON arguments: {e}"
                         terminal_ui.show_tool_event("gui", "invalid args", status="error", error_detail=str(e)[:120])
                         tool_result_messages.append({
@@ -2018,6 +2066,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         continue
 
                     if not isinstance(gui_args, dict):
+                        step_had_tool_failure = True
                         tool_result_messages.append({
                             "role": "tool",
                             "tool_call_id": call_id,
@@ -2114,6 +2163,11 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         "content": str(gui_res.get("observation") or gui_res.get("summary") or "Done"),
                     })
 
+                    if gui_res.get("ok"):
+                        succeeded_any_tool = True
+                    else:
+                        step_had_tool_failure = True
+
                     gui_reply = str(gui_args.get("agent_reply") or "").strip()
                     gui_is_final = bool(gui_args.get("is_final", False))
 
@@ -2124,6 +2178,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         needs_next_turn = True
 
                 else:
+                    step_had_tool_failure = True
                     logger.warning(f"⚠️ Unknown tool call from Fast Brain: {tool_name}")
                     tool_result_messages.append({
                         "role": "tool",
@@ -2132,6 +2187,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         "content": f"Tool '{tool_name}' is not available. Use: gui, system_controller, quick_web_search, or escalate_to_agentic.",
                     })
                     needs_next_turn = True
+
+            last_tool_failed = step_had_tool_failure
 
             if aborted_reply:
                 result["chain_aborted"] = True
@@ -2169,7 +2226,19 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         if poll_idx < 2:
                             time.sleep(0.55)
                     if app_snap and not app_snap.get("no_target_app"):
-                        if want_app_img:
+                        app_proc = str((app_snap.get("fg_info") or {}).get("process") or "").lower()
+                        needs_ocr_refresh = (
+                            app_proc in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe")
+                            or len(app_snap.get("elements") or []) < 10
+                        )
+                        if needs_ocr_refresh:
+                            app_snap = get_fast_snapshot(
+                                max_age_s=0.0,
+                                include_image=want_app_img,
+                                force_refresh=True,
+                                ocr_mode="auto",
+                            ) or app_snap
+                        elif want_app_img:
                             app_snap = get_fast_snapshot(max_age_s=5.0, include_image=True, force_refresh=False) or app_snap
                         if not is_remote_silent:
                             sync_gui_aura_for_foreground(
@@ -2304,7 +2373,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
         elif not is_remote_silent and not hud_terminal_emitted:
             resp_text = result["response"] or ""
-            if executed_any_tool and not used_quick_search:
+            if succeeded_any_tool and not used_quick_search:
                 clean_done = re.sub(r"^\s*\[[^\]]+\]\s*", "", resp_text).strip()
                 update_fast_status(
                     "done",
