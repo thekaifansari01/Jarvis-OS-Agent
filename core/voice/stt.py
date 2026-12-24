@@ -857,7 +857,7 @@ class UnifiedVoiceAssistant:
                 spec = np.abs(np.fft.rfft(centered * self._vis_window)) * (4.0 / float(self.CHUNK))
                 band_ref = max(0.004, self._vis_peak * 0.42)
                 bands = []
-                for i, (lo, hi) in enumerate(self._VIS_BAND_TILTS and self._vis_bin_ranges):
+                for i, (lo, hi) in enumerate(self._vis_bin_ranges):
                     seg = spec[lo:hi + 1]
                     mag = float(np.sqrt(np.mean(seg * seg))) * self._VIS_BAND_TILTS[i] if seg.size > 0 else 0.0
                     nb = math.tanh(math.pow(max(0.0, mag) / band_ref, 0.85) * 1.55)

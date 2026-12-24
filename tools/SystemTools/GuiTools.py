@@ -90,6 +90,7 @@ _SHELL_DESKTOP_CLASSES = {
 _JARVIS_OVERLAY_TITLES = {
     "jarvisagentpanel",
     "jarvisresponsepopup",
+    "jarvistypingpopup",
     "jarvisinputpopup",
     "jarvissttpopup",
     "jarvisfasthudpill",

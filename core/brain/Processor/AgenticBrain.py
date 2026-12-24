@@ -361,6 +361,47 @@ def _compress_stale_gui_observations(scratchpad: str) -> str:
     )
 
 
+_STEP_BLOCK_RE = re.compile(r'(?m)^<Step number="(\d+)">\n(.*?)\n</Step>', re.DOTALL)
+_RESULT_TAG_RE = re.compile(r"<Result>(.*?)</Result>", re.DOTALL)
+_THOUGHT_TAG_RE = re.compile(r"<Thought>(.*?)</Thought>", re.DOTALL)
+
+
+def _compact_old_scratchpad_steps(scratchpad: str, keep_recent: int = 10, max_chars: int = 120000) -> str:
+    if not scratchpad or len(scratchpad) <= max_chars:
+        return scratchpad
+    matches = list(_STEP_BLOCK_RE.finditer(scratchpad))
+    if len(matches) <= keep_recent:
+        return scratchpad
+
+    older_matches = matches[:-keep_recent]
+    parts = []
+    cursor = 0
+    for m in older_matches:
+        parts.append(scratchpad[cursor:m.start()])
+        step_num = m.group(1)
+        body = m.group(2)
+
+        def _trim_thought(tm):
+            t = tm.group(1).strip()
+            if len(t) <= 260:
+                return tm.group(0)
+            return f"<Thought>{t[:240]}... [compacted]</Thought>"
+
+        def _trim_result(rm):
+            r = rm.group(1).strip()
+            if len(r) <= 360:
+                return rm.group(0)
+            return f"<Result>{r[:320]}... [compacted {len(r)} chars]</Result>"
+
+        body = _THOUGHT_TAG_RE.sub(_trim_thought, body, count=1)
+        body = _RESULT_TAG_RE.sub(_trim_result, body, count=1)
+        parts.append(f'<Step number="{step_num}">\n{body}\n</Step>')
+        cursor = m.end()
+
+    parts.append(scratchpad[cursor:])
+    return "".join(parts)
+
+
 _PROVIDER_COOLDOWN_UNTIL: Dict[tuple, float] = {}
 
 
@@ -580,15 +621,15 @@ User Command: "{raw_command}"
 <Thought_Trail>
 """
 
-    _raw_max_steps = CONFIG.get("AGENT_MAX_STEPS", 50)
+    _raw_max_steps = CONFIG.get("AGENT_MAX_STEPS", 200)
     try:
         _config_max_steps = int(_raw_max_steps)
     except (ValueError, TypeError):
-        logger.warning(f"Invalid AGENT_MAX_STEPS='{_raw_max_steps}', defaulting to 50.")
-        _config_max_steps = 50
-    max_steps = min(_config_max_steps, 100)
-    if _config_max_steps > 100:
-        logger.warning(f"AGENT_MAX_STEPS={_config_max_steps} exceeds safe limit. Capping to 100.")
+        logger.warning(f"Invalid AGENT_MAX_STEPS='{_raw_max_steps}', defaulting to 200.")
+        _config_max_steps = 200
+    max_steps = max(10, min(_config_max_steps, 200))
+    if _config_max_steps > 200:
+        logger.warning(f"AGENT_MAX_STEPS={_config_max_steps} exceeds safe limit. Capping to 200.")
     timeout_seconds = CONFIG.get("AGENT_TIMEOUT", 300)
     retry_limit = CONFIG.get("AGENT_RETRY_LIMIT", 2)
     step = 0
@@ -1931,6 +1972,15 @@ If the <Mission> is fully complete, call 'complete_task'.
   <Result>{optimized_obs}</Result>
 </Step>
 """
+            _scratchpad_cap = max(
+                20000,
+                min(int(CONFIG.get("AGENT_SCRATCHPAD_MAX_CHARS", 1000000) or 1000000), 120000),
+            )
+            scratchpad = _compact_old_scratchpad_steps(
+                scratchpad,
+                keep_recent=10,
+                max_chars=_scratchpad_cap,
+            )
 
             step += 1
             if "gui_controller" in executed_tools and not step_failed:

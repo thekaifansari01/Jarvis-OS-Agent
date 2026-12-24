@@ -20,6 +20,7 @@ from core.brain.config import (
     FAST_BRAIN_MODEL,
     FAST_BRAIN_ENDPOINT,
     FAST_BRAIN_THINKING_ENABLED,
+    FAST_BRAIN_MAX_TOKENS,
     FAST_GUI_ENABLED,
     FAST_GUI_MAX_STEPS,
     FAST_GUI_VISION_MODE,
@@ -525,7 +526,7 @@ def _build_fast_brain_tools() -> list:
             "type": "function",
             "function": {
                 "name": "escalate_to_agentic",
-                "description": "Hand off the command to Agentic Brain for coding, files, terminal, email, WhatsApp, Telegram, memory recall, calendar, image gen/analysis, mobile control, deep research, installers, or workflows exceeding 4 fast UI steps. Keep main text EMPTY and call ALONE.",
+                "description": f"Hand off the command to Agentic Brain for coding, files, terminal, email, WhatsApp, Telegram, memory recall, calendar, image gen/analysis, mobile control, deep research, installers, or workflows exceeding {FAST_GUI_MAX_STEPS} fast UI steps. Keep main text EMPTY and call ALONE.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -552,7 +553,7 @@ def _build_fast_brain_tools() -> list:
                 "function": {
                     "name": "gui",
                     "description": (
-                        "Execute fast 1-4 step UI actions on the active desktop/browser window. "
+                        f"Execute fast 1-{FAST_GUI_MAX_STEPS} step UI actions on the active desktop/browser window. "
                         "If no target app is focused, call focus_window first using [OPEN_WINDOWS]. "
                         "Use element_id + expected_text directly from [ACTIVE_SCREEN]. "
                         "Set is_final=true whenever this call finishes the user's goal so post-scan is skipped."
@@ -735,7 +736,7 @@ def _invoke_fast_llm(
     messages: List[Dict[str, Any]],
     tools: Optional[list] = None,
     temperature: float = 0.3,
-    max_tokens: Optional[int] = 1536,
+    max_tokens: Optional[int] = FAST_BRAIN_MAX_TOKENS,
     use_stream: bool = True,
     is_remote_silent: bool = False,
     allow_live_popup: bool = True,
@@ -1093,7 +1094,7 @@ def _handle_quick_web_search(
             messages=summary_messages,
             tools=None,
             temperature=0.25,
-            max_tokens=512,
+            max_tokens=768,
             use_stream=True,
             is_remote_silent=is_remote_silent,
             allow_live_popup=True,
@@ -1361,7 +1362,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         recent_messages: List[Dict[str, str]] = []
         if memory_instance and hasattr(memory_instance, "get_fast_messages"):
             recent_messages = memory_instance.get_fast_messages(
-                max_turns=6, max_chars=350, exclude_command=raw_command
+                max_turns=10, max_chars=500, exclude_command=raw_command
             )
 
         routed_gui = (
@@ -1375,7 +1376,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         is_gui_likely = (not is_proactive_reveal) and (_needs_screen_context(raw_command) or routed_gui)
         skip_init_snapshot = is_gui_likely and _is_app_launch_first(raw_command)
         if is_gui_likely and not _GUI_FOLLOWUP_RE.search(raw_command):
-            recent_messages = []
+            gui_hist = list(recent_messages[-4:])
+            while gui_hist and gui_hist[0].get("role") != "user":
+                gui_hist.pop(0)
+            while gui_hist and gui_hist[-1].get("role") != "assistant":
+                gui_hist.pop()
+            recent_messages = gui_hist
 
         if not is_remote_silent:
             if is_gui_likely:
@@ -1490,7 +1496,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     break
 
             use_stream = is_proactive_reveal or (not is_action_likely and step_idx == 1)
-            step_max_tokens = 2048 if use_stream else 1536
+            step_max_tokens = FAST_BRAIN_MAX_TOKENS
             step_temp = 0.0 if hallucination_retried else (0.2 if is_proactive_reveal else (0.15 if not use_stream else 0.35))
             step_tool_choice = "required" if (hallucination_retried and not executed_any_tool and tools is not None) else "auto"
 
