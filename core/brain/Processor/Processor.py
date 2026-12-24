@@ -456,6 +456,7 @@ def _finalize_reflex_response(
     memory_instance=None,
     metadata: Optional[dict] = None,
     show_popup: bool = True,
+    emit_route: bool = True,
 ) -> Dict[str, Any]:
     ephemeral = memory_instance.ephemeral if (memory_instance and hasattr(memory_instance, "ephemeral")) else {}
     is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
@@ -468,7 +469,8 @@ def _finalize_reflex_response(
         tags.append("silent")
 
     elapsed_s = time.perf_counter() - start_ts
-    terminal_ui.show_route("FAST", domains=["local_reflex"], latency_ms=elapsed_s * 1000.0, source="reflex")
+    if emit_route:
+        terminal_ui.show_route("FAST", domains=["local_reflex"], latency_ms=elapsed_s * 1000.0, source="reflex")
     terminal_ui.show_tool_event(tool_name, tool_detail, status="ok", duration_s=elapsed_s)
     terminal_ui.show_response(reply, brain="FAST", elapsed_s=elapsed_s, tags=tags)
 
@@ -600,26 +602,38 @@ def _try_reflex_open_close_apps(
     )
 
 
-def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, Any]]:
-    if not FAST_LOCAL_REFLEX_ENABLED:
-        return None
+_LV_TARGET = r"(?:live\s+vision(?:\s+mode)?|screen\s+vision(?:\s+mode)?|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode|लाइव\s+वि[जज़]न(?:\s+मोड)?)"
 
-    raw = (command or "").strip()
-    if not raw or len(raw) > 65:
-        return None
+_LIVE_VISION_ON_RE = re.compile(
+    rf"^(?:(?:turn\s+on|switch\s+on|start|enable|activate|on|own|chalu\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
+    rf"{_LV_TARGET}\s+(?:on|own|start|chalu|enable|activate|shuru|ओन|ऑन|चालू|शुरू)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
+    re.IGNORECASE,
+)
 
-    cleaned = _REFLEX_PREFIX_RE.sub("", raw.lower()).strip(" ?!.,")
-    if not cleaned:
-        return None
+_LIVE_VISION_OFF_RE = re.compile(
+    rf"^(?:(?:turn\s+off|switch\s+off|stop|disable|deactivate|close|off|band\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
+    rf"{_LV_TARGET}\s+(?:off|of|stop|band|disable|deactivate|close|ऑफ|ऑफ़|बंद)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
+    re.IGNORECASE,
+)
 
-    start_ts = time.perf_counter()
+_ENG_LIVE_VISION_ON_RE = re.compile(
+    r"\b(turn\s+on|switch\s+on|activate|enable|start)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|vision\s+mode|screen\s+co-?pilot)\b",
+    re.IGNORECASE,
+)
 
-    _lv_on = re.match(
-        r"^(?:(?:turn\s+on|start|enable|activate)\s+(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)|"
-        r"(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)\s+(?:on|start|chalu|enable|activate|shuru)(?:\s+kar(?:o|do)?)?)$",
-        cleaned,
-    )
-    if _lv_on:
+_ENG_LIVE_VISION_OFF_RE = re.compile(
+    r"\b(turn\s+off|switch\s+off|deactivate|disable|stop|close)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|vision\s+mode|screen\s+co-?pilot)\b",
+    re.IGNORECASE,
+)
+
+
+def _execute_live_vision_toggle(
+    enable: bool,
+    start_ts: float,
+    memory_instance=None,
+    emit_route: bool = True,
+) -> Dict[str, Any]:
+    if enable:
         ok, status_code = set_live_vision_mode(True)
         if ok:
             try:
@@ -637,6 +651,7 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
                 memory_instance=memory_instance,
                 metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Live Vision ON"]},
                 show_popup=False,
+                emit_route=emit_route,
             )
         reason_reply = (
             "[calm] Bhai, LIVE_VISION_ENABLED .env mein off hai."
@@ -650,24 +665,41 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
             f"live vision unavailable ({status_code})",
             memory_instance=memory_instance,
             show_popup=False,
+            emit_route=emit_route,
         )
 
-    _lv_off = re.match(
-        r"^(?:(?:turn\s+off|stop|disable|deactivate|close)\s+(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)|"
-        r"(?:live\s+vision|screen\s+vision|live\s+screen(?:\s+mode)?|screen\s+(?:co-?pilot|mode)|vision\s+mode)\s+(?:off|stop|band|disable|deactivate)(?:\s+kar(?:o|do)?)?)$",
-        cleaned,
+    set_live_vision_mode(False)
+    return _finalize_reflex_response(
+        "[calm] Live screen vision band kar diya.",
+        start_ts,
+        "live_vision",
+        "live vision off",
+        memory_instance=memory_instance,
+        metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Live Vision OFF"]},
+        show_popup=False,
+        emit_route=emit_route,
     )
-    if _lv_off:
-        set_live_vision_mode(False)
-        return _finalize_reflex_response(
-            "[calm] Live screen vision band kar diya.",
-            start_ts,
-            "live_vision",
-            "live vision off",
-            memory_instance=memory_instance,
-            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Live Vision OFF"]},
-            show_popup=False,
-        )
+
+
+def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, Any]]:
+    if not FAST_LOCAL_REFLEX_ENABLED:
+        return None
+
+    raw = (command or "").strip()
+    if not raw or len(raw) > 65:
+        return None
+
+    cleaned = _REFLEX_PREFIX_RE.sub("", raw.lower()).strip(" ?!.,।॥")
+    if not cleaned:
+        return None
+
+    start_ts = time.perf_counter()
+
+    if _LIVE_VISION_ON_RE.match(cleaned):
+        return _execute_live_vision_toggle(True, start_ts, memory_instance, emit_route=True)
+
+    if _LIVE_VISION_OFF_RE.match(cleaned):
+        return _execute_live_vision_toggle(False, start_ts, memory_instance, emit_route=True)
 
     app_reflex = _try_reflex_open_close_apps(cleaned, start_ts, memory_instance)
     if app_reflex is not None:
@@ -1141,7 +1173,19 @@ def fetch_hybrid_response(raw_command: str, memory_instance=None) -> Optional[Di
             if reflex_result is not None:
                 return reflex_result
 
+        t_route_start = time.perf_counter()
         decision = get_route_decision(raw_command, memory_instance)
+
+        if not has_pending_confirm and memory_instance and hasattr(memory_instance, "ephemeral"):
+            eng_q = str(memory_instance.ephemeral.get("current_english_query") or "").strip().lower()
+            if eng_q and not re.match(r"^(?:how|what|why|when|can\s+you\s+explain)\b", eng_q):
+                if _ENG_LIVE_VISION_ON_RE.search(eng_q):
+                    logger.info(f"Live Vision ON intercepted via router english_query='{eng_q}'")
+                    return _execute_live_vision_toggle(True, t_route_start, memory_instance, emit_route=False)
+                if _ENG_LIVE_VISION_OFF_RE.search(eng_q):
+                    logger.info(f"Live Vision OFF intercepted via router english_query='{eng_q}'")
+                    return _execute_live_vision_toggle(False, t_route_start, memory_instance, emit_route=False)
+
         if decision == "AGENTIC":
             logger.info("Smart Router: AGENTIC (Deep Tasks, Memory, Comms & Visual Analysis)")
             context_blocks = []

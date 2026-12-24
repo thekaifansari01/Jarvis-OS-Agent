@@ -70,8 +70,16 @@ _SCREEN_NEED_RE = re.compile(
     r"\b(click|double\s*click|right\s*click|tap|press|hotkey|shortcut|scroll|drag|"
     r"button|link|tab|tabs|window|windows|focus|switch\s+to|minimize|maximize|"
     r"search\s+box|search\s+bar|address\s+bar|input|checkbox|toggle|dropdown|menu|"
-    r"dark\s+mode|light\s+mode|settings|dialog|popup|screen|cursor|mouse|"
-    r"type|likho|likh\s*do|enter\s+maar|dabao|daba\s*do|band\s+kar|is\s+par|ispe|yahan)\b",
+    r"dark\s+mode|light\s+mode|settings|dialog|cursor|mouse|unstar|star|subscribe|unsubscribe|"
+    r"type|likho|likh\s*do|enter\s+maar|dabao|daba\s*do|band\s+kar|is\s+par|ispe)\b",
+    re.IGNORECASE,
+)
+
+_GUI_ACTION_VERB_RE = re.compile(
+    r"\b(click|double\s*click|right\s*click|tap|press|hotkey|shortcut|scroll|drag|"
+    r"focus|switch\s+to|minimize|maximize|toggle|type|likho|likh\s*do|enter\s+maar|"
+    r"dabao|daba\s*do|unstar|star|subscribe|unsubscribe|select|check|uncheck|"
+    r"close\s+tab|new\s+tab|next\s+tab|previous\s+tab|refresh|reload|go\s+back)\b",
     re.IGNORECASE,
 )
 
@@ -88,14 +96,17 @@ _HALLUCINATED_ACTION_RE = re.compile(
 )
 
 _LEAKED_INTERNAL_TAG_RE = re.compile(
-    r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|LIVE_VISION_SCREEN|LIVE_VISION_PREV_FRAME|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
+    r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|LIVE_VISION_SCREEN|LIVE_VISION_PREV_FRAME|CLEAN_INTENT|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
     re.IGNORECASE,
 )
 
 _VISION_QUERY_RE = re.compile(
-    r"(?:\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|look\s+at\s+(?:my\s+)?screen|can\s+you\s+see\s+(?:my\s+)?screen|"
-    r"read\s+(?:my\s+|this\s+)?(?:screen|page|error)|explain\s+(?:this\s+|the\s+)?(?:screen|error|code|chart|graph|ui|page)|"
-    r"summarize\s+(?:this\s+|the\s+)?(?:screen|page)|what\s+is\s+this\s+error|what(?:'s|\s+is)\s+wrong\s+(?:here|on\s+(?:my\s+)?screen)|"
+    r"(?:\b(?:what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at\s+(?:my\s+|the\s+)?screen|can\s+you\s+see\s+(?:my\s+|the\s+)?screen|"
+    r"what\s+do\s+you\s+see(?:\s+on\s+(?:my\s+|the\s+)?screen)?|describe\s+(?:my\s+|this\s+|the\s+)?(?:screen|page|ui|design|layout)|"
+    r"how\s+(?:does|is)\s+(?:this\s+|the\s+|my\s+)?(?:ui|design|layout|page|screen|website|interface)(?:\s+look(?:ing)?)?|"
+    r"(?:review|rate|critique|feedback\s+on)\s+(?:this\s+|the\s+|my\s+)?(?:ui|design|layout|page|screen)|"
+    r"read\s+(?:my\s+|this\s+|the\s+)?(?:screen|page|error)|explain\s+(?:this\s+|the\s+)?(?:screen|error|code|chart|graph|ui|page)|"
+    r"summarize\s+(?:this\s+|the\s+)?(?:screen|page)|what(?:'s|\s+is)\s+this\s+error|what(?:'s|\s+is)\s+wrong\s+(?:here|on\s+(?:my\s+)?screen)|"
     r"screen\s+pe\s+kya|screen\s+par\s+kya|screen\s+dekh|screen\s+padh|screen\s+samjha|screen\s+bata|"
     r"tumhe\s+screen\s+dikh|screen\s+dikh\s+rah[ai]|kya\s+dikh\s+raha\s+hai|yahan\s+kya\s+likha|"
     r"(?:ye|yeh|is)\s+(?:kya\s+)?error|error\s+(?:kya|kyun|samjha|bata)|"
@@ -1581,6 +1592,24 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 max_turns=10, max_chars=500, exclude_command=raw_command
             )
 
+        english_query = (
+            str(ephemeral.get("current_english_query") or "").strip()
+            if isinstance(ephemeral, dict)
+            else ""
+        )
+        combined_query = (
+            f"{raw_command} {english_query}".strip()
+            if (english_query and english_query.lower() != raw_command.strip().lower())
+            else raw_command
+        )
+
+        is_live_copilot = is_live_vision_active()
+        is_explicit_visual_qa = is_live_vision_query(raw_command) or (
+            bool(english_query) and is_live_vision_query(english_query)
+        )
+        has_explicit_gui_action = bool(_GUI_ACTION_VERB_RE.search(combined_query))
+        has_action_intent = _needs_action_tool(combined_query)
+
         routed_gui = (
             FAST_GUI_ENABLED
             and isinstance(ephemeral, dict)
@@ -1589,24 +1618,30 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 or ephemeral.get("current_domain") == "gui_automation"
             )
         )
-        is_gui_likely = (not is_proactive_reveal) and (_needs_screen_context(raw_command) or routed_gui)
+
+        is_visual_qa = (
+            LIVE_VISION_ENABLED
+            and (not is_proactive_reveal)
+            and (not has_explicit_gui_action)
+            and (
+                is_explicit_visual_qa
+                or (is_live_copilot and not has_action_intent)
+            )
+        )
+
+        is_gui_likely = (
+            (not is_proactive_reveal)
+            and (not is_visual_qa)
+            and (_needs_screen_context(combined_query) or routed_gui)
+        )
         skip_init_snapshot = is_gui_likely and _is_app_launch_first(raw_command)
-        if is_gui_likely and not _GUI_FOLLOWUP_RE.search(raw_command):
+        if is_gui_likely and not _GUI_FOLLOWUP_RE.search(combined_query):
             gui_hist = list(recent_messages[-4:])
             while gui_hist and gui_hist[0].get("role") != "user":
                 gui_hist.pop(0)
             while gui_hist and gui_hist[-1].get("role") != "assistant":
                 gui_hist.pop()
             recent_messages = gui_hist
-
-        is_live_copilot = is_live_vision_active()
-        is_explicit_visual_qa = is_live_vision_query(raw_command)
-        is_visual_qa = (
-            LIVE_VISION_ENABLED
-            and (not is_proactive_reveal)
-            and (not is_gui_likely)
-            and (is_explicit_visual_qa or (is_live_copilot and not _needs_action_tool(raw_command)))
-        )
 
         if is_visual_qa and is_live_copilot:
             refresh_live_vision_ttl()
@@ -1696,12 +1731,14 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             user_block_parts.append(_build_proactive_reveal_block(reveal_items))
         if initial_screen_block:
             user_block_parts.append(initial_screen_block)
+        if english_query and english_query.lower() != raw_command.strip().lower() and (not raw_command.isascii()):
+            user_block_parts.append(f"[CLEAN_INTENT]\nInterpreted user intent: {english_query}")
         user_block_parts.append(f"[USER MESSAGE]\n{raw_command}")
 
         if is_visual_qa and has_vision_provider():
             try:
                 from tools.SystemTools.GuiTools import get_vision_frame
-                want_prev = _wants_previous_vision_frame(raw_command)
+                want_prev = _wants_previous_vision_frame(combined_query)
                 v_frame = get_vision_frame(max_age_s=4.5, include_previous=want_prev)
                 if v_frame and v_frame.get("img_b64"):
                     v_title = str(v_frame.get("title") or "Unknown")
@@ -1744,7 +1781,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.append({"role": "user", "content": first_user_content})
 
         tools = None if is_proactive_reveal else _build_fast_brain_tools()
-        is_action_likely = (not is_proactive_reveal) and (not use_vision_pool) and (is_gui_likely or _needs_action_tool(raw_command))
+        is_action_likely = (not is_proactive_reveal) and (not use_vision_pool) and (is_gui_likely or has_action_intent)
         allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
 
         ordered_now = _get_ordered_vision_providers() if use_vision_pool else _get_ordered_providers()
