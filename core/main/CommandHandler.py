@@ -214,8 +214,8 @@ def _schedule_follow_up_reopen(has_speech: bool, duration_s: float = 6.5) -> Non
                 while tts.is_currently_speaking():
                     if is_shutting_down() or is_jarvis_busy():
                         return
-                    time.sleep(0.06)
-                time.sleep(0.35)
+                    time.sleep(0.04)
+                time.sleep(0.14)
             else:
                 time.sleep(0.12)
 

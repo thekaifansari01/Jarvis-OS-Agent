@@ -1,15 +1,14 @@
-import io
+import asyncio
+import inspect
+import json
+import math
 import os
 import re
-import time
-import wave
 import threading
+import time
+import urllib.parse
 import urllib.request
 from collections import deque
-
-import requests
-from requests.adapters import HTTPAdapter
-from dotenv import load_dotenv
 
 try:
     import numpy as np
@@ -17,13 +16,45 @@ except Exception:
     np = None
 
 try:
+    from scipy.signal import butter, lfilter, lfilter_zi
+except Exception:
+    butter = None
+    lfilter = None
+    lfilter_zi = None
+
+try:
     import onnxruntime as ort
 except Exception:
     ort = None
 
-from core.logger.logger import logger
+try:
+    import websockets
+except Exception:
+    websockets = None
 
-load_dotenv()
+from core.logger.logger import logger
+from core.brain.config import (
+    DEEPGRAM_API_KEY,
+    DEEPGRAM_MODEL,
+    DEEPGRAM_LANGUAGE,
+    DEEPGRAM_ENDPOINTING_MS,
+    DEEPGRAM_KEYTERMS_ENABLED,
+    DEEPGRAM_CONNECT_TIMEOUT,
+    DEEPGRAM_FINALIZE_TIMEOUT,
+    STT_SAMPLE_RATE,
+    STT_FRAME_SAMPLES,
+    STT_VAD_START_THRESHOLD,
+    STT_VAD_END_THRESHOLD,
+    STT_VAD_FOLLOWUP_THRESHOLD,
+    STT_VAD_WAKE_THRESHOLD,
+    STT_VAD_HANGOVER_MS,
+    STT_SILENCE_SHORT_S,
+    STT_SILENCE_MEDIUM_S,
+    STT_SILENCE_LONG_S,
+    STT_SILENCE_DG_ACCEL_S,
+    STT_HIGHPASS_HZ,
+    STT_NORMALIZE_DEVANAGARI,
+)
 
 SILERO_VAD_MODEL_PATH = os.path.join("Data", "model", "vad", "silero_vad.onnx")
 SILERO_VAD_URLS = (
@@ -31,38 +62,21 @@ SILERO_VAD_URLS = (
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
 )
 
-GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-GROQ_WHISPER_MODEL = "whisper-large-v3"
-GROQ_WHISPER_FALLBACK_MODEL = "whisper-large-v3-turbo"
+DEEPGRAM_WS_URL = "wss://api.deepgram.com/v1/listen"
 
-_PUNCT_STRIP_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
-_FOREIGN_SCRIPT_RE = re.compile(
-    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]"
-)
+_CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
+_LEAD_PUNCT_RE = re.compile(r"^[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
+_TRAIL_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+$")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_WIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.+#-]{1,22}")
 
-_WHISPER_HALLUCINATION_EXACT = {
-    "", "you", "thank you", "thanks", "thanks for watching",
-    "thank you for watching", "subscribe", "bye", "okay", "ok",
-    "hmm", "hm", "uh", "um", "ah", "oh", "so", "also", "the",
-    "yeah", "yes", "no", "silence", "music", "applause",
-    "subtitles by", "amara.org", "mbc", "धन्यवाद", "शुक्रिया",
-    "देखने के लिए धन्यवाद", "वीडियो देखने के लिए धन्यवाद",
-    "सब्सक्राइब", "सब्सक्राइब करें", "चैनल को सब्सक्राइब करें",
-    "मिलते हैं अगली वीडियो में", "हाँ", "हां", "ठीक है", "अच्छा", "ओके", "बाय",
-}
-
-
-def _resolve_groq_api_key() -> str:
-    for env_name in ("GROQ_STT_API_KEY", "GROQ_API_KEY"):
-        val = (os.getenv(env_name) or "").strip()
-        if val:
-            return val
-    fast_ep = (os.getenv("FAST_BRAIN_ENDPOINT") or "").strip().lower()
-    if "api.groq.com" in fast_ep:
-        val = (os.getenv("FAST_BRAIN_API_KEY") or "").strip()
-        if val:
-            return val
-    return ""
+_WINDOW_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "new", "tab", "page", "home",
+    "window", "untitled", "document", "file", "folder", "app", "application",
+    "desktop", "taskbar", "program", "manager", "search", "results",
+    "profile", "personal", "default", "main", "index", "http", "https",
+    "www", "com", "org", "net", "exe", "microsoft", "windows",
+})
 
 
 def _download_silero_vad_model(dst_path: str) -> bool:
@@ -73,7 +87,7 @@ def _download_silero_vad_model(dst_path: str) -> bool:
     for url in SILERO_VAD_URLS:
         try:
             logger.info(f"Downloading Silero VAD ONNX model from {url} ...")
-            req = urllib.request.Request(url, headers={"User-Agent": "Jarvis-STT/2.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Jarvis-STT/3.0"})
             with urllib.request.urlopen(req, timeout=20) as resp, open(tmp_path, "wb") as out_f:
                 while True:
                     chunk = resp.read(65536)
@@ -95,11 +109,125 @@ def _download_silero_vad_model(dst_path: str) -> bool:
     return False
 
 
+def get_active_window_keyterms(max_terms: int = 6) -> list:
+    try:
+        import pygetwindow as gw
+        win = gw.getActiveWindow()
+        title = str(getattr(win, "title", "") or "").strip()
+        if not title:
+            return []
+        terms = []
+        seen = set()
+        for tok in _WIN_TOKEN_RE.findall(title):
+            low = tok.lower().strip(".-")
+            if len(low) < 3 or low in _WINDOW_STOPWORDS or low in seen:
+                continue
+            seen.add(low)
+            terms.append(tok.strip(".-"))
+            if len(terms) >= max_terms:
+                break
+        return terms
+    except Exception:
+        return []
+
+
+class AudioFrontend:
+    def __init__(self, sample_rate: int = STT_SAMPLE_RATE, highpass_hz: float = STT_HIGHPASS_HZ):
+        self.sample_rate = int(sample_rate)
+        self.highpass_hz = float(highpass_hz)
+        self._lock = threading.Lock()
+        self._use_scipy = bool(np is not None and butter is not None and lfilter is not None and lfilter_zi is not None)
+        self._b = None
+        self._a = None
+        self._zi_template = None
+        self._zi = None
+        self._zi_initialized = False
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._hp_alpha = math.exp(-2.0 * math.pi * self.highpass_hz / float(self.sample_rate))
+
+        if self._use_scipy:
+            nyq = self.sample_rate * 0.5
+            norm_cut = max(0.001, min(0.45, self.highpass_hz / nyq))
+            self._b, self._a = butter(2, norm_cut, btype="highpass")
+            self._zi_template = lfilter_zi(self._b, self._a)
+            self._zi = self._zi_template.copy()
+
+    def reset(self):
+        with self._lock:
+            self._zi_initialized = False
+            if self._zi_template is not None:
+                self._zi = self._zi_template.copy()
+            self._prev_x = 0.0
+            self._prev_y = 0.0
+
+    @staticmethod
+    def compute_rms(pcm_bytes: bytes) -> float:
+        if not pcm_bytes:
+            return 0.0
+        n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if n_bytes <= 0:
+            return 0.0
+        if np is not None:
+            samples = np.frombuffer(pcm_bytes[:n_bytes], dtype=np.int16).astype(np.float32)
+            if samples.size == 0:
+                return 0.0
+            centered = samples - float(np.mean(samples))
+            return float(np.sqrt(np.mean(centered * centered)))
+        import array
+        import operator
+        arr = array.array("h")
+        arr.frombytes(pcm_bytes[:n_bytes])
+        if not arr:
+            return 0.0
+        return math.sqrt(sum(map(operator.mul, arr, arr)) / float(len(arr)))
+
+    def process_pcm(self, pcm_bytes: bytes) -> tuple:
+        if not pcm_bytes:
+            return pcm_bytes, 0.0
+        n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if n_bytes <= 0:
+            return pcm_bytes, 0.0
+        raw_slice = pcm_bytes[:n_bytes]
+
+        if np is None:
+            return raw_slice, self.compute_rms(raw_slice)
+
+        samples = np.frombuffer(raw_slice, dtype=np.int16).astype(np.float32)
+        if samples.size == 0:
+            return raw_slice, 0.0
+
+        with self._lock:
+            if self._use_scipy:
+                if not self._zi_initialized:
+                    self._zi = self._zi_template * float(samples[0])
+                    self._zi_initialized = True
+                filtered, self._zi = lfilter(self._b, self._a, samples, zi=self._zi)
+            else:
+                alpha = self._hp_alpha
+                prev_x = self._prev_x
+                prev_y = self._prev_y
+                out = np.empty_like(samples)
+                for i in range(samples.size):
+                    x = float(samples[i])
+                    y = alpha * (prev_y + x - prev_x)
+                    prev_x = x
+                    prev_y = y
+                    out[i] = y
+                self._prev_x = prev_x
+                self._prev_y = prev_y
+                filtered = out
+
+        rms = float(np.sqrt(np.mean(filtered * filtered)))
+        clean_pcm = np.clip(np.rint(filtered), -32768.0, 32767.0).astype(np.int16).tobytes()
+        return clean_pcm, rms
+
+
 class SileroVadOnnx:
-    FRAME_SAMPLES = 512
+    FRAME_SAMPLES = STT_FRAME_SAMPLES
     CONTEXT_SAMPLES = 64
 
-    def __init__(self, sample_rate: int = 16000, model_path: str = SILERO_VAD_MODEL_PATH):
+    def __init__(self, sample_rate: int = STT_SAMPLE_RATE, model_path: str = SILERO_VAD_MODEL_PATH):
         self.sample_rate = int(sample_rate)
         self.model_path = model_path
         self.available = False
@@ -140,7 +268,7 @@ class SileroVadOnnx:
             self.reset()
             self.available = True
             ver = "v5" if self._is_v5 else "v4"
-            logger.info(f"Silero VAD ONNX initialized ({ver}, 16kHz, CPUExecutionProvider).")
+            logger.info(f"Silero VAD ONNX initialized ({ver}, {self.sample_rate}Hz, {self.FRAME_SAMPLES} samples).")
         except Exception as e:
             logger.warning(f"Silero VAD ONNX init failed: {e}")
             self._session = None
@@ -188,6 +316,10 @@ class SileroVadOnnx:
                 return self._last_prob
             samples = np.frombuffer(pcm_bytes[:n_bytes], dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
             with self._lock:
+                if self._sample_buf.size == 0 and samples.size == self.FRAME_SAMPLES:
+                    prob = self._infer_frame(samples)
+                    self._last_prob = prob
+                    return prob
                 self._sample_buf = np.concatenate((self._sample_buf, samples))
                 if self._sample_buf.size < self.FRAME_SAMPLES:
                     return self._last_prob
@@ -205,28 +337,28 @@ class SileroVadOnnx:
 
 
 class AmbientNoiseTracker:
-    def __init__(self, window_size: int = 80, initial_floor: float = 85.0):
+    def __init__(self, window_size: int = 90, initial_floor: float = 80.0):
         self._lock = threading.Lock()
         self._window = deque(maxlen=window_size)
         self._floor = float(initial_floor)
 
-    def reset(self, initial_floor: float = 85.0):
+    def reset(self, initial_floor: float = 80.0):
         with self._lock:
             self._window.clear()
             self._floor = float(initial_floor)
 
     def update(self, rms: float) -> float:
-        val = max(20.0, float(rms))
+        val = max(18.0, float(rms))
         with self._lock:
             self._window.append(val)
             if len(self._window) >= 8:
                 sorted_vals = sorted(self._window)
-                idx = max(0, int(len(sorted_vals) * 0.20))
-                p20 = sorted_vals[idx]
-                self._floor = 0.90 * self._floor + 0.10 * p20
+                idx = max(0, int(len(sorted_vals) * 0.25))
+                p25 = sorted_vals[idx]
+                self._floor = 0.90 * self._floor + 0.10 * p25
             else:
-                self._floor = min(self._floor, val) if val < self._floor else (0.94 * self._floor + 0.06 * val)
-            self._floor = max(25.0, min(2200.0, self._floor))
+                self._floor = min(self._floor, val) if val < self._floor else (0.92 * self._floor + 0.08 * val)
+            self._floor = max(20.0, min(2400.0, self._floor))
             return self._floor
 
     @property
@@ -235,279 +367,1309 @@ class AmbientNoiseTracker:
             return self._floor
 
 
-class GroqWhisperSTT:
-    DEFAULT_PROMPT = (
-        "Jarvis, Kaif Ansari speaking in Roman Hinglish: Chrome, Brave, Notepad, VSCode, "
-        "GitHub, YouTube, WhatsApp, Settings, Terminal, Live Vision, UI, screen, repo, "
-        "unstar, open karo, band kar do, check karo, samjhao, type karo, chalao."
+class SileroVadController:
+    def __init__(
+        self,
+        silero: SileroVadOnnx,
+        ambient_tracker: AmbientNoiseTracker,
+        sample_rate: int = STT_SAMPLE_RATE,
+        frame_samples: int = STT_FRAME_SAMPLES,
+    ):
+        self.silero = silero
+        self.ambient = ambient_tracker
+        self.sample_rate = int(sample_rate)
+        self.frame_samples = int(frame_samples)
+        self.frame_ms = (self.frame_samples / float(self.sample_rate)) * 1000.0
+        self.start_threshold = float(STT_VAD_START_THRESHOLD)
+        self.end_threshold = float(STT_VAD_END_THRESHOLD)
+        self.followup_threshold = float(STT_VAD_FOLLOWUP_THRESHOLD)
+        self.wake_threshold = float(STT_VAD_WAKE_THRESHOLD)
+        self.hangover_frames = max(3, int(round(STT_VAD_HANGOVER_MS / self.frame_ms)))
+
+        self._lock = threading.RLock()
+        self._idle_history = deque(maxlen=45)
+        self._in_speech = False
+        self._has_spoken = False
+        self._start_streak = 0
+        self._hangover_left = 0
+        self._voiced_frames = 0
+        self._first_speech_ts = 0.0
+        self._last_speech_ts = 0.0
+
+    def reset_idle(self):
+        with self._lock:
+            self._idle_history.clear()
+
+    def reset_utterance(self, already_speaking: bool = False, now: float = 0.0):
+        ts = now if now > 0.0 else time.monotonic()
+        with self._lock:
+            self._in_speech = bool(already_speaking)
+            self._has_spoken = bool(already_speaking)
+            self._start_streak = 2 if already_speaking else 0
+            self._hangover_left = self.hangover_frames if already_speaking else 0
+            self._voiced_frames = 4 if already_speaking else 0
+            self._first_speech_ts = ts if already_speaking else 0.0
+            self._last_speech_ts = ts if already_speaking else 0.0
+
+    def score_frame(self, clean_pcm: bytes, fallback_vad=None) -> float:
+        if self.silero.available:
+            return self.silero.process_pcm(clean_pcm)
+        if fallback_vad is not None:
+            try:
+                frame_30ms = clean_pcm[:960]
+                if len(frame_30ms) == 960 and fallback_vad.is_speech(frame_30ms, self.sample_rate):
+                    return 0.75
+            except Exception:
+                pass
+        return 0.0
+
+    def observe_idle(self, prob: float, rms: float, now: float = 0.0):
+        ts = now if now > 0.0 else time.monotonic()
+        if prob < 0.20:
+            self.ambient.update(rms)
+        with self._lock:
+            self._idle_history.append((ts, float(prob), float(rms)))
+
+    def is_followup_speech(self, prob: float, rms: float) -> bool:
+        floor = self.ambient.floor
+        min_rms = max(55.0, min(floor * 1.12, floor + 140.0))
+        return (prob >= self.followup_threshold) and (rms >= min_rms)
+
+    def verify_wake_window(self, window_ms: float = 850.0, min_frames: int = 2) -> bool:
+        now = time.monotonic()
+        cutoff = now - (window_ms / 1000.0)
+        with self._lock:
+            recent = [item for item in self._idle_history if item[0] >= cutoff]
+        if not recent:
+            return True
+        if not self.silero.available:
+            peak_rms = max(item[2] for item in recent)
+            return peak_rms >= max(75.0, self.ambient.floor * 1.05)
+
+        voiced = [item for item in recent if item[1] >= self.wake_threshold and item[2] >= 35.0]
+        if len(voiced) >= min_frames:
+            return True
+        peak_prob = max(item[1] for item in recent)
+        peak_rms = max(item[2] for item in recent)
+        return peak_prob >= max(0.56, self.wake_threshold + 0.14) and peak_rms >= 40.0
+
+    def update_capture(self, prob: float, rms: float, now: float = 0.0) -> dict:
+        ts = now if now > 0.0 else time.monotonic()
+        if prob < 0.20:
+            self.ambient.update(rms)
+
+        has_signal = rms >= 32.0
+        with self._lock:
+            if not self._in_speech:
+                if has_signal and prob >= self.start_threshold:
+                    self._start_streak += 1
+                    if self._start_streak >= 2:
+                        self._in_speech = True
+                        self._hangover_left = self.hangover_frames
+                        if not self._has_spoken:
+                            self._has_spoken = True
+                            self._first_speech_ts = ts
+                        self._last_speech_ts = ts
+                        self._voiced_frames += self._start_streak
+                else:
+                    self._start_streak = 0
+            else:
+                if has_signal and prob >= self.end_threshold:
+                    self._hangover_left = self.hangover_frames
+                    self._last_speech_ts = ts
+                    self._voiced_frames += 1
+                elif self._hangover_left > 0:
+                    self._hangover_left -= 1
+                else:
+                    self._in_speech = False
+                    self._start_streak = 0
+
+            voiced_s = self._voiced_frames * (self.frame_samples / float(self.sample_rate))
+            silence_s = max(0.0, ts - self._last_speech_ts) if self._has_spoken else 0.0
+            return {
+                "prob": prob,
+                "in_speech": self._in_speech,
+                "has_spoken": self._has_spoken,
+                "voiced_frames": self._voiced_frames,
+                "voiced_s": voiced_s,
+                "silence_s": silence_s,
+                "first_speech_ts": self._first_speech_ts,
+                "last_speech_ts": self._last_speech_ts,
+            }
+
+    def get_silence_timeout(self, voiced_s: float, dg_speech_final: bool = False, has_transcript: bool = False) -> float:
+        if voiced_s < 1.6:
+            base = STT_SILENCE_SHORT_S
+        elif voiced_s < 4.0:
+            base = STT_SILENCE_MEDIUM_S
+        else:
+            base = STT_SILENCE_LONG_S
+        if dg_speech_final and has_transcript and voiced_s >= 0.22:
+            return min(base, STT_SILENCE_DG_ACCEL_S)
+        return base
+
+
+class HinglishNormalizer:
+    DEVANAGARI_TECH_MAP = {
+        "जार्विस": "jarvis",
+        "जर्विस": "jarvis",
+        "कैफ": "kaif",
+        "कैफ़": "kaif",
+        "अंसारी": "ansari",
+        "माइंडली": "mindly",
+        "क्रोम": "chrome",
+        "ब्रेव": "brave",
+        "नोटपैड": "notepad",
+        "यूट्यूब": "youtube",
+        "युटुब": "youtube",
+        "व्हाट्सएप": "whatsapp",
+        "व्हाट्सऐप": "whatsapp",
+        "वाट्सएप": "whatsapp",
+        "टेलीग्राम": "telegram",
+        "जीमेल": "gmail",
+        "गूगल": "google",
+        "गिटहब": "github",
+        "वीएसकोड": "vscode",
+        "सेटिंग्स": "settings",
+        "सेटिंग": "settings",
+        "कैलेंडर": "calendar",
+        "पायथन": "python",
+        "टरमक्स": "termux",
+        "टर्मिनल": "terminal",
+        "जेमिनी": "gemini",
+        "डेस्कटॉप": "desktop",
+        "डॉक्यूमेंट्स": "documents",
+        "डाउनलोड्स": "downloads",
+        "स्क्रीनशॉट": "screenshot",
+        "ब्राइटनेस": "brightness",
+        "वॉल्यूम": "volume",
+        "ब्लूटूथ": "bluetooth",
+        "वाईफाई": "wifi",
+        "वाई-फाई": "wifi",
+        "कंप्यूटर": "computer",
+        "लैपटॉप": "laptop",
+        "मोबाइल": "mobile",
+        "फोन": "phone",
+        "फ़ोन": "phone",
+        "सॉफ्टवेयर": "software",
+        "हार्डवेयर": "hardware",
+        "इंटरनेट": "internet",
+        "वेबसाइट": "website",
+        "म्यूजिक": "music",
+        "वीडियो": "video",
+        "ऑडियो": "audio",
+        "ईमेल": "email",
+        "मेल": "mail",
+        "मैसेज": "message",
+        "नोटिफिकेशन": "notification",
+        "बैटरी": "battery",
+        "कैमरा": "camera",
+        "अलार्म": "alarm",
+        "टाइमर": "timer",
+        "मौसम": "mausam",
+        "वेदर": "weather",
+        "न्यूज़": "news",
+        "न्यूज": "news",
+        "टैब": "tab",
+        "विंडो": "window",
+        "फोल्डर": "folder",
+        "फाइल": "file",
+        "फ़ाइल": "file",
+        "स्क्रॉल": "scroll",
+        "क्लिक": "click",
+        "सर्च": "search",
+        "डार्क": "dark",
+        "लाइट": "light",
+        "मोड": "mode",
+        "म्यूट": "mute",
+        "अनम्यूट": "unmute",
+        "पॉज": "pause",
+        "प्ले": "play",
+        "ओपन": "open",
+        "क्लोज": "close",
+        "क्लोज़": "close",
+        "स्टॉप": "stop",
+        "एग्जिट": "exit",
+        "क्विट": "quit",
+        "लॉक": "lock",
+        "स्लीप": "sleep",
+        "रीस्टार्ट": "restart",
+        "शटडाउन": "shutdown",
+        "रिफ्रेश": "refresh",
+        "रीलोड": "reload",
+        "कॉपी": "copy",
+        "पेस्ट": "paste",
+        "सेव": "save",
+        "डिलीट": "delete",
+        "अपडेट": "update",
+        "इंस्टॉल": "install",
+        "डाउनलोड": "download",
+        "लाइव": "live",
+        "विज़न": "vision",
+        "विजन": "vision",
+        "वीजन": "vision",
+        "ओन": "on",
+        "ऑन": "on",
+        "ऑफ": "off",
+        "ऑफ़": "off",
+        "स्क्रीन": "screen",
+        "टाइप": "type",
+        "पेज": "page",
+        "रेपो": "repo",
+        "अनस्टार": "unstar",
+        "अनिष्टार": "unstar",
+        "अनिस्टार": "unstar",
+        "स्टार": "star",
+        "बटन": "button",
+        "लिंक": "link",
+        "बॉक्स": "box",
+        "बार": "bar",
+        "एरर": "error",
+        "बग": "bug",
+        "कोड": "code",
+        "डिज़ाइन": "design",
+        "डिजाइन": "design",
+        "लेआउट": "layout",
+        "चार्ट": "chart",
+        "ग्राफ": "graph",
+        "इमेज": "image",
+        "फोटो": "photo",
+        "ब्राउज़र": "browser",
+        "ब्राउजर": "browser",
+        "न्यू": "new",
+        "नेक्स्ट": "next",
+        "प्रीवियस": "previous",
+        "बैक": "back",
+        "फिक्स": "fix",
+        "एडिट": "edit",
+        "चेक": "check",
+        "सेंड": "send",
+        "कॉल": "call",
+        "टाइम": "time",
+        "डेट": "date",
+        "प्रोजेक्ट": "project",
+        "फोल्डर": "folder",
+        "यह": "ye",
+        "ये": "ye",
+        "वह": "wo",
+        "वो": "wo",
+        "इस": "is",
+        "उस": "us",
+        "उसमें": "usmein",
+        "इसमें": "ismein",
+        "इसके": "iske",
+        "उसके": "uske",
+        "इसको": "isko",
+        "उसको": "usko",
+        "इसपे": "ispe",
+        "उसपे": "uspe",
+        "में": "mein",
+        "मैं": "main",
+        "पर": "par",
+        "पे": "pe",
+        "को": "ko",
+        "से": "se",
+        "का": "ka",
+        "की": "ki",
+        "के": "ke",
+        "और": "aur",
+        "या": "ya",
+        "तो": "to",
+        "भी": "bhi",
+        "ही": "hi",
+        "ना": "na",
+        "नहीं": "nahi",
+        "नही": "nahi",
+        "मत": "mat",
+        "क्या": "kya",
+        "क्यों": "kyun",
+        "कब": "kab",
+        "कौन": "kaun",
+        "कैसा": "kaisa",
+        "कैसी": "kaisi",
+        "कैसे": "kaise",
+        "कहाँ": "kahan",
+        "कहां": "kahan",
+        "कितना": "kitna",
+        "कितनी": "kitni",
+        "कितने": "kitne",
+        "लग": "lag",
+        "रहा": "raha",
+        "रही": "rahi",
+        "रहे": "rahe",
+        "है": "hai",
+        "हैं": "hain",
+        "हूँ": "hoon",
+        "हूं": "hoon",
+        "हो": "ho",
+        "था": "tha",
+        "थी": "thi",
+        "थे": "the",
+        "गा": "ga",
+        "गी": "gi",
+        "गे": "ge",
+        "करो": "karo",
+        "कर": "kar",
+        "करना": "karna",
+        "करके": "karke",
+        "दो": "do",
+        "दे": "de",
+        "देना": "dena",
+        "करदो": "kardo",
+        "खोलो": "kholo",
+        "खोल": "khol",
+        "खोलदो": "kholdo",
+        "बंद": "band",
+        "चालू": "chalu",
+        "शुरू": "shuru",
+        "चलाओ": "chalao",
+        "चला": "chala",
+        "बजाओ": "bajao",
+        "बढ़ाओ": "badhao",
+        "बढ़ा": "badha",
+        "कम": "kam",
+        "ज्यादा": "zyada",
+        "ज़्यादा": "zyada",
+        "नीचे": "neeche",
+        "ऊपर": "upar",
+        "आगे": "aage",
+        "पीछे": "peeche",
+        "दिख": "dikh",
+        "दिखाओ": "dikhao",
+        "देखो": "dekho",
+        "देख": "dekh",
+        "बताओ": "batao",
+        "बता": "bata",
+        "समझाओ": "samjhao",
+        "समझा": "samjha",
+        "पढ़ो": "padho",
+        "पढ़": "padh",
+        "लिखो": "likho",
+        "लिख": "likh",
+        "लिखा": "likha",
+        "भेजो": "bhejo",
+        "भेज": "bhej",
+        "सुनाओ": "sunao",
+        "सुनो": "suno",
+        "रुको": "ruko",
+        "रुक": "ruk",
+        "रोक": "rok",
+        "रोको": "roko",
+        "जाओ": "jao",
+        "आओ": "aao",
+        "लो": "lo",
+        "ले": "le",
+        "लेना": "lena",
+        "मेरा": "mera",
+        "मेरी": "meri",
+        "मेरे": "mere",
+        "तुम्हारा": "tumhara",
+        "तुम": "tum",
+        "तुम्हें": "tumhe",
+        "आप": "aap",
+        "अपना": "apna",
+        "अपनी": "apni",
+        "भाई": "bhai",
+        "यार": "yaar",
+        "नाम": "naam",
+        "काम": "kaam",
+        "आवाज़": "awaaz",
+        "आवाज": "awaaz",
+        "यहाँ": "yahan",
+        "यहां": "yahan",
+        "वहाँ": "wahan",
+        "वहां": "wahan",
+        "अभी": "abhi",
+        "आज": "aaj",
+        "कल": "kal",
+        "परसों": "parso",
+        "पहले": "pehle",
+        "बाद": "baad",
+        "फिर": "phir",
+        "बदला": "badla",
+        "नया": "naya",
+        "नई": "nayi",
+        "पुराना": "purana",
+        "अगला": "agla",
+        "पिछला": "pichla",
+        "वापस": "wapas",
+        "ठीक": "theek",
+        "अच्छा": "achha",
+        "बिल्कुल": "bilkul",
+        "ज़रूर": "zaroor",
+        "जरूर": "zaroor",
+        "हाँ": "haan",
+        "हां": "haan",
+        "बस": "bas",
+        "रहने": "rehne",
+        "छोड़": "chhod",
+        "छोड़ो": "chhodo",
+        "कुछ": "kuch",
+        "सब": "sab",
+        "कोई": "koi",
+        "एक": "ek",
+        "तीन": "teen",
+        "चार": "chaar",
+        "पाँच": "paanch",
+        "पांच": "paanch",
+        "दस": "das",
+        "बीस": "bees",
+        "तीस": "tees",
+        "चालीस": "chalis",
+        "पचास": "pachas",
+        "साठ": "saath",
+        "सत्तर": "sattar",
+        "अस्सी": "assi",
+        "नब्बे": "nabbe",
+        "सौ": "sau",
+        "गाना": "gana",
+        "सॉन्ग": "song",
+        "जोक": "joke",
+        "धन्यवाद": "dhanyawad",
+        "शुक्रिया": "shukriya",
+    }
+
+    _VOWELS = {
+        "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+        "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au",
+        "ऑ": "o", "ऍ": "e", "ऎ": "e", "ऒ": "o",
+    }
+
+    _MATRAS = {
+        "ा": "a", "ि": "i", "ी": "i", "ु": "u", "ू": "oo",
+        "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+        "ॉ": "o", "ॅ": "e", "ॆ": "e", "ॊ": "o",
+    }
+
+    _CONSONANTS = {
+        "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+        "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+        "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+        "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+        "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+        "य": "y", "र": "r", "ल": "l", "ळ": "l", "व": "v",
+        "श": "sh", "ष": "sh", "स": "s", "ह": "h",
+        "क़": "k", "ख़": "kh", "ग़": "g", "ज़": "z",
+        "ड़": "r", "ढ़": "rh", "फ़": "f", "य़": "y", "ऩ": "n", "ऱ": "r",
+    }
+
+    _NUKTA_PAIRS = {
+        "क": "k", "ख": "kh", "ग": "g", "ज": "z",
+        "ड": "r", "ढ": "rh", "फ": "f", "य": "y", "न": "n", "र": "r",
+    }
+
+    _LABIALS = frozenset({"प", "फ", "ब", "भ", "म"})
+
+    _DIGITS = {
+        "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+        "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+    }
+
+    PHRASE_PHONETIC_REPAIRS = (
+        (re.compile(r"\bown\s+(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\b", re.IGNORECASE), r"on \1"),
+        (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+own\b", re.IGNORECASE), r"\1 on"),
+        (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+of\b", re.IGNORECASE), r"\1 off"),
+    )
+
+    DIRECT_PHONETIC_ALIASES = {
+        "kaf": "kaif",
+        "caf": "kaif",
+        "kayf": "kaif",
+        "qaif": "kaif",
+        "kef": "kaif",
+        "caif": "kaif",
+        "kaiph": "kaif",
+        "kefh": "kaif",
+        "caff": "kaif",
+        "kaff": "kaif",
+        "ansaree": "ansari",
+        "ansary": "ansari",
+        "unsari": "ansari",
+        "ansarii": "ansari",
+        "jarviz": "jarvis",
+        "jarves": "jarvis",
+        "jaarvis": "jarvis",
+        "watsapp": "whatsapp",
+        "whatsap": "whatsapp",
+        "githab": "github",
+        "termax": "termux",
+    }
+
+    NAME_CONTEXT_TRIGGERS = {
+        "cap", "cab", "calf", "cave", "chef", "safe", "case", "cash",
+        "cast", "care", "camp", "cake", "cafe", "half", "kept", "cat",
+    }
+
+    WORLD_LEFT_CONTEXT = {
+        "hello", "whole", "real", "wide", "modern", "virtual", "digital",
+        "entire", "outside", "around", "across", "save", "change", "rule",
+        "open", "new", "old", "third", "first", "free", "material", "natural",
+        "physical", "under", "dream", "fantasy", "future", "ancient", "best",
+        "biggest", "largest", "fastest", "richest", "most",
+    }
+
+    WORLD_RIGHT_CONTEXT = {
+        "cup", "war", "map", "record", "records", "wide", "bank", "health",
+        "trade", "series", "tour", "champion", "championship", "peace",
+        "population", "history", "economy", "news", "leader", "leaders",
+        "order", "view", "famous", "class", "largest", "biggest", "best",
+        "worst", "ending",
+    }
+
+    WORD_LEFT_CONTEXT = {
+        "microsoft", "ms", "wake", "key", "pass", "code", "single", "every",
+        "last", "one", "english", "hindi", "root", "buzz", "cross", "sight",
+        "spoken", "written", "exact", "right", "wrong", "bad", "good", "swear",
+        "curse", "magic", "secret", "another", "other", "each", "vocabulary",
+    }
+
+    WORD_RIGHT_CONTEXT = {
+        "file", "files", "document", "documents", "doc", "docs", "docx",
+        "count", "meaning", "meanings", "definition", "processor", "processing",
+        "pad", "press", "wordpress", "list", "play", "search", "limit",
+        "length", "boundary", "embeddings", "embedding", "vector", "token",
+        "tokens", "level", "choice", "game", "puzzle", "format", "app",
+    }
+
+    @staticmethod
+    def _edit_distance(s1: str, s2: str) -> int:
+        if s1 == s2:
+            return 0
+        if len(s1) < len(s2):
+            s1, s2 = s2, s1
+        if not s2:
+            return len(s1)
+        prev_row = list(range(len(s2) + 1))
+        for i, c1 in enumerate(s1):
+            curr_row = [i + 1]
+            for j, c2 in enumerate(s2):
+                curr_row.append(min(
+                    prev_row[j + 1] + 1,
+                    curr_row[j] + 1,
+                    prev_row[j] + (c1 != c2),
+                ))
+            prev_row = curr_row
+        return prev_row[-1]
+
+    @classmethod
+    def transliterate_devanagari_word(cls, word: str) -> str:
+        if not word or not _DEVANAGARI_RE.search(word):
+            return word
+        if word in cls.DEVANAGARI_TECH_MAP:
+            return cls.DEVANAGARI_TECH_MAP[word]
+
+        out = []
+        n = len(word)
+        i = 0
+        while i < n:
+            ch = word[i]
+
+            if ch in cls._DIGITS:
+                out.append(cls._DIGITS[ch])
+                i += 1
+                continue
+
+            if ch in cls._VOWELS:
+                out.append(cls._VOWELS[ch])
+                i += 1
+                continue
+
+            if ch in cls._CONSONANTS:
+                base = cls._CONSONANTS[ch]
+                j = i + 1
+                if j < n and word[j] == "़":
+                    base = cls._NUKTA_PAIRS.get(ch, base)
+                    j += 1
+
+                if j < n and word[j] == "्":
+                    out.append(base)
+                    i = j + 1
+                    continue
+
+                if j < n and word[j] in cls._MATRAS:
+                    out.append(base + cls._MATRAS[word[j]])
+                    i = j + 1
+                    continue
+
+                out.append(base)
+                next_is_end = (j >= n) or (word[j] in ("ं", "ँ", "ः") and (j + 1) >= n)
+                if not next_is_end:
+                    out.append("a")
+                elif j < n and word[j] in ("ं", "ँ"):
+                    out.append("a")
+                i = j
+                continue
+
+            if ch == "ं":
+                nxt = word[i + 1] if (i + 1) < n else ""
+                out.append("m" if nxt in cls._LABIALS else "n")
+                i += 1
+                continue
+
+            if ch == "ँ":
+                out.append("n")
+                i += 1
+                continue
+
+            if ch == "ः":
+                out.append("h")
+                i += 1
+                continue
+
+            if ch in ("।", "॥"):
+                out.append(".")
+                i += 1
+                continue
+
+            if ch in ("़", "्", "ऽ"):
+                i += 1
+                continue
+
+            out.append(ch)
+            i += 1
+
+        return "".join(out)
+
+    @classmethod
+    def _resolve_word_vs_world(cls, tokens: list) -> list:
+        n = len(tokens)
+        if n == 0:
+            return tokens
+
+        out = list(tokens)
+        for i, tok in enumerate(out):
+            low = re.sub(r"[^a-z]", "", tok.lower())
+            if low not in ("word", "world", "words", "worlds"):
+                continue
+
+            is_plural = low.endswith("s")
+            prev_w = re.sub(r"[^a-z]", "", out[i - 1].lower()) if i > 0 else ""
+            prev2_w = re.sub(r"[^a-z]", "", out[i - 2].lower()) if i > 1 else ""
+            next_w = re.sub(r"[^a-z]", "", out[i + 1].lower()) if (i + 1) < n else ""
+
+            target_base = None
+
+            if prev_w in ("the", "this", "that", "my", "our") and prev2_w in (
+                "in", "of", "around", "across", "over", "into", "throughout", "from", "to"
+            ):
+                if next_w not in cls.WORD_RIGHT_CONTEXT:
+                    target_base = "world"
+
+            if target_base is None:
+                if prev_w in cls.WORLD_LEFT_CONTEXT or next_w in cls.WORLD_RIGHT_CONTEXT:
+                    target_base = "world"
+                elif prev_w in cls.WORD_LEFT_CONTEXT or next_w in cls.WORD_RIGHT_CONTEXT:
+                    target_base = "word"
+
+            if target_base is not None:
+                replacement = target_base + ("s" if is_plural else "")
+                m_pre = _LEAD_PUNCT_RE.match(tok)
+                prefix = m_pre.group(0) if m_pre else ""
+                m_suf = _TRAIL_PUNCT_RE.search(tok[len(prefix):])
+                suffix = m_suf.group(0) if m_suf else ""
+                out[i] = f"{prefix}{replacement}{suffix}"
+
+        return out
+
+    @classmethod
+    def normalize(cls, text: str, transliterate_devanagari: bool = STT_NORMALIZE_DEVANAGARI) -> str:
+        if not text or not text.strip():
+            return ""
+
+        raw_tokens = text.strip().split()
+        if not raw_tokens:
+            return ""
+
+        repaired = []
+        n = len(raw_tokens)
+
+        for i, raw_tok in enumerate(raw_tokens):
+            m_pre = _LEAD_PUNCT_RE.match(raw_tok)
+            prefix = m_pre.group(0) if m_pre else ""
+            rest = raw_tok[len(prefix):]
+            m_suf = _TRAIL_PUNCT_RE.search(rest)
+            suffix = m_suf.group(0) if m_suf else ""
+            core = rest[:len(rest) - len(suffix)] if suffix else rest
+            clean_suffix = suffix.replace("।", ".").replace("॥", ".")
+
+            if not core:
+                cleaned_raw = raw_tok.replace("।", ".").replace("॥", ".")
+                repaired.append(cleaned_raw)
+                continue
+
+            low = core.lower()
+
+            if low in cls.DEVANAGARI_TECH_MAP:
+                repaired.append(f"{prefix}{cls.DEVANAGARI_TECH_MAP[low]}{clean_suffix}")
+                continue
+
+            if transliterate_devanagari and _DEVANAGARI_RE.search(core):
+                romanized = cls.transliterate_devanagari_word(core)
+                repaired.append(f"{prefix}{romanized}{clean_suffix}")
+                continue
+
+            if not (low.isascii() and low.isalpha()):
+                repaired.append(f"{prefix}{core}{clean_suffix}")
+                continue
+
+            if low in cls.DIRECT_PHONETIC_ALIASES:
+                repaired.append(f"{prefix}{cls.DIRECT_PHONETIC_ALIASES[low]}{clean_suffix}")
+                continue
+
+            prev_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 1].lower()).strip() if i > 0 else ""
+            prev2_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 2].lower()).strip() if i > 1 else ""
+            prev3_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 3].lower()).strip() if i > 2 else ""
+            next_low = _CMD_PUNCT_RE.sub("", raw_tokens[i + 1].lower()).strip() if (i + 1) < n else ""
+
+            is_name_context = (
+                (prev_low in ("naam", "नाम") and prev2_low in ("mera", "apna", "मेरा", "अपना"))
+                or (prev_low == "is" and prev2_low == "name" and prev3_low == "my")
+                or next_low in ("ansari", "ansaree", "ansary", "अंसारी")
+            )
+
+            if is_name_context and (low in cls.NAME_CONTEXT_TRIGGERS or cls._edit_distance(low, "kaif") <= 1):
+                repaired.append(f"{prefix}kaif{clean_suffix}")
+                continue
+
+            repaired.append(f"{prefix}{core}{clean_suffix}")
+
+        repaired = cls._resolve_word_vs_world(repaired)
+        merged = " ".join(repaired).strip()
+        for pat, repl in cls.PHRASE_PHONETIC_REPAIRS:
+            merged = pat.sub(repl, merged)
+        return re.sub(r"\s+", " ", merged).strip()
+
+
+def _connect_header_kwarg() -> str:
+    if websockets is None:
+        return "additional_headers"
+    try:
+        params = inspect.signature(websockets.connect).parameters
+        if "additional_headers" in params:
+            return "additional_headers"
+        if "extra_headers" in params:
+            return "extra_headers"
+    except Exception:
+        pass
+    return "additional_headers"
+
+
+def _extract_ws_status_code(exc: Exception) -> int:
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        rc = getattr(resp, "status_code", None)
+        if isinstance(rc, int):
+            return rc
+    m = re.search(r"\b(400|401|402|403|429|500|502|503|504)\b", str(exc))
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+class DeepgramSession:
+    def __init__(
+        self,
+        session_id: int,
+        loop: asyncio.AbstractEventLoop,
+        keyterms: list,
+        on_transcript=None,
+        on_speech_final=None,
+        on_error=None,
+    ):
+        self.session_id = int(session_id)
+        self._loop = loop
+        self.keyterms = list(keyterms or [])
+        self.on_transcript = on_transcript
+        self.on_speech_final = on_speech_final
+        self.on_error = on_error
+
+        self._lock = threading.Lock()
+        self._final_segments = []
+        self._latest_interim = ""
+        self._speech_final_received = False
+        self._closed_for_audio = False
+        self._aborted = False
+        self._error_message = ""
+        self._connected_at = 0.0
+        self._started_at = time.monotonic()
+
+        self.done_event = threading.Event()
+        self.connected_event = threading.Event()
+        self._tx_queue = None
+        self._finalize_ack_async = None
+        self._ws = None
+        self._pending_prequeue = []
+
+    def bind_async_primitives(self, tx_queue: asyncio.Queue, finalize_ack: asyncio.Event):
+        with self._lock:
+            self._tx_queue = tx_queue
+            self._finalize_ack_async = finalize_ack
+            buffered = list(self._pending_prequeue)
+            self._pending_prequeue.clear()
+        for item in buffered:
+            try:
+                tx_queue.put_nowait(item)
+            except Exception:
+                pass
+
+    def send_audio(self, pcm_bytes: bytes):
+        if not pcm_bytes:
+            return
+        with self._lock:
+            if self._closed_for_audio or self._aborted:
+                return
+            q = self._tx_queue
+            if q is None:
+                if len(self._pending_prequeue) < 240:
+                    self._pending_prequeue.append(pcm_bytes)
+                return
+        try:
+            self._loop.call_soon_threadsafe(self._safe_put_nowait, q, pcm_bytes)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _safe_put_nowait(q: asyncio.Queue, item):
+        try:
+            if q.qsize() >= 300 and isinstance(item, bytes):
+                try:
+                    q.get_nowait()
+                except Exception:
+                    pass
+            q.put_nowait(item)
+        except Exception:
+            pass
+
+    def request_finalize(self):
+        with self._lock:
+            if self._closed_for_audio or self._aborted:
+                return
+            self._closed_for_audio = True
+            q = self._tx_queue
+            if q is None:
+                self._pending_prequeue.append("__FINALIZE__")
+                return
+        try:
+            self._loop.call_soon_threadsafe(self._safe_put_nowait, q, "__FINALIZE__")
+        except Exception:
+            pass
+
+    def abort(self):
+        with self._lock:
+            self._aborted = True
+            self._closed_for_audio = True
+            q = self._tx_queue
+            ws = self._ws
+            if q is None:
+                self._pending_prequeue.clear()
+                self._pending_prequeue.append("__ABORT__")
+                return
+        try:
+            self._loop.call_soon_threadsafe(self._safe_put_nowait, q, "__ABORT__")
+            if ws is not None:
+                self._loop.call_soon_threadsafe(self._schedule_ws_close, ws)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _schedule_ws_close(ws):
+        try:
+            asyncio.create_task(ws.close())
+        except Exception:
+            pass
+
+    def record_transcript(self, text: str, is_final: bool, speech_final: bool, from_finalize: bool):
+        clean = str(text or "").strip()
+        with self._lock:
+            if self._aborted:
+                return None
+            if is_final:
+                if clean:
+                    self._final_segments.append(clean)
+                self._latest_interim = ""
+                if speech_final:
+                    self._speech_final_received = True
+            else:
+                self._latest_interim = clean
+            final_joined = " ".join(self._final_segments).strip()
+            interim_cur = self._latest_interim
+            ack_ev = self._finalize_ack_async
+
+        if from_finalize and ack_ev is not None:
+            ack_ev.set()
+
+        if self.on_transcript is not None:
+            try:
+                self.on_transcript(self.session_id, final_joined, interim_cur, is_final, speech_final)
+            except Exception:
+                pass
+
+        if is_final and speech_final and self.on_speech_final is not None:
+            try:
+                self.on_speech_final(self.session_id, final_joined)
+            except Exception:
+                pass
+
+        return final_joined
+
+    def get_snapshot(self) -> tuple:
+        with self._lock:
+            final_joined = " ".join(self._final_segments).strip()
+            interim_cur = self._latest_interim
+            sf = self._speech_final_received
+        return final_joined, interim_cur, sf
+
+    def has_speech_final(self) -> bool:
+        with self._lock:
+            return bool(self._speech_final_received)
+
+    def has_any_text(self) -> bool:
+        with self._lock:
+            return bool(self._final_segments or self._latest_interim)
+
+    def finish_and_collect(self, timeout: float = DEEPGRAM_FINALIZE_TIMEOUT) -> str:
+        self.request_finalize()
+        self.done_event.wait(timeout=max(0.25, float(timeout) + 0.35))
+        with self._lock:
+            final_joined = " ".join(self._final_segments).strip()
+            interim_cur = self._latest_interim.strip()
+        if final_joined and interim_cur and not final_joined.lower().endswith(interim_cur.lower()):
+            return f"{final_joined} {interim_cur}".strip()
+        return final_joined or interim_cur
+
+
+class DeepgramNova3Streamer:
+    DEFAULT_KEYTERMS = (
+        "Jarvis",
+        "Kaif Ansari",
+        "Live Vision",
+        "WhatsApp",
+        "Telegram",
+        "GitHub",
+        "VSCode",
+        "YouTube",
+        "Chrome",
+        "Brave",
+        "Notepad",
+        "Termux",
+        "kholo",
+        "band karo",
+        "badhao",
+        "kam karo",
+        "ruko",
+        "samjhao",
     )
 
     def __init__(
         self,
         api_key: str = "",
-        model: str = GROQ_WHISPER_MODEL,
-        fallback_model: str = GROQ_WHISPER_FALLBACK_MODEL,
-        sample_rate: int = 16000,
+        model: str = DEEPGRAM_MODEL,
+        language: str = DEEPGRAM_LANGUAGE,
+        sample_rate: int = STT_SAMPLE_RATE,
+        endpointing_ms: int = DEEPGRAM_ENDPOINTING_MS,
     ):
-        self.api_key = (api_key or _resolve_groq_api_key()).strip()
-        self.model = model
-        self.fallback_model = fallback_model
+        self.api_key = (api_key or DEEPGRAM_API_KEY or "").strip()
+        self.model = str(model or "nova-3").strip()
+        self.language = str(language or "multi").strip()
         self.sample_rate = int(sample_rate)
+        self.endpointing_ms = int(endpointing_ms)
+        self._header_kwarg = _connect_header_kwarg()
+
         self._lock = threading.Lock()
         self._auth_cooldown_until = 0.0
-        self._model_cooldowns = {}
-        self._session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
-        self._session.mount("https://", adapter)
-        self._session.headers.update({"Connection": "keep-alive"})
+        self._keyterms_supported = bool(DEEPGRAM_KEYTERMS_ENABLED)
+        self._loop = None
+        self._thread = None
+        self._started = False
 
-    def _candidate_models(self) -> list:
-        now = time.monotonic()
-        with self._lock:
-            if now < self._auth_cooldown_until:
-                return []
-            ordered = [self.model]
-            if self.fallback_model and self.fallback_model != self.model:
-                ordered.append(self.fallback_model)
-            return [m for m in ordered if now >= self._model_cooldowns.get(m, 0.0)]
+    def is_configured(self) -> bool:
+        return bool(self.api_key and websockets is not None)
 
     def is_available(self) -> bool:
-        if not self.api_key:
+        if not self.is_configured():
             return False
-        return bool(self._candidate_models())
+        with self._lock:
+            return time.monotonic() >= self._auth_cooldown_until
 
     def _set_auth_cooldown(self, seconds: float):
         with self._lock:
             self._auth_cooldown_until = time.monotonic() + float(seconds)
 
-    def _set_model_cooldown(self, model_name: str, seconds: float):
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
-            self._model_cooldowns[model_name] = time.monotonic() + float(seconds)
+            if self._started and self._loop is not None and not self._loop.is_closed():
+                return self._loop
+            ready = threading.Event()
+            loop_holder = []
 
-    @staticmethod
-    def _normalize_pcm(pcm_bytes: bytes) -> bytes:
-        if np is None or not pcm_bytes:
-            return pcm_bytes
-        n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
-        if n_bytes <= 0:
-            return pcm_bytes
-        samples = np.frombuffer(pcm_bytes[:n_bytes], dtype=np.int16).astype(np.float32)
-        if samples.size == 0:
-            return pcm_bytes
-        samples = samples - float(np.mean(samples))
-        abs_raw = np.abs(samples)
-        p99 = float(np.percentile(abs_raw, 99.0))
-        rms = float(np.sqrt(np.mean(samples * samples)))
-        if p99 < 140.0 or rms < 25.0:
-            return pcm_bytes
-        gain = min(5.0, 4200.0 / rms, 26000.0 / max(p99, 1.0))
-        if 0.92 <= gain <= 1.05:
-            return pcm_bytes
-        scaled = samples * gain
-        limit = 28000.0
-        headroom = 4767.0
-        abs_s = np.abs(scaled)
-        over = abs_s > limit
-        if np.any(over):
-            scaled[over] = np.sign(scaled[over]) * (
-                limit + headroom * np.tanh((abs_s[over] - limit) / headroom)
-            )
-        return np.clip(scaled, -32768.0, 32767.0).astype(np.int16).tobytes()
+            def _runner():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                loop_holder.append(loop)
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(loop)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                    except Exception:
+                        pass
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
 
-    def _pad_pcm_silence(self, pcm_bytes: bytes, pad_ms: int = 150) -> bytes:
-        pad_samples = int(self.sample_rate * (pad_ms / 1000.0))
-        if pad_samples <= 0:
-            return pcm_bytes
-        pad = b"\x00" * (pad_samples * 2)
-        return pad + pcm_bytes + pad
+            self._thread = threading.Thread(target=_runner, daemon=True, name="DeepgramAsyncLoop")
+            self._thread.start()
+            ready.wait(timeout=3.0)
+            self._loop = loop_holder[0] if loop_holder else None
+            self._started = self._loop is not None
+            return self._loop
 
-    def _pcm_to_wav_bytes(self, pcm_bytes: bytes) -> bytes:
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(self.sample_rate)
-            wf.writeframes(pcm_bytes)
-        return buf.getvalue()
-
-    def _build_prompt(self, vocab_hints) -> tuple:
-        prompt = self.DEFAULT_PROMPT
-        extra_terms = []
-        if vocab_hints:
-            base_low = prompt.lower()
+    def _build_ws_url(self, keyterms: list, include_keyterms: bool) -> str:
+        params = [
+            ("model", self.model),
+            ("language", self.language),
+            ("encoding", "linear16"),
+            ("sample_rate", str(self.sample_rate)),
+            ("channels", "1"),
+            ("interim_results", "true"),
+            ("punctuate", "true"),
+            ("smart_format", "true"),
+            ("endpointing", str(self.endpointing_ms)),
+            ("vad_events", "true"),
+        ]
+        if include_keyterms and keyterms:
             seen = set()
-            for raw_w in vocab_hints:
-                w = str(raw_w or "").strip()
-                low = w.lower()
-                if not w or low in seen or low in base_low:
+            added = 0
+            for raw in keyterms:
+                term = str(raw or "").strip()
+                low = term.lower()
+                if not term or len(term) > 36 or low in seen:
                     continue
                 seen.add(low)
-                extra_terms.append(w)
-                if len(extra_terms) >= 6:
+                params.append(("keyterm", term))
+                added += 1
+                if added >= 30:
                     break
-            if extra_terms:
-                prompt = f"{prompt} {', '.join(extra_terms)}."
-        return prompt[:420], extra_terms
+        return f"{DEEPGRAM_WS_URL}?{urllib.parse.urlencode(params, doseq=True)}"
 
-    @staticmethod
-    def _is_prompt_leak(norm_text: str, prompt: str, extra_terms: list, avg_no_speech: float) -> bool:
-        text_tokens = norm_text.split()
-        if not text_tokens:
-            return True
-
-        prompt_norm = _PUNCT_STRIP_RE.sub(" ", prompt.lower())
-        prompt_tokens = prompt_norm.split()
-        prompt_joined = " ".join(prompt_tokens)
-        text_joined = " ".join(text_tokens)
-
-        if text_joined in ("jarvis kaif ansari", "kaif ansari"):
-            return True
-
-        if len(text_tokens) >= 7 and text_joined in prompt_joined:
-            return True
-
-        if len(text_tokens) >= 6:
-            prompt_set = set(prompt_tokens)
-            overlap = sum(1 for t in text_tokens if t in prompt_set) / float(len(text_tokens))
-            if overlap >= 0.85 and (avg_no_speech > 0.35 or len(text_tokens) >= 9):
-                return True
-
-        if extra_terms and len(text_tokens) >= 3:
-            extra_set = {t.lower() for t in extra_terms}
-            extra_hits = sum(1 for t in text_tokens if t in extra_set)
-            if extra_hits == len(text_tokens):
-                return True
-
-        return False
-
-    def _is_hallucination(self, text: str, segments: list, prompt: str, extra_terms: list) -> bool:
-        clean = str(text or "").strip()
-        if not clean:
-            return True
-        norm = _PUNCT_STRIP_RE.sub(" ", clean.lower())
-        norm = re.sub(r"\s+", " ", norm).strip()
-        if norm in _WHISPER_HALLUCINATION_EXACT or len(norm) < 2:
-            return True
-
-        tokens = norm.split()
-        if len(tokens) >= 4 and len(set(tokens)) == 1:
-            return True
-
-        if len(tokens) >= 6:
-            bg_counts = {}
-            for i in range(len(tokens) - 1):
-                bg = (tokens[i], tokens[i + 1])
-                bg_counts[bg] = bg_counts.get(bg, 0) + 1
-                if bg_counts[bg] >= 3:
-                    return True
-
-        if len(tokens) >= 10 and (len(set(tokens)) / float(len(tokens))) < 0.48:
-            return True
-
-        avg_no_speech = 0.0
-        if segments:
-            avg_no_speech = sum(float(s.get("no_speech_prob", 0.0) or 0.0) for s in segments) / len(segments)
-            avg_logprob = sum(float(s.get("avg_logprob", 0.0) or 0.0) for s in segments) / len(segments)
-            max_comp = max(float(s.get("compression_ratio", 0.0) or 0.0) for s in segments)
-            if max_comp > 2.40:
-                return True
-            if max_comp > 2.10 and avg_logprob < -0.60:
-                return True
-            if avg_no_speech > 0.72 and avg_logprob < -0.75:
-                return True
-            if avg_no_speech > 0.85:
-                return True
-            if avg_logprob < -1.15:
-                return True
-
-        if self._is_prompt_leak(norm, prompt, extra_terms, avg_no_speech):
-            return True
-
-        return False
-
-    def transcribe_pcm(self, pcm_bytes: bytes, vocab_hints=None) -> tuple:
-        if not self.api_key or not pcm_bytes:
-            return "", False
-
-        min_bytes = int(self.sample_rate * 2 * 0.22)
-        if len(pcm_bytes) < min_bytes:
-            return "", True
-
-        models = self._candidate_models()
-        if not models:
-            return "", False
-
-        prompt, extra_terms = self._build_prompt(vocab_hints)
-        norm_pcm = self._normalize_pcm(pcm_bytes)
-        padded_pcm = self._pad_pcm_silence(norm_pcm, pad_ms=150)
-        wav_bytes = self._pcm_to_wav_bytes(padded_pcm)
-
-        forced_lang = (os.getenv("GROQ_STT_LANGUAGE") or "").strip().lower()
-
-        for model_name in models:
-            t0 = time.perf_counter()
-            try:
-                req_data = {
-                    "model": model_name,
-                    "prompt": prompt,
-                    "temperature": "0.0",
-                    "response_format": "verbose_json",
-                }
-                if forced_lang and forced_lang != "auto":
-                    req_data["language"] = forced_lang
-
-                resp = self._session.post(
-                    GROQ_TRANSCRIPTION_URL,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                    data=req_data,
-                    timeout=(3.0, 12.0),
-                )
-
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    text = str(payload.get("text") or "").strip()
-                    segments = payload.get("segments") or []
-
-                    if text and not forced_lang and _FOREIGN_SCRIPT_RE.search(text):
-                        retry_data = dict(req_data)
-                        retry_data["language"] = "en"
-                        retry_resp = self._session.post(
-                            GROQ_TRANSCRIPTION_URL,
-                            headers={"Authorization": f"Bearer {self.api_key}"},
-                            files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                            data=retry_data,
-                            timeout=(3.0, 12.0),
-                        )
-                        if retry_resp.status_code == 200:
-                            retry_payload = retry_resp.json()
-                            retry_text = str(retry_payload.get("text") or "").strip()
-                            if retry_text and not _FOREIGN_SCRIPT_RE.search(retry_text):
-                                text = retry_text
-                                segments = retry_payload.get("segments") or []
-
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                    if self._is_hallucination(text, segments, prompt, extra_terms):
-                        logger.info(f"Groq Whisper [{model_name}] filtered hallucination ({elapsed_ms}ms): '{text}'")
-                        return "", True
-                    logger.info(f"Groq Whisper [{model_name}] transcribed ({elapsed_ms}ms): '{text}'")
-                    return text, True
-
-                if resp.status_code in (401, 402, 403):
-                    self._set_auth_cooldown(600.0)
-                    logger.warning(f"Groq Whisper auth/quota error {resp.status_code} — cooling down 10m.")
-                    return "", False
-
-                if resp.status_code == 429:
-                    self._set_model_cooldown(model_name, 60.0)
-                    logger.warning(f"Groq Whisper [{model_name}] rate-limited (429) — cooling down 60s.")
+    def _merge_keyterms(self, extra_hints) -> list:
+        merged = []
+        seen = set()
+        for src in (self.DEFAULT_KEYTERMS, get_active_window_keyterms(6), extra_hints or ()):
+            for raw in src:
+                term = str(raw or "").strip()
+                low = term.lower()
+                if not term or low in seen:
                     continue
+                seen.add(low)
+                merged.append(term)
+                if len(merged) >= 30:
+                    return merged
+        return merged
 
-                self._set_model_cooldown(model_name, 15.0)
-                logger.warning(f"Groq Whisper [{model_name}] HTTP {resp.status_code}: {resp.text[:160]}")
+    def start_session(
+        self,
+        session_id: int,
+        vocab_hints=None,
+        on_transcript=None,
+        on_speech_final=None,
+        on_error=None,
+    ):
+        if not self.is_available():
+            return None
+        loop = self._ensure_loop()
+        if loop is None:
+            return None
+        keyterms = self._merge_keyterms(vocab_hints)
+        session = DeepgramSession(
+            session_id=session_id,
+            loop=loop,
+            keyterms=keyterms,
+            on_transcript=on_transcript,
+            on_speech_final=on_speech_final,
+            on_error=on_error,
+        )
+        asyncio.run_coroutine_threadsafe(self._run_session(session), loop)
+        return session
 
-            except Exception as e:
-                self._set_model_cooldown(model_name, 15.0)
-                logger.warning(f"Groq Whisper [{model_name}] request failed: {e}")
+    async def _connect_ws(self, keyterms: list):
+        with self._lock:
+            use_kt = self._keyterms_supported
 
-        return "", False
+        headers = {"Authorization": f"Token {self.api_key}"}
+        connect_kwargs = {
+            self._header_kwarg: headers,
+            "open_timeout": DEEPGRAM_CONNECT_TIMEOUT,
+            "close_timeout": 1.0,
+            "ping_interval": 10,
+            "ping_timeout": 10,
+            "max_size": 2 * 1024 * 1024,
+        }
+
+        url = self._build_ws_url(keyterms, include_keyterms=use_kt)
+        try:
+            return await websockets.connect(url, **connect_kwargs)
+        except Exception as e:
+            code = _extract_ws_status_code(e)
+            if code == 400 and use_kt:
+                with self._lock:
+                    self._keyterms_supported = False
+                logger.warning("Deepgram rejected keyterm query param (400) — retrying cleanly without keyterms.")
+                fallback_url = self._build_ws_url([], include_keyterms=False)
+                return await websockets.connect(fallback_url, **connect_kwargs)
+            raise
+
+    async def _run_session(self, session: DeepgramSession):
+        tx_queue = asyncio.Queue()
+        finalize_ack = asyncio.Event()
+        session.bind_async_primitives(tx_queue, finalize_ack)
+
+        ws = None
+        try:
+            t0 = time.monotonic()
+            ws = await self._connect_ws(session.keyterms)
+            with session._lock:
+                session._ws = ws
+                session._connected_at = time.monotonic()
+            session.connected_event.set()
+            connect_ms = int((time.monotonic() - t0) * 1000)
+            logger.info(f"Deepgram [{self.model}/{self.language}] connected ({connect_ms}ms) | sid={session.session_id}")
+
+            async def _sender():
+                while True:
+                    try:
+                        item = await asyncio.wait_for(tx_queue.get(), timeout=4.5)
+                    except asyncio.TimeoutError:
+                        if session._aborted:
+                            return
+                        try:
+                            await ws.send(json.dumps({"type": "KeepAlive"}))
+                        except Exception:
+                            return
+                        continue
+
+                    if item == "__ABORT__" or session._aborted:
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+                        return
+
+                    if item == "__FINALIZE__":
+                        try:
+                            await ws.send(json.dumps({"type": "Finalize"}))
+                        except Exception:
+                            return
+                        try:
+                            await asyncio.wait_for(finalize_ack.wait(), timeout=DEEPGRAM_FINALIZE_TIMEOUT)
+                        except asyncio.TimeoutError:
+                            pass
+                        try:
+                            await ws.send(json.dumps({"type": "CloseStream"}))
+                        except Exception:
+                            pass
+                        return
+
+                    if isinstance(item, bytes) and item:
+                        try:
+                            await ws.send(item)
+                        except Exception:
+                            return
+
+            async def _receiver():
+                async for raw_msg in ws:
+                    if session._aborted:
+                        return
+                    if not isinstance(raw_msg, str):
+                        continue
+                    try:
+                        payload = json.loads(raw_msg)
+                    except Exception:
+                        continue
+                    msg_type = payload.get("type")
+                    if msg_type == "Results":
+                        channel = payload.get("channel") or {}
+                        alts = channel.get("alternatives") or []
+                        transcript = ""
+                        if alts and isinstance(alts[0], dict):
+                            transcript = str(alts[0].get("transcript") or "")
+                        is_final = bool(payload.get("is_final", False))
+                        speech_final = bool(payload.get("speech_final", False))
+                        from_finalize = bool(payload.get("from_finalize", False))
+                        session.record_transcript(transcript, is_final, speech_final, from_finalize)
+                    elif msg_type == "Error":
+                        desc = str(payload.get("description") or payload.get("message") or "Deepgram stream error")
+                        logger.warning(f"Deepgram stream error: {desc}")
+
+            sender_task = asyncio.create_task(_sender())
+            receiver_task = asyncio.create_task(_receiver())
+
+            done, pending = await asyncio.wait(
+                {sender_task, receiver_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if sender_task in done and receiver_task in pending:
+                if session._aborted:
+                    receiver_task.cancel()
+                else:
+                    try:
+                        await asyncio.wait_for(receiver_task, timeout=0.45)
+                    except (asyncio.TimeoutError, Exception):
+                        receiver_task.cancel()
+            elif receiver_task in done and sender_task in pending:
+                sender_task.cancel()
+
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
+
+        except Exception as e:
+            code = _extract_ws_status_code(e)
+            if code in (401, 402, 403):
+                self._set_auth_cooldown(600.0)
+                logger.error(f"Deepgram auth/credit error ({code}) — cooling down 10m.")
+            elif not session._aborted:
+                logger.warning(f"Deepgram session {session.session_id} error: {e}")
+            with session._lock:
+                session._error_message = str(e)
+            if session.on_error is not None and not session._aborted:
+                try:
+                    session.on_error(session.session_id, str(e))
+                except Exception:
+                    pass
+        finally:
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            with session._lock:
+                session._ws = None
+            session.done_event.set()
+
+    def shutdown(self):
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+            self._started = False
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=1.5)

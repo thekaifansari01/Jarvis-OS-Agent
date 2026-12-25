@@ -1289,7 +1289,18 @@ def run_jarvis():
                     if not command:
                         continue
                     cmd_low = command.strip().lower()
-                    if cmd_low in ["exit", "quit", "bye"]:
+                    if cmd_low in {
+                        "exit jarvis",
+                        "quit jarvis",
+                        "shutdown jarvis",
+                        "shut down jarvis",
+                        "jarvis exit",
+                        "jarvis quit",
+                        "jarvis shutdown",
+                        "jarvis shut down",
+                        "band ho jao jarvis",
+                        "jarvis band ho jao",
+                    }:
                         logger.info("Exit command received.")
                         break
                     if cmd_low == "stop":

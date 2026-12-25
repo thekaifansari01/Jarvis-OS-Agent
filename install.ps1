@@ -1039,19 +1039,15 @@ function Install-Jarvis {
                 }
 
                 Write-Host ""
-                Write-Host "--- Voice STT (optional: Groq Whisper Large v3) ---" -ForegroundColor Cyan
-                if ((Read-YesNo "Configure Voice STT (Groq Whisper Large v3)?" "Y") -eq "Y") {
-                    $groqSttKey = $null
-                    $fbIsGroq = (-not [string]::IsNullOrWhiteSpace($fbKey)) -and (($fbEndpoint -match "api\.groq\.com") -or ($fbKey -like "gsk_*"))
-                    if ($fbIsGroq -and (Read-YesNo "Reuse Fast Brain Groq API Key for Groq Whisper STT?" "Y") -eq "Y") {
-                        $groqSttKey = $fbKey
-                    } else {
-                        $groqSttKey = Read-EnvInput "Groq API Key (for Whisper Large v3 STT)" "" $true
-                    }
-                    $resGroqStt = Save-OrPreserveEnvKey -FilePath $envFile -Key "GROQ_API_KEY" -NewValue $groqSttKey
-                    if ($resGroqStt.Configured) { $configuredCount++ }
+                Write-Host "--- Voice STT (optional: Deepgram Nova-3 Live Streaming) ---" -ForegroundColor Cyan
+                if ((Read-YesNo "Configure Voice STT (Deepgram Nova-3)?" "Y") -eq "Y") {
+                    $dgKey = Read-EnvInput "Deepgram API Key (for Nova-3 Streaming STT)" "" $true
+                    $resDg = Save-OrPreserveEnvKey -FilePath $envFile -Key "DEEPGRAM_API_KEY" -NewValue $dgKey
+                    if ($resDg.Configured) { $configuredCount++ }
+                    Set-EnvValue -FilePath $envFile -Key "DEEPGRAM_MODEL" -Value "nova-3"
+                    Set-EnvValue -FilePath $envFile -Key "DEEPGRAM_LANGUAGE" -Value "multi"
                 } else {
-                    Clear-EnvValue -FilePath $envFile -Key "GROQ_API_KEY" -OnlyIfPlaceholder
+                    Clear-EnvValue -FilePath $envFile -Key "DEEPGRAM_API_KEY" -OnlyIfPlaceholder
                     Write-Warn "Voice STT skipped."
                     $skippedGroups += "Voice STT"
                 }

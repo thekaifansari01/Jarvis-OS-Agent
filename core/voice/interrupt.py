@@ -1,20 +1,15 @@
-"""
-Global interrupt flag used to cancel ongoing command processing
-when wake word is detected during TTS or processing.
-"""
+import threading
 
-_interrupt_requested = False
+_interrupt_event = threading.Event()
+
 
 def set_interrupt():
-    """Set interrupt flag (called from background wake word listener)."""
-    global _interrupt_requested
-    _interrupt_requested = True
+    _interrupt_event.set()
+
 
 def clear_interrupt():
-    """Clear interrupt flag after handling."""
-    global _interrupt_requested
-    _interrupt_requested = False
+    _interrupt_event.clear()
+
 
 def is_interrupted():
-    """Check if interrupt has been requested."""
-    return _interrupt_requested
+    return _interrupt_event.is_set()
