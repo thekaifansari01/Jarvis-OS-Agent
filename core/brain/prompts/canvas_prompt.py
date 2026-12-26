@@ -54,6 +54,9 @@ SCREEN_CANVAS_PROMPT = """<domain_module name="screen_canvas_visual_studio">
     <rule name="capture_exclusion_hygiene">
       Keep 'exclude_from_capture=true' by default so 'gui_controller' observations always see the clean underlying app. Only toggle action='visibility' with 'exclude_from_capture=false' if you need to visually inspect a complex custom SVG via 'gui_controller(action="observe")', and ALWAYS restore 'exclude_from_capture=true' immediately after inspecting.
     </rule>
+    <rule name="trust_summary_and_concise_reply">
+      Once 'draw', 'update', or 'remove' returns a success observation with updated item summaries, do NOT call an extra redundant 'list' step to verify — call 'complete_task' directly. Keep the final response crisp (1-3 short voice-friendly lines); never read out long bullet essays for visuals already visible on screen.
+    </rule>
   </stateful_updates_and_visibility>
 
 </domain_module>"""

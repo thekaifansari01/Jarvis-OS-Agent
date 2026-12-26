@@ -71,13 +71,42 @@ def infer_domains_from_command(command: str) -> List[str]:
     ):
         detected.append("coding")
 
-    if re.search(
-        r"\b(click|double\s*click|right\s*click|scroll|drag|gui|on\s+screen|screen\s+p(?:ar|e)|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key))\b",
-        cmd,
-    ) or (
-        re.search(r"\b(download|install)\b", cmd)
-        and not re.search(r"\b(pip|pip3|npm|npx|yarn|pnpm|cargo|pkg|apt|winget|choco|brew)\s+install\b", cmd)
-    ):
+    is_canvas_cmd = bool(
+        re.search(
+            r"\b(screen[_\s]?canvas|screen[_\s]?draw|flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|spotlight|step[_\s]?badge|laser\s+pointer|focus[_\s]?dot|diff\s+card|overlay)\b",
+            cmd,
+        )
+        or (
+            re.search(r"\b(timer)\b", cmd)
+            and re.search(r"\b(laga|banao|bana|start|set|reset|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b", cmd)
+        )
+        or (
+            re.search(
+                r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|svg|widget|card|arrow|ripple|laser|tutorial)\b",
+                cmd,
+            )
+            and re.search(
+                r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|corner|center|on\s+screen|screen\s+p(?:ar|e))\b",
+                cmd,
+            )
+        )
+    )
+
+    if is_canvas_cmd:
+        detected.append("screen_canvas")
+
+    has_real_gui_signal = bool(
+        re.search(
+            r"\b(click|double\s*click|right\s*click|scroll|drag|gui|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key))\b",
+            cmd,
+        )
+        or (not is_canvas_cmd and re.search(r"\b(on\s+screen|screen\s+p(?:ar|e))\b", cmd))
+        or (
+            re.search(r"\b(download|install)\b", cmd)
+            and not re.search(r"\b(pip|pip3|npm|npx|yarn|pnpm|cargo|pkg|apt|winget|choco|brew)\s+install\b", cmd)
+        )
+    )
+    if has_real_gui_signal:
         detected.append("gui_automation")
 
     if re.search(
@@ -103,21 +132,6 @@ def infer_domains_from_command(command: str) -> List[str]:
         cmd,
     ):
         detected.append("research_memory")
-
-    if re.search(
-        r"\b(screen[_\s]?canvas|screen[_\s]?draw|flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|pomodoro|countdown\s+timer|scoreboard|sparkline|spotlight|step[_\s]?badge|laser\s+pointer|focus[_\s]?dot|overlay)\b",
-        cmd,
-    ) or (
-        re.search(
-            r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|svg|widget|timer|checklist|card|arrow|ripple|laser|diff\s+card|tutorial)\b",
-            cmd,
-        )
-        and re.search(
-            r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|on\s+screen|screen\s+p(?:ar|e))\b",
-            cmd,
-        )
-    ):
-        detected.append("screen_canvas")
 
     if re.search(
         r"\b(terminal|cmd|powershell|pip\s+install|npm\s+install|git\s+clone|mobile|phone|hotspot|termux|flashlight|vibrate|transfer|send\s+to\s+phone|clipboard|image\s+generate|wallpaper|logo|poster)\b",

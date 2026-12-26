@@ -83,18 +83,26 @@ _GUI_ACTION_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CANVAS_STUDIO_RE = re.compile(
+    r"\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|"
+    r"pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|diff\s+card|svg|widget|step[_\s]?badge)\b|"
+    r"\b(timer|checklist|scoreboard|card|widget|diagram)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bana\s*do|update|restyle|done|tick|mark|hata|hta|remove|reset)\b",
+    re.IGNORECASE,
+)
+
 _DRAW_INTENT_RE = re.compile(
     r"\b(circle|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|focus\s*dot|"
-    r"annotate|mark\s+(?:the|this|that|it)|draw\s+(?:a\s+|an\s+)?(?:circle|box|arrow|highlight|spotlight|label|line|ripple|laser)|"
+    r"annotate|draw\s+(?:a\s+|an\s+)?(?:circle|box|arrow|highlight|spotlight|label|line|ripple|laser)|"
     r"show\s+me\s+where|kahan\s+hai\s+(?:wo\s+|ye\s+)?(?:button|icon|option|setting|settings|link|error|tab|menu)|"
     r"(?:button|icon|error|option|setting|settings)\s+dikhao|"
-    r"(?:circle|highlight|spotlight|mark|point|laser|ripple)\s+(?:karo|kar\s*do|kardo)|"
-    r"clear\s+(?:canvas|overlay|drawing|drawings)|(?:drawing|overlay|canvas)\s+(?:hatao|hata\s*do|clear|saaf))\b",
+    r"(?:circle|highlight|spotlight|point|arrow|laser|ripple)\s+(?:karo|kro|kar\s*do|kardo|kr\s*do|krdo|lagao|laga\s*do|lagado)|"
+    r"clear\s+(?:canvas|overlay|drawing|drawings)|(?:drawing|overlay|canvas)\s+(?:hatao|htao|hata\s*do|hta\s*do|clear|saaf))\b",
     re.IGNORECASE,
 )
 
 _HALLUCINATED_ACTION_RE = re.compile(
     r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|kar\s+raha|kar\s+rahi|maar\s+diy[ae]|de\s+diy[ae]|"
+    r"laga\s+diy[ae]|laga\s+di|hata\s+diy[ae]|hata\s+di|bana\s+diy[ae]|bana\s+di|"
     r"khol\s+diy[ae]|khol\s+di|khol\s+raha|khol\s+rahi|band\s+kar\s+diy[ae]|band\s+kar\s+di|band\s+kar\s+raha|"
     r"chala\s+diy[ae]|chala\s+raha|set\s+kar\s+diy[ae]|set\s+kar\s+raha|badha\s+diy[ae]|badha\s+raha|"
     r"kam\s+kar\s+diy[ae]|kam\s+kar\s+raha|mute\s+kar\s+diy[ae]|mute\s+kar\s+raha|"
@@ -1734,7 +1742,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
         has_explicit_gui_action = bool(_GUI_ACTION_VERB_RE.search(combined_query))
         has_action_intent = _needs_action_tool(combined_query)
-        is_draw_intent = bool(_DRAW_INTENT_RE.search(combined_query))
+        is_canvas_studio = bool(_CANVAS_STUDIO_RE.search(combined_query))
+        is_draw_intent = bool(_DRAW_INTENT_RE.search(combined_query)) and (not is_canvas_studio)
 
         routed_gui = (
             FAST_GUI_ENABLED
@@ -1749,15 +1758,17 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             LIVE_VISION_ENABLED
             and (not is_proactive_reveal)
             and (not has_explicit_gui_action)
+            and (not is_canvas_studio)
             and (
                 is_explicit_visual_qa
-                or (is_live_copilot and not has_action_intent and not is_draw_intent)
+                or (is_live_copilot and (not has_action_intent or is_draw_intent))
             )
         )
 
         is_gui_likely = (
             (not is_proactive_reveal)
             and (not is_visual_qa)
+            and (not is_canvas_studio)
             and (_needs_screen_context(combined_query) or routed_gui or is_draw_intent)
         )
         is_draw_only_snapshot = (
@@ -1920,7 +1931,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         is_action_likely = (
             (not is_proactive_reveal)
             and (
-                (not use_vision_pool and (is_gui_likely or has_action_intent or is_draw_intent))
+                (not use_vision_pool and (is_gui_likely or has_action_intent or is_draw_intent or is_canvas_studio))
                 or (use_vision_pool and is_draw_intent)
             )
         )

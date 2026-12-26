@@ -369,9 +369,11 @@ _TIER1_AGENTIC_PATTERNS = [
     r'\b(how\s+to).{0,30}(code|build|fix|error|debug|install)\b',
     r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b',
     r'\bhttps?://\S+\b.{0,30}\b(read|summarize|scrape|explain|padho)\b',
-    r'\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|svg|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist\s+widget|sparkline)\b',
+    r'\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|svg|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|diff\s+card|step\s*\d+\s*badge)\b',
+    r'\b(timer)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bana\s*do|start|set|reset|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b',
     r'\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen).{0,35}\b(diagram|flowchart|widget|timer|scoreboard|checklist|card|graph|chart|sketch|tutorial|step\s+by\s+step)\b',
-    r'\b(restyle|update|change\s+color|move|rename|reset).{0,25}\b(card|widget|scoreboard|checklist|timer|diagram|canvas|overlay)\b',
+    r'\b(restyle|update|change\s+color|move|rename|reset|tick|done\s+mark|mark\s+done|hata|hta|remove).{0,30}\b(card|widget|scoreboard|checklist|timer|diagram|canvas|overlay)\b',
+    r'\b(card|widget|scoreboard|checklist|timer|diagram)\b.{0,35}\b(done\s+mark|mark\s+done|tick|update|restyle|color|hata|hta|remove|reset)\b',
 ]
 
 _TIER1_FAST_PATTERNS = [
@@ -391,9 +393,9 @@ _TIER1_FAST_GUI_PATTERNS = [
     r'\b(focus\s+window|switch\s+(?:window|to)|list\s+windows|minimize|maximize|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|reopen\s+tab|refresh\s+page|reload\s+page)\b',
     r'\b(search\s+box|address\s+bar|input\s+box|button|checkbox|toggle|dropdown|dark\s+mode|light\s+mode)\b',
     r'\b(type|likho|likh\s*do)\b.{0,45}\b(enter|search|box|bar|field|mein|me|par|pe)\b',
-    r'\b(circle|highlight|spotlight|point\s+(?:to|at|out)|mark|laser|ripple|show\s+me\s+where)\b.{0,45}\b(button|icon|link|box|bar|error|bug|line|here|there|screen|tab|menu|option|setting|settings|kahan|yahan|wahan|ispe|uspe)\b',
+    r'\b(circle|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|show\s+me\s+where)\b.{0,45}\b(button|icon|link|box|bar|error|bug|line|here|there|screen|tab|menu|option|setting|settings|kahan|yahan|wahan|ispe|uspe)\b',
     r'\b(kahan\s+hai|where\s+is)\b.{0,35}\b(button|icon|option|setting|settings|search|tab|menu|link|error)\b',
-    r'\b(circle|highlight|spotlight|point|mark|laser|ripple)\s+(?:karo|kar\s*do|kardo|it|that|this)\b',
+    r'\b(circle|highlight|spotlight|point|arrow|laser|ripple)\s+(?:karo|kro|kar\s*do|kardo|kr\s*do|krdo|lagao|laga\s*do|lagado|it|that|this)\b',
 ]
 
 
@@ -625,11 +627,11 @@ _LIVE_VISION_OFF_RE = re.compile(
 )
 
 _CANVAS_CLEAR_RE = re.compile(
-    r"^(?:(?:clear|remove|hide|erase|wipe|delete|dismiss|hatao|hata\s*do|hatado|saaf\s*kar(?:o|\s*do)?|band\s*kar(?:o|\s*do)?)\s+"
-    r"(?:the\s+|all\s+|my\s+|ye\s+|sab\s+)?(?:screen\s+)?(?:canvas|overlay|drawing|drawings|annotations?|highlights?|spotlight|spotlights|circles?|arrows?|diagram|diagrams|widgets?|scoreboard|timer|cards?)|"
-    r"(?:the\s+|all\s+|ye\s+|sab\s+)?(?:screen\s+)?(?:canvas|overlay|drawing|drawings|annotations?|highlights?|spotlight|spotlights|circles?|arrows?|diagram|diagrams|widgets?|scoreboard|timer|cards?)\s+"
-    r"(?:clear|remove|hide|erase|wipe|hatao|hata\s*do|hatado|saaf|band)(?:\s*(?:kar(?:o|\s*do)?|kardo))?|"
-    r"(?:clear\s+(?:the\s+)?screen|screen\s+(?:clear|saaf)(?:\s*(?:kar(?:o|\s*do)?|kardo))?))$",
+    r"^(?:(?:clear|remove|hide|erase|wipe|delete|dismiss|hatao|htao|hata\s*do|hta\s*do|hatado|htado|saaf\s*(?:kar|kr)(?:o|\s*do)?|band\s*(?:kar|kr)(?:o|\s*do)?)\s+"
+    r"(?:the\s+|all\s+|my\s+|ye\s+|sab\s+)?(?:screen\s+)?(?:canvas|overlay|drawing|drawings|annotations?|highlights?|spotlight|spotlights|circles?|arrows?|diagram|diagrams)|"
+    r"(?:the\s+|all\s+|ye\s+|sab\s+)?(?:screen\s+)?(?:canvas|overlay|drawing|drawings|annotations?|highlights?|spotlight|spotlights|circles?|arrows?|diagram|diagrams)\s+"
+    r"(?:clear|remove|hide|erase|wipe|hatao|htao|hata\s*do|hta\s*do|hatado|htado|saaf|band)(?:\s*(?:kar(?:o|\s*do)?|kardo|kro|kr\s*do|krdo))?|"
+    r"(?:clear\s+(?:the\s+)?screen|screen\s+(?:clear|saaf)(?:\s*(?:kar(?:o|\s*do)?|kardo|kro|kr\s*do|krdo))?))$",
     re.IGNORECASE,
 )
 

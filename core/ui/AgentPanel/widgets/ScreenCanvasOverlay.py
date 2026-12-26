@@ -3066,7 +3066,7 @@ class ScreenCanvasOverlay(QWidget):
             for row in rows[:8]:
                 if not isinstance(row, dict):
                     continue
-                r_name = fm_row.elidedText(str(row.get("name") or row.get("label") or "").strip(), Qt.ElideRight, int(name_w))
+                r_name = fm_row.elidedText(str(row.get("name") or row.get("label") or row.get("text") or "").strip(), Qt.ElideRight, int(name_w))
                 r_val = str(row.get("score", row.get("value", 0)))
                 r_col = _parse_color(row.get("color"), (accent.red(), accent.green(), accent.blue()))
                 painter.setPen(Qt.NoPen)
@@ -3087,7 +3087,11 @@ class ScreenCanvasOverlay(QWidget):
                 if not isinstance(row, dict):
                     continue
                 done = bool(row.get("done", False))
-                txt = fm_row.elidedText(str(row.get("text") or row.get("label") or "").strip(), Qt.ElideRight, int(txt_w))
+                txt = fm_row.elidedText(
+                    str(row.get("text") or row.get("label") or row.get("name") or row.get("title") or "").strip(),
+                    Qt.ElideRight,
+                    int(txt_w),
+                )
                 box_r = QRectF(rect.left() + 16.0, cur_y + 4.0, 14.0, 14.0)
                 if done:
                     painter.setBrush(QColor(52, 211, 153, int(225 * alpha)))

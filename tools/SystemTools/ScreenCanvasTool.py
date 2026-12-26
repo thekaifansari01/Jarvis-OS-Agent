@@ -728,10 +728,32 @@ def _prepare_item(
 
 
 def _summarize_item(item: dict) -> str:
+    kind = str(item.get("type") or "")
     txt = str(item.get("title") or item.get("label") or item.get("text") or item.get("variant") or "").strip()
+    if kind == "widget":
+        variant = str(item.get("variant") or "").lower()
+        rows = item.get("rows") if isinstance(item.get("rows"), list) else []
+        if variant == "scoreboard" and rows:
+            scores = ", ".join(
+                f"{str(r.get('name') or r.get('label') or r.get('text') or '?')[:12]}={r.get('score', r.get('value', 0))}"
+                for r in rows[:4]
+                if isinstance(r, dict)
+            )
+            return f"{item['id']}:scoreboard({scores})"
+        if variant == "checklist" and rows:
+            valid_rows = [r for r in rows if isinstance(r, dict)]
+            done_cnt = sum(1 for r in valid_rows if r.get("done"))
+            return f"{item['id']}:checklist('{txt[:20]}' {done_cnt}/{len(valid_rows)} done)"
+        if variant == "progress":
+            val = _clamp_f(item.get("value", 0.0), 0.0, 1e9, 0.0)
+            mx = max(0.0001, _clamp_f(item.get("max", 100.0), 0.0001, 1e9, 100.0))
+            return f"{item['id']}:progress('{txt[:20]}' {int(round((val / mx) * 100.0))}%)"
+        if variant == "timer":
+            dur = int(round(_clamp_f(item.get("duration_s", 60.0), 1.0, 86400.0, 60.0)))
+            return f"{item['id']}:timer('{txt[:20]}' {dur}s)"
     if txt:
-        return f"{item['id']}:{item['type']}('{txt[:28]}')"
-    return f"{item['id']}:{item['type']}"
+        return f"{item['id']}:{kind}('{txt[:28]}')"
+    return f"{item['id']}:{kind}"
 
 
 def _record_drawn_items(items: List[dict], clear_first: bool = False, replace_group: str = "") -> int:
@@ -1105,8 +1127,15 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
             "action": "update",
             "updates": clean_patches,
         })
+        with _STATE_LOCK:
+            updated_desc = [
+                _SCENE_ITEMS[mid]["summary"]
+                for mid in touched_ids[:6]
+                if mid in _SCENE_ITEMS
+            ]
         warn_part = f" Warnings: {'; '.join(errors)}" if errors else ""
-        summary = f"Updated {len(touched_ids)} item(s) ({', '.join(touched_ids[:8])}).{warn_part}"
+        detail_part = f" [{', '.join(updated_desc)}]" if updated_desc else f" ({', '.join(touched_ids[:8])})"
+        summary = f"Updated {len(touched_ids)} item(s){detail_part}.{warn_part}"
         return {
             "ok": ok,
             "status": "ok" if ok else "error",

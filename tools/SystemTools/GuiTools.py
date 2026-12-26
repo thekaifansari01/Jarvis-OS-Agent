@@ -87,6 +87,14 @@ _SHELL_DESKTOP_CLASSES = {
     "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
 }
 
+_TRANSIENT_SHELL_CLASSES = {
+    "TaskListThumbnailWnd",
+    "NotifyIconOverflowWindow",
+    "Shell_InputSwitchTopLevelWindow",
+    "ForegroundStaging",
+    "MSTaskListWClass",
+}
+
 _JARVIS_OVERLAY_TITLES = {
     "jarvisagentpanel",
     "jarvisresponsepopup",
@@ -611,6 +619,17 @@ def _get_hwnd_class(hwnd):
 
 def _is_jarvis_overlay_title(title: str) -> bool:
     return str(title or "").strip().lower() in _JARVIS_OVERLAY_TITLES
+
+
+def _is_transient_shell_window(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    cls_name = _get_hwnd_class(hwnd)
+    if cls_name in _SHELL_DESKTOP_CLASSES or cls_name in _TRANSIENT_SHELL_CLASSES:
+        return True
+    if not _get_hwnd_title(hwnd) and _get_hwnd_process_name(hwnd).lower() == "explorer.exe":
+        return True
+    return False
 
 
 def _is_jarvis_or_terminal_window(hwnd: int) -> bool:
@@ -1374,18 +1393,62 @@ def _detect_uia_elements(
     max_elements=None,
     max_depth_override=None,
     target_hwnd=None,
+    hard_timeout_s=None,
 ):
-    with _UIA_COM_LOCK:
-        return _detect_uia_elements_impl(
-            screen_size,
-            scope_rect=scope_rect,
-            include_taskbar=include_taskbar,
-            is_browser=is_browser,
-            time_budget_s=time_budget_s,
-            max_elements=max_elements,
-            max_depth_override=max_depth_override,
-            target_hwnd=target_hwnd,
-        )
+    if hard_timeout_s is None:
+        if not _UIA_COM_LOCK.acquire(timeout=2.5):
+            logger.warning("UIA COM lock busy — skipping UIA walk.")
+            return []
+        try:
+            return _detect_uia_elements_impl(
+                screen_size,
+                scope_rect=scope_rect,
+                include_taskbar=include_taskbar,
+                is_browser=is_browser,
+                time_budget_s=time_budget_s,
+                max_elements=max_elements,
+                max_depth_override=max_depth_override,
+                target_hwnd=target_hwnd,
+            )
+        finally:
+            _UIA_COM_LOCK.release()
+
+    shared_out = []
+    out_lock = threading.Lock()
+    done_ev = threading.Event()
+
+    def _runner():
+        acquired = _UIA_COM_LOCK.acquire(timeout=0.35)
+        if not acquired:
+            done_ev.set()
+            return
+        try:
+            _detect_uia_elements_impl(
+                screen_size,
+                scope_rect=scope_rect,
+                include_taskbar=include_taskbar,
+                is_browser=is_browser,
+                time_budget_s=time_budget_s,
+                max_elements=max_elements,
+                max_depth_override=max_depth_override,
+                target_hwnd=target_hwnd,
+                out_elements=shared_out,
+                out_lock=out_lock,
+            )
+        except Exception:
+            pass
+        finally:
+            _UIA_COM_LOCK.release()
+            done_ev.set()
+
+    t = threading.Thread(target=_runner, daemon=True, name="UiaBoundedWalk")
+    t.start()
+    finished = done_ev.wait(timeout=max(0.35, float(hard_timeout_s)))
+    with out_lock:
+        snapshot = list(shared_out)
+    if not finished:
+        logger.warning(f"UIA bounded walk timed out after {float(hard_timeout_s):.2f}s (partial={len(snapshot)} elements).")
+    return snapshot
 
 
 def _detect_uia_elements_impl(
@@ -1397,6 +1460,8 @@ def _detect_uia_elements_impl(
     max_elements=None,
     max_depth_override=None,
     target_hwnd=None,
+    out_elements=None,
+    out_lock=None,
 ):
     try:
         import uiautomation as auto
@@ -1418,17 +1483,28 @@ def _detect_uia_elements_impl(
 
     screen_w, screen_h = screen_size
     screen_area = max(1, screen_w * screen_h)
-    elements = []
+    elements = out_elements if out_elements is not None else []
     seen_keys = set()
     walk_depth = int(max_depth_override) if max_depth_override is not None else (24 if is_browser else 18)
     budget = float(time_budget_s) if time_budget_s is not None else (1.50 if is_browser else 1.25)
+    is_fast_budget = budget <= 0.65
     primary_cap = int(max_elements) if max_elements is not None else 170
     total_cap = int(max_elements) if max_elements is not None else 190
+    child_cap = 32 if is_fast_budget else 45
+    node_cap = 260 if is_fast_budget else 1600
+    visited_nodes = [0]
     deadline = time.perf_counter() + budget
+
+    def _append_el(item_dict):
+        if out_lock is not None:
+            with out_lock:
+                elements.append(item_dict)
+        else:
+            elements.append(item_dict)
 
     def bfs_walk(root_ctrl, max_depth=18, max_count=180):
         queue = deque([(root_ctrl, 0)])
-        while queue and len(elements) < max_count and time.perf_counter() <= deadline:
+        while queue and len(elements) < max_count and visited_nodes[0] < node_cap and time.perf_counter() <= deadline:
             ctrl, depth = queue.popleft()
             if depth > max_depth:
                 continue
@@ -1437,12 +1513,13 @@ def _detect_uia_elements_impl(
             except Exception:
                 continue
 
-            if len(children) > 45:
-                children = children[:45]
+            if len(children) > child_cap:
+                children = children[:child_cap]
 
             for child in children:
-                if time.perf_counter() > deadline or len(elements) >= max_count:
+                if time.perf_counter() > deadline or len(elements) >= max_count or visited_nodes[0] >= node_cap:
                     break
+                visited_nodes[0] += 1
                 try:
                     try:
                         if child.IsOffscreen:
@@ -1488,7 +1565,7 @@ def _detect_uia_elements_impl(
                             if dedup_key not in seen_keys:
                                 seen_keys.add(dedup_key)
                                 states = _extract_uia_states(child, role)
-                                elements.append({
+                                _append_el({
                                     "text": label,
                                     "bbox": (x1, y1, x2, y2),
                                     "role": clean_role,
@@ -1948,7 +2025,7 @@ def capture_foreground_hwnd() -> int:
             return 0
         if _is_jarvis_or_terminal_window(hwnd):
             return 0
-        if _get_hwnd_class(hwnd) in _SHELL_DESKTOP_CLASSES:
+        if _is_transient_shell_window(hwnd):
             return 0
         return hwnd
     except Exception:
@@ -2061,6 +2138,7 @@ def _ensure_target_app_focus():
         not cur_hwnd
         or cur_fg.get("is_overlay")
         or cur_cls in _SHELL_DESKTOP_CLASSES
+        or _is_transient_shell_window(cur_hwnd)
         or _is_jarvis_or_terminal_window(cur_hwnd)
     )
     if should_restore:
@@ -3483,6 +3561,7 @@ def _build_fast_snapshot_sync(
     is_browser = proc_lower in _BROWSER_PROCESSES
     uia_budget = _FAST_BROWSER_UIA_BUDGET_S if is_browser else _FAST_UIA_BUDGET_S
 
+    uia_hard_timeout = 1.05 if is_browser else 0.90
     uia_els = _detect_uia_elements(
         screen_size,
         crop_rect,
@@ -3490,11 +3569,12 @@ def _build_fast_snapshot_sync(
         is_browser=is_browser,
         time_budget_s=uia_budget,
         max_elements=_FAST_MAX_ELEMENTS,
-        max_depth_override=16 if is_browser else 12,
+        max_depth_override=10 if is_browser else 12,
         target_hwnd=fg_hwnd or target_hwnd,
+        hard_timeout_s=uia_hard_timeout,
     )
 
-    if len(uia_els) < 4 and ocr_req != "on":
+    if len(uia_els) < 4 and ocr_req != "on" and (time.perf_counter() - t_start) < 0.75:
         time.sleep(0.16)
         retry_img = _capture_rgb()
         if retry_img is not None:
@@ -3512,8 +3592,9 @@ def _build_fast_snapshot_sync(
             is_browser=is_browser,
             time_budget_s=uia_budget,
             max_elements=_FAST_MAX_ELEMENTS,
-            max_depth_override=16 if is_browser else 12,
+            max_depth_override=10 if is_browser else 12,
             target_hwnd=fg_hwnd or target_hwnd,
+            hard_timeout_s=0.80,
         )
 
     body_top_y = int(screen_size[1] * 0.14)
