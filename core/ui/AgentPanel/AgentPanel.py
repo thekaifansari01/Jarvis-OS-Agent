@@ -38,6 +38,7 @@ from .widgets.IslandContainer import IslandContainer
 from .widgets.ObservationCard import ObservationCard
 from .widgets.FastHudPill import FastHudPill
 from .widgets.ScreenActionOverlay import ScreenActionOverlay
+from .widgets.ScreenCanvasOverlay import ScreenCanvasOverlay
 from .core.FontRegistry import (
     install_substitutions, get_ui_font, get_hindi_font, get_code_font,
 )
@@ -338,6 +339,7 @@ class AgentPanel(QWidget):
 
         self.fast_hud_pill = FastHudPill()
         self.screen_overlay = ScreenActionOverlay()
+        self.screen_canvas = ScreenCanvasOverlay(embedded=True)
         self.typing_popup = TypingPopup(embedded=True) if TypingPopup is not None else None
 
         self.zmq_listener = AgentZmqListener()
@@ -345,6 +347,7 @@ class AgentPanel(QWidget):
         self.zmq_listener.fast_status_received.connect(self.process_fast_status_update)
         self.zmq_listener.gui_overlay_received.connect(self.process_gui_overlay_update)
         self.zmq_listener.typing_status_received.connect(self.process_typing_status_update)
+        self.zmq_listener.screen_canvas_received.connect(self.process_screen_canvas_update)
         self.zmq_listener.confirmation_requested.connect(self.show_confirmation_preview)
         self.zmq_listener.start()
 
@@ -374,6 +377,8 @@ class AgentPanel(QWidget):
             self.fast_hud_pill.stop_all()
         if hasattr(self, "screen_overlay"):
             self.screen_overlay.stop_all()
+        if hasattr(self, "screen_canvas"):
+            self.screen_canvas.stop_all()
         if getattr(self, "typing_popup", None) is not None:
             self.typing_popup.stop_all()
         if hasattr(self, "zmq_listener") and self.zmq_listener.isRunning():
@@ -1671,6 +1676,12 @@ class AgentPanel(QWidget):
                 kind = str(data.get("kind") or "click").lower()
                 if kind != "clear":
                     self.fast_hud_pill.trigger_action_pulse(kind)
+
+    def process_screen_canvas_update(self, data: dict):
+        if not isinstance(data, dict):
+            return
+        if hasattr(self, "screen_canvas"):
+            self.screen_canvas.process_canvas_event(data)
 
     def process_typing_status_update(self, data: dict):
         if not isinstance(data, dict) or self.typing_popup is None:

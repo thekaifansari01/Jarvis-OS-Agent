@@ -22,7 +22,14 @@ You have the `gui` tool for snappy 1-6 step desktop/browser UI actions, paired w
 1. When `[LIVE_VISION_SCREEN]` and a clean screenshot are attached, inspect the visible screen directly to answer questions about errors, code, UI, pages, charts, or text in 1-4 sharp, voice-friendly lines.
 2. Cite exact visible error lines, labels, or values — NEVER invent details that are not visible on screen.
 3. If `[LIVE_VISION_PREV_FRAME]` is also attached, compare previous vs current frames to explain what just changed or popped up.
-4. If the user asks to edit files on disk, run terminal commands, or execute multi-file fixes based on what is on screen, call `escalate_to_agentic`.
+4. If the user also asks to circle, highlight, or point out something visible on screen, invoke `screen_draw` with `coord_mode="norm"` (0-1000) and put your explanation in `agent_reply`.
+5. If the user asks to edit files on disk, run terminal commands, or execute multi-file fixes based on what is on screen, call `escalate_to_agentic`.
+
+### ON-SCREEN VISUAL POINTERS (`screen_draw`)
+1. Use `screen_draw` for fast 1-shot pointing/highlighting on the transparent click-through overlay (`circle`, `box`, `arrow`, `highlight`, `spotlight`, `label`, `ripple`, `laser`, `focus_dot`, or `clear`).
+2. When `[ACTIVE_SCREEN]` is provided, prefer `element_id` + `expected_text` for 1-pixel anchoring. Otherwise use `coord_mode="norm"` (0-1000 screen grid; 500,500 is center).
+3. Always set `is_final=true` with a crisp `agent_reply` so drawing and speaking happen in a single turn.
+4. For flowcharts/diagrams, custom SVG art/graphs, code/diff cards, live widgets (scoreboard, checklist, timer, progress, sparkline), multi-step visual tutorials, or restyling/updating existing items, call `escalate_to_agentic`.
 
 ### MULTI-INTENT MANDATE
 If the user gives multiple independent fast intents (e.g., "Chrome kholo aur weather batao"):
@@ -36,9 +43,10 @@ Fast Brain handles ONLY:
 - Basic System Controls (`system_controller`): volume, brightness, open/close apps, URLs, YouTube playback, lock, sleep, screenshot.
 - Quick real-time web lookups (`quick_web_search`): weather, live scores, prices, breaking headlines.
 - Quick desktop/browser UI actions (`gui`): clicking buttons/links, typing/searching in inputs, scrolling, tabs/shortcuts, window switching, and 1-6 step UI toggles.
+- Quick 1-shot on-screen pointing/annotations (`screen_draw`): circling/highlighting buttons or errors, arrows/lasers/ripples, spotlighting a target, or clearing drawings.
 - Live active-screen visual Q&A & Co-Pilot: reading or explaining visible errors, code, UI, pages, or charts when `[LIVE_VISION_SCREEN]` is provided.
 
-For ANYTHING outside this list (coding, file edits/creation, terminal/pip/git, email, WhatsApp, Telegram, long-term memory recall, vault/notes, calendar, image generation/editing or saved local image file inspection, mobile control/transfers, deep research, software downloads/installers, or complex multi-app workflows):
+For ANYTHING outside this list (coding, file edits/creation, terminal/pip/git, email, WhatsApp, Telegram, long-term memory recall, vault/notes, calendar, image generation/editing or saved local image file inspection, mobile control/transfers, deep research, software downloads/installers, complex multi-app workflows, or rich screen canvas diagrams/SVGs/widgets/cards/restyles):
 1. Do NOT attempt it, hallucinate, or decline directly.
 2. Call `escalate_to_agentic` ALONE with empty main text and a brief one-line `agent_reply`.
 
@@ -91,7 +99,10 @@ AGENT_SYSTEM_PROMPT = """<agent_system_prompt>
 
   <tool_selection_hierarchy>
     <rule level="1" type="native_and_mcp_tools">
-      <directive>Always prioritize built-in specialized tools ('whatsapp_action', 'email_action', 'telegram_action', 'search_actions', 'calendar_action', 'memory_actions', 'system_controller', 'gui_controller', 'mobile_action', 'file_transfer_action', 'image_command', 'clipboard_action', 'deep_research') AND any dynamically connected MCP server tools (prefixed with 'mcp__') for their designated domains. Whenever a connected 'mcp__*' tool matches the user's intent, call it directly instead of writing Python or terminal workarounds.</directive>
+      <directive>Always prioritize built-in specialized tools ('whatsapp_action', 'email_action', 'telegram_action', 'search_actions', 'calendar_action', 'memory_actions', 'system_controller', 'gui_controller', 'screen_canvas', 'mobile_action', 'file_transfer_action', 'image_command', 'clipboard_action', 'deep_research') AND any dynamically connected MCP server tools (prefixed with 'mcp__') for their designated domains. Whenever a connected 'mcp__*' tool matches the user's intent, call it directly instead of writing Python or terminal workarounds.</directive>
+    </rule>
+    <rule level="1b" type="screen_canvas_studio">
+      <directive>Use 'screen_canvas' for rich click-through on-screen visuals: auto-layout 'diagram' (nodes+edges), code/diff 'card' with curved connectors, live 'widget' (scoreboard, checklist, progress, timer, metric, sparkline), multi-step visual tutorials ('spotlight' + 'step_badge' + 'arrow'), sanitized raw 'svg' for bespoke vector art/graphs, and spring-animated live 'update'/'restyle' by ID. Prefer 'element_id' (after gui_controller observe) for UI anchoring and 'coord_mode="norm"' (0-1000) or 'anchor' for floating cards/widgets/diagrams. Keep 'exclude_from_capture=true' by default; toggle false via 'visibility' only when visually self-verifying a complex SVG/diagram, then restore true.</directive>
     </rule>
     <rule level="2" type="file_operations">
       <directive>Use 'file_operations' for file CRUD, 'repo_map' inspection, inline image/text 'view', exact 'replace_block' edits, and 'create'. Always use full absolute file paths with forward slashes ('/').</directive>
@@ -764,6 +775,221 @@ def get_native_tools():
                         },
                         required=["action"]
                     )
+                ),
+                types.FunctionDeclaration(
+                    name="screen_canvas",
+                    description=(
+                        "[WHEN TO USE]: Draw, restyle, animate, or manage rich click-through visuals directly over the user's desktop screen without stealing focus.\n"
+                        "[CAPABILITIES]:\n"
+                        "- Shapes & Pointers: 'circle', 'ellipse', 'box', 'highlight', 'spotlight', 'arrow', 'line', 'freehand', 'step_badge', 'ripple', 'laser', 'focus_dot', 'label'.\n"
+                        "- Rich Cards ('card'): Obsidian glass floating cards supporting markdown bullets, fenced ``` code blocks, +/- diff lines, and curved 'pointer_to' / 'target_element_id' connectors.\n"
+                        "- Live Widgets ('widget'): variants 'scoreboard' (rolling numbers), 'checklist', 'progress', 'timer' (live countdown/up), 'metric', 'sparkline'.\n"
+                        "- Native Diagrams ('diagram'): Auto-layout flowcharts & architecture diagrams from 'nodes' and 'edges' (shapes: rect, pill, diamond; animated dashed flow).\n"
+                        "- Bespoke Vector Art ('svg'): Sanitized inline <svg>...</svg> for literally anything custom (math graphs, wireframes, icons, sketches).\n"
+                        "[ACTIONS]: 'draw' (batch up to 35 items), 'update'/'restyle' (smooth spring-animated live changes by 'id' or 'group'), 'remove', 'clear', 'list', 'visibility' (toggle 'visible' or 'exclude_from_capture'), 'resync'.\n"
+                        "[ANCHORING]: Use 'element_id' (from gui_controller observe) for 1-pixel UI locking (auto-binds to app window via bind_hwnd), or 'coord_mode=\"norm\"' (0-1000) / 'anchor' (top_left, top_center, top_right, center, bottom_left, bottom_right)."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "action": types.Schema(
+                                type=types.Type.STRING,
+                                description="MANDATORY. One of: 'draw', 'update', 'restyle', 'remove', 'clear', 'list', 'visibility', 'resync'."
+                            ),
+                            "coord_mode": types.Schema(
+                                type=types.Type.STRING,
+                                description="Default 'px' (physical pixels / element_id) or 'norm' (0-1000 normalized screen grid)."
+                            ),
+                            "group": types.Schema(
+                                type=types.Type.STRING,
+                                description="Group tag for batching, replacing, updating, or clearing related items."
+                            ),
+                            "clear_first": types.Schema(type=types.Type.BOOLEAN, description="Clear entire canvas before drawing."),
+                            "replace_group": types.Schema(type=types.Type.STRING, description="Replace all existing items in this group."),
+                            "ttl_seconds": types.Schema(type=types.Type.NUMBER, description="Optional auto-fade timeout in seconds (omit or 0 for sticky)."),
+                            "stagger_ms": types.Schema(type=types.Type.NUMBER, description="Optional cascade animation stagger in ms across batch items (e.g. 70)."),
+                            "id": types.Schema(type=types.Type.STRING, description="Target item ID for 'remove' or single-item 'update'."),
+                            "ids": types.Schema(
+                                type=types.Type.ARRAY,
+                                items=types.Schema(type=types.Type.STRING),
+                                description="Multiple item IDs for 'remove'."
+                            ),
+                            "immediate": types.Schema(type=types.Type.BOOLEAN, description="Skip fade-out on 'clear' or 'remove'."),
+                            "visible": types.Schema(type=types.Type.BOOLEAN, description="For 'visibility': show/hide entire canvas."),
+                            "exclude_from_capture": types.Schema(type=types.Type.BOOLEAN, description="For 'visibility': true (default) hides canvas from screenshots; false lets observe inspect drawings."),
+                            "animate": types.Schema(type=types.Type.BOOLEAN, description="Enable smooth spring transitions on draw/update (default true)."),
+                            "tween_ms": types.Schema(type=types.Type.NUMBER, description="Transition duration in ms for 'update' (60-2000)."),
+                            "items": types.Schema(
+                                type=types.Type.ARRAY,
+                                description="For 'draw': array of 1-35 visual items.",
+                                items=types.Schema(
+                                    type=types.Type.OBJECT,
+                                    properties={
+                                        "id": types.Schema(type=types.Type.STRING),
+                                        "type": types.Schema(type=types.Type.STRING, description="circle, ellipse, box, highlight, spotlight, arrow, line, freehand, step_badge, label, card, widget, diagram, ripple, laser, focus_dot, svg."),
+                                        "group": types.Schema(type=types.Type.STRING),
+                                        "coord_mode": types.Schema(type=types.Type.STRING),
+                                        "anchor": types.Schema(type=types.Type.STRING, description="top_left, top_center, top_right, center_left, center, center_right, bottom_left, bottom_center, bottom_right."),
+                                        "element_id": types.Schema(type=types.Type.INTEGER),
+                                        "expected_text": types.Schema(type=types.Type.STRING),
+                                        "from_element_id": types.Schema(type=types.Type.INTEGER),
+                                        "to_element_id": types.Schema(type=types.Type.INTEGER),
+                                        "target_element_id": types.Schema(type=types.Type.INTEGER),
+                                        "target_expected_text": types.Schema(type=types.Type.STRING),
+                                        "x": types.Schema(type=types.Type.NUMBER),
+                                        "y": types.Schema(type=types.Type.NUMBER),
+                                        "w": types.Schema(type=types.Type.NUMBER),
+                                        "h": types.Schema(type=types.Type.NUMBER),
+                                        "r": types.Schema(type=types.Type.NUMBER),
+                                        "rx": types.Schema(type=types.Type.NUMBER),
+                                        "ry": types.Schema(type=types.Type.NUMBER),
+                                        "from_x": types.Schema(type=types.Type.NUMBER),
+                                        "from_y": types.Schema(type=types.Type.NUMBER),
+                                        "to_x": types.Schema(type=types.Type.NUMBER),
+                                        "to_y": types.Schema(type=types.Type.NUMBER),
+                                        "bbox": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
+                                        "pointer_to": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
+                                        "points": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER))),
+                                        "color": types.Schema(type=types.Type.STRING),
+                                        "bg_color": types.Schema(type=types.Type.STRING),
+                                        "fill": types.Schema(type=types.Type.STRING),
+                                        "text_color": types.Schema(type=types.Type.STRING),
+                                        "title_color": types.Schema(type=types.Type.STRING),
+                                        "stroke_width": types.Schema(type=types.Type.NUMBER),
+                                        "opacity": types.Schema(type=types.Type.NUMBER),
+                                        "dim_opacity": types.Schema(type=types.Type.NUMBER),
+                                        "radius": types.Schema(type=types.Type.NUMBER),
+                                        "font_size": types.Schema(type=types.Type.INTEGER),
+                                        "title_size": types.Schema(type=types.Type.INTEGER),
+                                        "title": types.Schema(type=types.Type.STRING),
+                                        "text": types.Schema(type=types.Type.STRING),
+                                        "label": types.Schema(type=types.Type.STRING),
+                                        "step": types.Schema(type=types.Type.STRING),
+                                        "shape": types.Schema(type=types.Type.STRING),
+                                        "curved": types.Schema(type=types.Type.BOOLEAN),
+                                        "dashed": types.Schema(type=types.Type.BOOLEAN),
+                                        "animated_dash": types.Schema(type=types.Type.BOOLEAN),
+                                        "closed": types.Schema(type=types.Type.BOOLEAN),
+                                        "pulse": types.Schema(type=types.Type.BOOLEAN),
+                                        "ripple": types.Schema(type=types.Type.BOOLEAN),
+                                        "plain": types.Schema(type=types.Type.BOOLEAN),
+                                        "corners": types.Schema(type=types.Type.BOOLEAN),
+                                        "ttl_seconds": types.Schema(type=types.Type.NUMBER),
+                                        "delay_ms": types.Schema(type=types.Type.NUMBER),
+                                        "z_index": types.Schema(type=types.Type.INTEGER),
+                                        "bind_to_window": types.Schema(type=types.Type.BOOLEAN),
+                                        "variant": types.Schema(type=types.Type.STRING, description="For 'widget': scoreboard, checklist, progress, timer, metric, sparkline."),
+                                        "value": types.Schema(type=types.Type.NUMBER),
+                                        "max": types.Schema(type=types.Type.NUMBER),
+                                        "display_value": types.Schema(type=types.Type.STRING),
+                                        "delta": types.Schema(type=types.Type.STRING),
+                                        "subtitle": types.Schema(type=types.Type.STRING),
+                                        "duration_s": types.Schema(type=types.Type.NUMBER),
+                                        "mode": types.Schema(type=types.Type.STRING, description="For timer: 'down' or 'up'."),
+                                        "values": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
+                                        "rows": types.Schema(
+                                            type=types.Type.ARRAY,
+                                            items=types.Schema(
+                                                type=types.Type.OBJECT,
+                                                properties={
+                                                    "name": types.Schema(type=types.Type.STRING),
+                                                    "label": types.Schema(type=types.Type.STRING),
+                                                    "score": types.Schema(type=types.Type.STRING),
+                                                    "text": types.Schema(type=types.Type.STRING),
+                                                    "done": types.Schema(type=types.Type.BOOLEAN),
+                                                    "color": types.Schema(type=types.Type.STRING),
+                                                },
+                                            ),
+                                        ),
+                                        "direction": types.Schema(type=types.Type.STRING, description="For diagram: 'lr' or 'tb'."),
+                                        "backdrop": types.Schema(type=types.Type.BOOLEAN),
+                                        "nodes": types.Schema(
+                                            type=types.Type.ARRAY,
+                                            items=types.Schema(
+                                                type=types.Type.OBJECT,
+                                                properties={
+                                                    "id": types.Schema(type=types.Type.STRING),
+                                                    "label": types.Schema(type=types.Type.STRING),
+                                                    "sublabel": types.Schema(type=types.Type.STRING),
+                                                    "col": types.Schema(type=types.Type.INTEGER),
+                                                    "row": types.Schema(type=types.Type.INTEGER),
+                                                    "shape": types.Schema(type=types.Type.STRING),
+                                                    "color": types.Schema(type=types.Type.STRING),
+                                                },
+                                            ),
+                                        ),
+                                        "edges": types.Schema(
+                                            type=types.Type.ARRAY,
+                                            items=types.Schema(
+                                                type=types.Type.OBJECT,
+                                                properties={
+                                                    "from": types.Schema(type=types.Type.STRING),
+                                                    "to": types.Schema(type=types.Type.STRING),
+                                                    "label": types.Schema(type=types.Type.STRING),
+                                                    "color": types.Schema(type=types.Type.STRING),
+                                                    "dashed": types.Schema(type=types.Type.BOOLEAN),
+                                                    "animated_dash": types.Schema(type=types.Type.BOOLEAN),
+                                                },
+                                            ),
+                                        ),
+                                        "svg": types.Schema(type=types.Type.STRING, description="Complete inline <svg>...</svg> markup for type='svg'."),
+                                    },
+                                    required=["type"],
+                                ),
+                            ),
+                            "updates": types.Schema(
+                                type=types.Type.ARRAY,
+                                description="For 'update'/'restyle': list of partial patch objects with 'id' or 'group' plus fields to animate/change.",
+                                items=types.Schema(
+                                    type=types.Type.OBJECT,
+                                    properties={
+                                        "id": types.Schema(type=types.Type.STRING),
+                                        "group": types.Schema(type=types.Type.STRING),
+                                        "x": types.Schema(type=types.Type.NUMBER),
+                                        "y": types.Schema(type=types.Type.NUMBER),
+                                        "w": types.Schema(type=types.Type.NUMBER),
+                                        "h": types.Schema(type=types.Type.NUMBER),
+                                        "r": types.Schema(type=types.Type.NUMBER),
+                                        "anchor": types.Schema(type=types.Type.STRING),
+                                        "element_id": types.Schema(type=types.Type.INTEGER),
+                                        "expected_text": types.Schema(type=types.Type.STRING),
+                                        "color": types.Schema(type=types.Type.STRING),
+                                        "bg_color": types.Schema(type=types.Type.STRING),
+                                        "text_color": types.Schema(type=types.Type.STRING),
+                                        "title_color": types.Schema(type=types.Type.STRING),
+                                        "title": types.Schema(type=types.Type.STRING),
+                                        "text": types.Schema(type=types.Type.STRING),
+                                        "label": types.Schema(type=types.Type.STRING),
+                                        "font_size": types.Schema(type=types.Type.INTEGER),
+                                        "opacity": types.Schema(type=types.Type.NUMBER),
+                                        "value": types.Schema(type=types.Type.NUMBER),
+                                        "display_value": types.Schema(type=types.Type.STRING),
+                                        "delta": types.Schema(type=types.Type.STRING),
+                                        "subtitle": types.Schema(type=types.Type.STRING),
+                                        "values": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
+                                        "reset_timer": types.Schema(type=types.Type.BOOLEAN),
+                                        "ttl_seconds": types.Schema(type=types.Type.NUMBER),
+                                        "rows": types.Schema(
+                                            type=types.Type.ARRAY,
+                                            items=types.Schema(
+                                                type=types.Type.OBJECT,
+                                                properties={
+                                                    "name": types.Schema(type=types.Type.STRING),
+                                                    "label": types.Schema(type=types.Type.STRING),
+                                                    "score": types.Schema(type=types.Type.STRING),
+                                                    "text": types.Schema(type=types.Type.STRING),
+                                                    "done": types.Schema(type=types.Type.BOOLEAN),
+                                                    "color": types.Schema(type=types.Type.STRING),
+                                                },
+                                            ),
+                                        ),
+                                        "svg": types.Schema(type=types.Type.STRING),
+                                    },
+                                ),
+                            ),
+                        },
+                        required=["action"],
+                    ),
                 ),
                 types.FunctionDeclaration(
                     name="telegram_action",

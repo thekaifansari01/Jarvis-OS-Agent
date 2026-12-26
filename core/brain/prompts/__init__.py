@@ -8,6 +8,7 @@ from core.brain.prompts.gui_prompt import GUI_AUTOMATION_PROMPT
 from core.brain.prompts.communication_schedule_prompt import COMMUNICATION_SCHEDULE_PROMPT
 from core.brain.prompts.research_memory_prompt import RESEARCH_MEMORY_PROMPT
 from core.brain.prompts.system_mobile_prompt import SYSTEM_MOBILE_PROMPT
+from core.brain.prompts.canvas_prompt import SCREEN_CANVAS_PROMPT
 from core.brain.prompts.proactive_prompt import PROACTIVE_HITL_PROMPT
 
 BEHAVIORAL_DOMAINS = {
@@ -21,6 +22,7 @@ VALID_PROMPT_DOMAINS = {
     "coding",
     "ui_design",
     "gui_automation",
+    "screen_canvas",
     "communication",
     "scheduling",
     "lifestyle",
@@ -35,6 +37,7 @@ DOMAIN_PROMPT_REGISTRY = {
     "coding": CODING_ARCHITECT_PROMPT,
     "ui_design": CODING_ARCHITECT_PROMPT,
     "gui_automation": GUI_AUTOMATION_PROMPT,
+    "screen_canvas": SCREEN_CANVAS_PROMPT,
     "communication": COMMUNICATION_SCHEDULE_PROMPT,
     "scheduling": COMMUNICATION_SCHEDULE_PROMPT,
     "lifestyle": COMMUNICATION_SCHEDULE_PROMPT,
@@ -100,6 +103,21 @@ def infer_domains_from_command(command: str) -> List[str]:
         cmd,
     ):
         detected.append("research_memory")
+
+    if re.search(
+        r"\b(screen[_\s]?canvas|screen[_\s]?draw|flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|pomodoro|countdown\s+timer|scoreboard|sparkline|spotlight|step[_\s]?badge|laser\s+pointer|focus[_\s]?dot|overlay)\b",
+        cmd,
+    ) or (
+        re.search(
+            r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|svg|widget|timer|checklist|card|arrow|ripple|laser|diff\s+card|tutorial)\b",
+            cmd,
+        )
+        and re.search(
+            r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|on\s+screen|screen\s+p(?:ar|e))\b",
+            cmd,
+        )
+    ):
+        detected.append("screen_canvas")
 
     if re.search(
         r"\b(terminal|cmd|powershell|pip\s+install|npm\s+install|git\s+clone|mobile|phone|hotspot|termux|flashlight|vibrate|transfer|send\s+to\s+phone|clipboard|image\s+generate|wallpaper|logo|poster)\b",

@@ -19,6 +19,7 @@ class AgentZmqListener(QThread):
     fast_status_received = pyqtSignal(dict)
     gui_overlay_received = pyqtSignal(dict)
     typing_status_received = pyqtSignal(dict)
+    screen_canvas_received = pyqtSignal(dict)
     confirmation_requested = pyqtSignal(dict)
 
     def __init__(self):
@@ -43,6 +44,7 @@ class AgentZmqListener(QThread):
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "FAST_UPDATE")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "GUI_OVERLAY")
         sub_socket.setsockopt_string(zmq.SUBSCRIBE, "TYPING_UPDATE")
+        sub_socket.setsockopt_string(zmq.SUBSCRIBE, "SCREEN_CANVAS")
 
         confirm_pull = context.socket(zmq.PULL)
         confirm_pull.setsockopt(zmq.LINGER, 0)
@@ -136,6 +138,10 @@ class AgentZmqListener(QThread):
                                     self.typing_status_received.emit(parsed_typing)
                                 else:
                                     latest_typing_status = parsed_typing
+                            elif topic == "SCREEN_CANVAS":
+                                parsed_canvas = json.loads(json_data)
+                                if isinstance(parsed_canvas, dict):
+                                    self.screen_canvas_received.emit(parsed_canvas)
                         except zmq.Again:
                             break
                         except Exception as e:

@@ -95,11 +95,13 @@ _JARVIS_OVERLAY_TITLES = {
     "jarvissttpopup",
     "jarvisfasthudpill",
     "jarvisfastoverlay",
+    "jarvisscreencanvas",
 }
 
 _CLICK_THROUGH_OVERLAY_TITLES = {
     "jarvisfasthudpill",
     "jarvisfastoverlay",
+    "jarvisscreencanvas",
 }
 
 _BROWSER_PROCESSES = {
@@ -188,6 +190,7 @@ _FAST_SAFETY_EXACT_BUTTONS = {
 }
 
 _UIA_COM_LOCK = threading.RLock()
+_CAPTURE_HIDE_LOCK = threading.Lock()
 _MSS_MODULE = None
 _MSS_CHECKED = False
 
@@ -330,11 +333,12 @@ def _get_mss():
     return _MSS_MODULE
 
 
-def _capture_rgb(bbox=None):
+def _capture_rgb_raw(bbox=None):
     mss_mod = _get_mss()
     if mss_mod:
         try:
-            with mss_mod.mss() as sct:
+            mss_cls = getattr(mss_mod, "MSS", mss_mod.mss)
+            with mss_cls() as sct:
                 if bbox is None:
                     mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 else:
@@ -361,6 +365,66 @@ def _capture_rgb(bbox=None):
             return img
         except Exception:
             return None
+
+
+def _find_canvas_hwnd_needing_hide() -> int:
+    if platform.system() != "Windows":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.FindWindowW(None, "JarvisScreenCanvas") or 0)
+        if not hwnd or not user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            return 0
+        if _is_hwnd_capture_excluded(hwnd):
+            return 0
+        try:
+            from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
+            if not get_canvas_state_snapshot().get("exclude_from_capture", True):
+                return 0
+        except Exception:
+            pass
+        return hwnd
+    except Exception:
+        return 0
+
+
+def _capture_rgb_with_canvas_hidden(hwnd: int, bbox=None):
+    user32 = ctypes.windll.user32
+    h_win = wintypes.HWND(hwnd)
+    dwm_flush = None
+    try:
+        dwm_flush = ctypes.windll.dwmapi.DwmFlush
+    except Exception:
+        dwm_flush = None
+    did_hide = False
+    try:
+        if user32.IsWindow(h_win) and user32.IsWindowVisible(h_win):
+            user32.ShowWindowAsync(h_win, _SW_HIDE)
+            did_hide = True
+            if dwm_flush is not None:
+                try:
+                    dwm_flush()
+                    dwm_flush()
+                except Exception:
+                    time.sleep(0.035)
+            else:
+                time.sleep(0.035)
+        return _capture_rgb_raw(bbox=bbox)
+    finally:
+        if did_hide:
+            try:
+                if user32.IsWindow(h_win):
+                    user32.ShowWindowAsync(h_win, _SW_SHOWNOACTIVATE)
+            except Exception:
+                pass
+
+
+def _capture_rgb(bbox=None, hide_canvas: bool = True):
+    hide_hwnd = _find_canvas_hwnd_needing_hide() if hide_canvas else 0
+    if hide_hwnd:
+        with _CAPTURE_HIDE_LOCK:
+            return _capture_rgb_with_canvas_hidden(hide_hwnd, bbox=bbox)
+    return _capture_rgb_raw(bbox=bbox)
 
 
 def _compute_screen_hash(img):
@@ -424,6 +488,41 @@ def transfer_fast_snapshot_to_agentic() -> int:
         _LAST_IMAGE_B64 = None
     logger.info(f"Transferred {len(fast_els)} Fast GUI elements into Agentic cache (hwnd={fast_hwnd}).")
     return len(fast_els)
+
+
+def get_cached_elements_snapshot(source: str = "fast") -> list:
+    els = []
+    hwnd = 0
+    if str(source or "fast").strip().lower() == "fast":
+        with _FAST_LOCK:
+            if _FAST_ELEMENTS:
+                els = list(_FAST_ELEMENTS)
+                hwnd = int(_FAST_ELEMENTS_HWND or 0)
+        if not els:
+            with _CACHE_LOCK:
+                if _LAST_ELEMENTS:
+                    els = list(_LAST_ELEMENTS)
+                    hwnd = int(_LAST_ELEMENTS_HWND or 0)
+    else:
+        with _CACHE_LOCK:
+            if _LAST_ELEMENTS:
+                els = list(_LAST_ELEMENTS)
+                hwnd = int(_LAST_ELEMENTS_HWND or 0)
+        if not els:
+            with _FAST_LOCK:
+                if _FAST_ELEMENTS:
+                    els = list(_FAST_ELEMENTS)
+                    hwnd = int(_FAST_ELEMENTS_HWND or 0)
+
+    if not els:
+        return []
+    out = []
+    for el in els:
+        item = dict(el)
+        if hwnd > 0 and not item.get("hwnd"):
+            item["hwnd"] = hwnd
+        out.append(item)
+    return out
 
 
 def _get_window_rect_win32(hwnd):
@@ -2698,9 +2797,9 @@ def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_w
     time.sleep(initial_sleep)
 
     if is_fast_gui_aborted():
-        return _capture_rgb(), False
+        return _capture_rgb(hide_canvas=True), False
 
-    prev_img = _capture_rgb()
+    prev_img = _capture_rgb(hide_canvas=False)
     changed = _has_screen_changed(before_img, prev_img, target_xy)
     stable_count = 0
     required_stable = 3 if browser_nav else 2
@@ -2710,7 +2809,7 @@ def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_w
         if is_fast_gui_aborted():
             break
         time.sleep(0.14 if browser_nav else 0.12)
-        curr_img = _capture_rgb()
+        curr_img = _capture_rgb(hide_canvas=False)
         if curr_img is None:
             continue
 
@@ -2736,6 +2835,11 @@ def _wait_for_screen_settle(before_img, target_xy=None, explicit_wait=0.0, max_w
                 break
 
         prev_img = curr_img
+
+    if _find_canvas_hwnd_needing_hide():
+        clean_final = _capture_rgb(hide_canvas=True)
+        if clean_final is not None:
+            prev_img = clean_final
 
     return prev_img, changed
 
@@ -2871,7 +2975,8 @@ def _build_grounded_response(prefix_summary="", pre_captured_img=None, use_cache
                     if (cy2 - ny1) >= 120:
                         ocr_crop = (cx1, ny1, cx2, cy2)
             unexcluded_overlay_rects = [
-                ov["rect"] for ov in _find_jarvis_overlay_windows() if not ov["capture_excluded"]
+                ov["rect"] for ov in _find_jarvis_overlay_windows()
+                if not ov["capture_excluded"] and not ov.get("click_through")
             ]
             text_els = _detect_text_elements(screenshot, ocr_crop, 1.0, unexcluded_overlay_rects)
 
@@ -3090,7 +3195,7 @@ def handle_gui_controller(gui_cmd: dict):
             title = str(gui_cmd.get("window_title") or gui_cmd.get("text") or "").strip()
             maximize = bool(gui_cmd.get("maximize", False))
             move_to_primary = bool(gui_cmd.get("move_to_primary", True))
-            before_img = _capture_rgb()
+            before_img = _capture_rgb(hide_canvas=False)
             with _suppress_fast_guard():
                 ok, msg, _ = _focus_window_by_query(title, maximize=maximize, move_to_primary=move_to_primary)
             if not ok:
@@ -3114,7 +3219,7 @@ def handle_gui_controller(gui_cmd: dict):
                 wait_sec = 2.0
             wait_sec = max(0.5, min(wait_sec, 15.0))
             until_change = bool(gui_cmd.get("until_change", True))
-            before_img = _capture_rgb()
+            before_img = _capture_rgb(hide_canvas=False)
             if until_change:
                 after_img, changed = _wait_for_screen_settle(before_img, explicit_wait=wait_sec, max_wait=wait_sec)
                 status = "Screen updated and settled." if changed else f"Waited {wait_sec:.1f}s (screen unchanged)."
@@ -3183,7 +3288,7 @@ def handle_gui_controller(gui_cmd: dict):
                 return "Observation: Error -> 'sequence' supports at most 6 steps per call."
 
             browser_nav = _is_browser_navigation_action(gui_cmd, fg_before)
-            before_img = _capture_rgb()
+            before_img = _capture_rgb(hide_canvas=False)
             initial_hwnd = fg_hwnd
             completed_logs = []
             last_target_xy = None
@@ -3267,7 +3372,7 @@ def handle_gui_controller(gui_cmd: dict):
             "type", "press_key", "hotkey", "scroll_down", "scroll_up", "drag_and_drop",
         ):
             browser_nav = _is_browser_navigation_action(gui_cmd, fg_before)
-            before_img = _capture_rgb()
+            before_img = _capture_rgb(hide_canvas=False)
             ok, msg, target_xy = _execute_gui_primitive(gui_cmd, elements_snapshot, mode="agentic")
             if not ok:
                 if is_fast_gui_aborted():
@@ -3591,16 +3696,16 @@ def _wait_for_fast_settle(
     time.sleep(0.14 if browser_nav else 0.08)
 
     if is_fast_gui_aborted():
-        return _capture_rgb(), False
+        return _capture_rgb(hide_canvas=True), False
 
-    prev_img = _capture_rgb()
+    prev_img = _capture_rgb(hide_canvas=False)
     cur_fg = _get_foreground_window_info()
     hwnd_changed = bool(before_hwnd and cur_fg.get("hwnd") and cur_fg.get("hwnd") != before_hwnd)
     title_changed = bool(before_title and cur_fg.get("title") and cur_fg.get("title") != before_title)
 
     if hwnd_changed or title_changed:
         time.sleep(0.10)
-        return _capture_rgb() or prev_img, True
+        return _capture_rgb(hide_canvas=True) or prev_img, True
 
     changed = _has_screen_changed(before_img, prev_img, target_xy)
     stable_ticks = 0
@@ -3610,7 +3715,7 @@ def _wait_for_fast_settle(
         if is_fast_gui_aborted():
             break
         time.sleep(0.06)
-        curr_img = _capture_rgb()
+        curr_img = _capture_rgb(hide_canvas=False)
         if curr_img is None:
             continue
 
@@ -3630,6 +3735,11 @@ def _wait_for_fast_settle(
             break
 
         prev_img = curr_img
+
+    if _find_canvas_hwnd_needing_hide():
+        clean_final = _capture_rgb(hide_canvas=True)
+        if clean_final is not None:
+            prev_img = clean_final
 
     return prev_img, changed
 
@@ -3759,7 +3869,7 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
             title = str(gui_cmd.get("window_title") or gui_cmd.get("text") or "").strip()
             maximize = bool(gui_cmd.get("maximize", False))
             move_to_primary = bool(gui_cmd.get("move_to_primary", True))
-            before_img = _capture_rgb()
+            before_img = _capture_rgb(hide_canvas=False)
             fg_before = _get_foreground_window_info()
             with _suppress_fast_guard():
                 ok, msg, _ = _focus_window_by_query(title, maximize=maximize, move_to_primary=move_to_primary)
@@ -3795,7 +3905,7 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
                 wait_sec = max(0.3, min(float(gui_cmd.get("wait_seconds") or 1.0), 5.0))
             except (ValueError, TypeError):
                 wait_sec = 1.0
-            before_img = _capture_rgb()
+            before_img = _capture_rgb(hide_canvas=False)
             fg_before = _get_foreground_window_info()
             after_img, changed = _wait_for_fast_settle(
                 before_img, fg_before.get("hwnd", 0), fg_before.get("title", ""), max_wait=wait_sec
@@ -3826,7 +3936,7 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
 
         fg_before = _get_foreground_window_info()
         browser_nav = _is_browser_navigation_action(gui_cmd, fg_before)
-        before_img = None if is_final else _capture_rgb()
+        before_img = None if is_final else _capture_rgb(hide_canvas=False)
 
         if action == "sequence":
             steps = gui_cmd.get("steps")

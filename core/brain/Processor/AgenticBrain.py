@@ -1372,6 +1372,16 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 )
                             else:
                                 current_detail = _describe_agentic_gui_action(value)
+                        elif key == "screen_canvas" and isinstance(value, dict):
+                            c_act = str(value.get("action") or "draw").strip().lower()
+                            if c_act == "draw":
+                                c_items = value.get("items") if isinstance(value.get("items"), list) else []
+                                current_detail = f"Canvas: draw ({len(c_items) or 1} item(s))"
+                            elif c_act in ("update", "restyle"):
+                                c_upds = value.get("updates") if isinstance(value.get("updates"), list) else []
+                                current_detail = f"Canvas: update ({len(c_upds) or 1})"
+                            else:
+                                current_detail = f"Canvas: {c_act}"
                         elif key == "mobile_action" and isinstance(value, dict):
                             mob_act = str(value.get("action") or "").strip()
                             if mob_act == "raw_command" or (not mob_act and value.get("termux_command")):
@@ -1761,7 +1771,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     completed_actions.add(f"{action_fingerprint} -> [SUCCESS - USER EDITED CONTENT IN UI AND SENT, DO NOT RESEND]")
                                     update_confirmed_facts(confirmed_facts, t_key, action_detail, observation)
                                 else:
-                                    if t_key != "gui_controller":
+                                    if t_key not in ("gui_controller", "screen_canvas"):
                                         completed_actions.add(f"{action_fingerprint} -> [SUCCESS]")
                                     update_confirmed_facts(confirmed_facts, t_key, action_detail, observation)
 

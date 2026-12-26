@@ -161,6 +161,7 @@ class GenericSemanticRouter:
             "- Simple real-time web lookups: weather forecasts, live scores, quick definitions, or breaking news.\n"
             "- Simple factual 'How-to' queries: 'How to boil an egg', 'How to tie a tie'.\n"
             "- Quick 1-6 step active-screen GUI actions: clicking a visible button/link, typing into a search/input box, scrolling, pressing shortcuts/tabs, toggling a UI switch, or switching/focusing an open window.\n"
+            "- Quick 1-shot on-screen pointing/annotations (screen_draw): circling or highlighting a button/error, pointing with an arrow/laser/ripple, spotlighting a target, or clearing screen drawings.\n"
             "- Live active-screen visual Q&A: reading or explaining errors, code, charts, UI, or pages currently visible on screen (without editing files or running terminal commands).\n\n"
             "### AGENTIC BRAIN RULES (ROUTE TO 'AGENTIC' IF REQUIRED)\n"
             "- Technical/Complex 'How-to' queries: 'How does my database work', 'How to code this script'.\n"
@@ -170,7 +171,8 @@ class GenericSemanticRouter:
             "- Terminal commands, pip/npm, or git.\n"
             "- Long-term memory retrieval: searching personal facts, notes, vault, or calendar.\n"
             "- Advanced research: webpage scraping, arxiv search, YouTube transcript analysis, or deep research.\n"
-            "- Complex GUI workflows (downloading/installing apps, setup wizards, long multi-page forms, multi-app pipelines), image generation/editing, or inspecting saved local image files.\n\n"
+            "- Complex GUI workflows (downloading/installing apps, setup wizards, long multi-page forms, multi-app pipelines), image generation/editing, or inspecting saved local image files.\n"
+            "- Rich on-screen visual studio (screen_canvas): drawing flowcharts/architecture diagrams, custom SVG art/graphs, floating code/diff cards, live widgets (scoreboard, checklist, timer, progress, metric, sparkline), multi-step visual tutorials, or restyling/updating existing canvas items.\n\n"
             "### FEW-SHOT EXAMPLES\n"
             "User: 'Hello Jarvis, tumhe kisne banaya hai?' -> {\"route\": \"FAST\", \"english_query\": \"who created jarvis\", \"domains\": [\"creator_identity\"]}\n"
             "User: 'Screen pe ye kya error aa raha hai samjhao' -> {\"route\": \"FAST\", \"english_query\": \"explain the error currently visible on screen\", \"domains\": [\"general_none\"]}\n"
@@ -367,6 +369,9 @@ _TIER1_AGENTIC_PATTERNS = [
     r'\b(how\s+to).{0,30}(code|build|fix|error|debug|install)\b',
     r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b',
     r'\bhttps?://\S+\b.{0,30}\b(read|summarize|scrape|explain|padho)\b',
+    r'\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|svg|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist\s+widget|sparkline)\b',
+    r'\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen).{0,35}\b(diagram|flowchart|widget|timer|scoreboard|checklist|card|graph|chart|sketch|tutorial|step\s+by\s+step)\b',
+    r'\b(restyle|update|change\s+color|move|rename|reset).{0,25}\b(card|widget|scoreboard|checklist|timer|diagram|canvas|overlay)\b',
 ]
 
 _TIER1_FAST_PATTERNS = [
@@ -386,6 +391,9 @@ _TIER1_FAST_GUI_PATTERNS = [
     r'\b(focus\s+window|switch\s+(?:window|to)|list\s+windows|minimize|maximize|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|reopen\s+tab|refresh\s+page|reload\s+page)\b',
     r'\b(search\s+box|address\s+bar|input\s+box|button|checkbox|toggle|dropdown|dark\s+mode|light\s+mode)\b',
     r'\b(type|likho|likh\s*do)\b.{0,45}\b(enter|search|box|bar|field|mein|me|par|pe)\b',
+    r'\b(circle|highlight|spotlight|point\s+(?:to|at|out)|mark|laser|ripple|show\s+me\s+where)\b.{0,45}\b(button|icon|link|box|bar|error|bug|line|here|there|screen|tab|menu|option|setting|settings|kahan|yahan|wahan|ispe|uspe)\b',
+    r'\b(kahan\s+hai|where\s+is)\b.{0,35}\b(button|icon|option|setting|settings|search|tab|menu|link|error)\b',
+    r'\b(circle|highlight|spotlight|point|mark|laser|ripple)\s+(?:karo|kar\s*do|kardo|it|that|this)\b',
 ]
 
 
@@ -616,6 +624,15 @@ _LIVE_VISION_OFF_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CANVAS_CLEAR_RE = re.compile(
+    r"^(?:(?:clear|remove|hide|erase|wipe|delete|dismiss|hatao|hata\s*do|hatado|saaf\s*kar(?:o|\s*do)?|band\s*kar(?:o|\s*do)?)\s+"
+    r"(?:the\s+|all\s+|my\s+|ye\s+|sab\s+)?(?:screen\s+)?(?:canvas|overlay|drawing|drawings|annotations?|highlights?|spotlight|spotlights|circles?|arrows?|diagram|diagrams|widgets?|scoreboard|timer|cards?)|"
+    r"(?:the\s+|all\s+|ye\s+|sab\s+)?(?:screen\s+)?(?:canvas|overlay|drawing|drawings|annotations?|highlights?|spotlight|spotlights|circles?|arrows?|diagram|diagrams|widgets?|scoreboard|timer|cards?)\s+"
+    r"(?:clear|remove|hide|erase|wipe|hatao|hata\s*do|hatado|saaf|band)(?:\s*(?:kar(?:o|\s*do)?|kardo))?|"
+    r"(?:clear\s+(?:the\s+)?screen|screen\s+(?:clear|saaf)(?:\s*(?:kar(?:o|\s*do)?|kardo))?))$",
+    re.IGNORECASE,
+)
+
 _ENG_LIVE_VISION_ON_RE = re.compile(
     r"\b(?:(?:turn\s+on|switch\s+on|activate|enable|start)\s+(?:the\s+)?(?:live\s+(?:screen\s+)?vision|screen\s+vision|live\s+screen|live\s+mode|vision\s+mode|screen\s+mode|screen\s+co-?pilot)|"
     r"(?:start|begin)\s+(?:watching|seeing|looking\s+at)\s+(?:my\s+|the\s+)?screen)\b",
@@ -702,6 +719,21 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
 
     if _LIVE_VISION_OFF_RE.match(cleaned):
         return _execute_live_vision_toggle(False, start_ts, memory_instance, emit_route=True)
+
+    if _CANVAS_CLEAR_RE.match(cleaned):
+        from tools.SystemTools.ScreenCanvasTool import clear_screen_canvas
+        clr = clear_screen_canvas(immediate=False)
+        removed_cnt = int(clr.get("removed_count") or 0)
+        reply = "[calm] Screen canvas saaf kar diya." if removed_cnt > 0 else "[calm] Screen pehle se saaf hai."
+        return _finalize_reflex_response(
+            reply,
+            start_ts,
+            "screen_draw",
+            "clear canvas",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Screen Canvas Cleared"]},
+            show_popup=False,
+        )
 
     app_reflex = _try_reflex_open_close_apps(cleaned, start_ts, memory_instance)
     if app_reflex is not None:

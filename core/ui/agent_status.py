@@ -34,6 +34,7 @@ def reset_agent_status():
     _publish("AGENT_UPDATE", status)
     hide_fast_hud(immediate=True)
     hide_gui_overlay(immediate=True)
+    clear_screen_canvas_zmq(immediate=True)
 
 
 def update_agent_status(
@@ -266,3 +267,19 @@ def update_typing_status_zmq(status: str, text: str = "", immediate: bool = Fals
 
 def hide_typing_popup_zmq(immediate: bool = False) -> bool:
     return update_typing_status_zmq("hide", "", immediate=immediate)
+
+
+def emit_screen_canvas(payload: dict) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    data = dict(payload)
+    data.setdefault("timestamp", datetime.now().isoformat())
+    return _publish("SCREEN_CANVAS", data)
+
+
+def clear_screen_canvas_zmq(group: str = "", immediate: bool = False) -> bool:
+    return emit_screen_canvas({
+        "action": "clear",
+        "group": str(group or "").strip(),
+        "immediate": bool(immediate),
+    })

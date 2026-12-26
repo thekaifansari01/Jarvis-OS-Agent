@@ -16,6 +16,7 @@ from tools.SystemTools.clipboard_tool import read_clipboard, write_clipboard
 from tools.SystemTools.SystemTools import SystemController
 from tools.SystemTools.fileEditor import JarvisFileEditor
 from tools.SystemTools.GuiTools import handle_gui_controller
+from tools.SystemTools.ScreenCanvasTool import handle_screen_canvas
 from tools.SearchTools.DeepResearch import deep_research_as_tool
 from tools.Calendar.CalendarTool import create_event, check_events, delete_event
 from tools.Terminal.terminalTool import execute_terminal_command, run_python_code
@@ -1306,6 +1307,18 @@ def handle_ask_user(ask_cmd: dict) -> str:
         "Do NOT call 'ask_user' again for this same question; either proceed with safe defaults or finish via 'complete_task'."
     )
 
+@with_observation
+def handle_screen_canvas_action(canvas_cmd: dict) -> str:
+    if not isinstance(canvas_cmd, dict):
+        return "[ERROR] screen_canvas arguments must be a JSON object."
+    action = str(canvas_cmd.get("action") or "draw").strip().lower()
+    logger.info(f"🎨 Agent executing Screen Canvas: {action}")
+    res = handle_screen_canvas(canvas_cmd)
+    if isinstance(res, dict):
+        return str(res.get("observation") or res.get("summary") or "Screen canvas updated.")
+    return str(res)
+
+
 TOOL_REGISTRY = {
     'search_actions': handle_search_actions,
     'execute_terminal_command': handle_terminal_command,
@@ -1320,6 +1333,7 @@ TOOL_REGISTRY = {
     'file_operations': handle_file_operations,
     'clipboard_action': handle_clipboard_action,
     'gui_controller': handle_gui_controller,
+    'screen_canvas': handle_screen_canvas_action,
     'mobile_action': handle_mobile_action,
     'file_transfer_action': handle_file_transfer,
     'ask_user': handle_ask_user
@@ -1421,8 +1435,9 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
         else:
             observations.append(str(result))
 
-    non_gui_calls = [(n, d) for (n, d) in ordered_calls if n != "gui_controller"]
+    non_gui_calls = [(n, d) for (n, d) in ordered_calls if n not in ("gui_controller", "screen_canvas")]
     gui_calls = [(n, d) for (n, d) in ordered_calls if n == "gui_controller"]
+    canvas_calls = [(n, d) for (n, d) in ordered_calls if n == "screen_canvas"]
 
     if non_gui_calls:
         if len(non_gui_calls) == 1:
@@ -1442,6 +1457,7 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
                     except Exception as e:
                         observations.append(f"Observation Error: {e}")
 
+    gui_aborted = False
     if gui_calls:
         if any(n == "system_controller" for n, _ in non_gui_calls):
             time.sleep(0.85)
@@ -1454,16 +1470,22 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
                 _collect_result(res_name, res_val)
                 if isinstance(res_val, str):
                     head_slice = res_val[:220]
-                    if (
-                        "Observation: Error" in head_slice
-                        or "[SAFETY_BRAKE]" in head_slice
-                        or "[GUI_ABORTED]" in head_slice
-                        or "[USER_CANCELLED]" in head_slice
-                    ):
+                    if "[GUI_ABORTED]" in head_slice or "[USER_CANCELLED]" in head_slice:
+                        gui_aborted = True
+                        break
+                    if "Observation: Error" in head_slice or "[SAFETY_BRAKE]" in head_slice:
                         break
             except Exception as e:
                 observations.append(f"Observation Error: {e}")
                 break
+
+    if canvas_calls and not gui_aborted:
+        for t_name, t_data in canvas_calls:
+            try:
+                res_name, res_val = run_tool(t_name, t_data)
+                _collect_result(res_name, res_val)
+            except Exception as e:
+                observations.append(f"Observation Error: {e}")
 
     combined_images = non_gui_images + latest_gui_images
     if combined_images:

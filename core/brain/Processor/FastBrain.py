@@ -83,12 +83,23 @@ _GUI_ACTION_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DRAW_INTENT_RE = re.compile(
+    r"\b(circle|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|focus\s*dot|"
+    r"annotate|mark\s+(?:the|this|that|it)|draw\s+(?:a\s+|an\s+)?(?:circle|box|arrow|highlight|spotlight|label|line|ripple|laser)|"
+    r"show\s+me\s+where|kahan\s+hai\s+(?:wo\s+|ye\s+)?(?:button|icon|option|setting|settings|link|error|tab|menu)|"
+    r"(?:button|icon|error|option|setting|settings)\s+dikhao|"
+    r"(?:circle|highlight|spotlight|mark|point|laser|ripple)\s+(?:karo|kar\s*do|kardo)|"
+    r"clear\s+(?:canvas|overlay|drawing|drawings)|(?:drawing|overlay|canvas)\s+(?:hatao|hata\s*do|clear|saaf))\b",
+    re.IGNORECASE,
+)
+
 _HALLUCINATED_ACTION_RE = re.compile(
     r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|kar\s+raha|kar\s+rahi|maar\s+diy[ae]|de\s+diy[ae]|"
     r"khol\s+diy[ae]|khol\s+di|khol\s+raha|khol\s+rahi|band\s+kar\s+diy[ae]|band\s+kar\s+di|band\s+kar\s+raha|"
     r"chala\s+diy[ae]|chala\s+raha|set\s+kar\s+diy[ae]|set\s+kar\s+raha|badha\s+diy[ae]|badha\s+raha|"
     r"kam\s+kar\s+diy[ae]|kam\s+kar\s+raha|mute\s+kar\s+diy[ae]|mute\s+kar\s+raha|"
-    r"type\s+kar|click\s+kar|clicked|clicking|typed|typing|pressed|pressing|scrolled|scrolling|"
+    r"type\s+kar|click\s+kar|draw\s+kar|circle\s+kar|highlight\s+kar|circled|highlighted|pointed|drawn|spotlighted|"
+    r"clicked|clicking|typed|typing|pressed|pressing|scrolled|scrolling|"
     r"launched|launching|opening|opened|closing|closed|muted|muting|unmuted|unmuting|"
     r"switched|switching|navigating|submitted|locked|locking|saved|captured|capturing|"
     r"playing|done\s+bhai|done\s+sir)\b",
@@ -209,6 +220,11 @@ _TOOL_NAME_ALIASES = {
     "fast_gui_controller": "gui",
     "guicontroller": "gui",
     "gui_controller": "gui",
+    "screendraw": "screen_draw",
+    "screen_draw": "screen_draw",
+    "draw": "screen_draw",
+    "screencanvas": "screen_draw",
+    "screen_canvas": "screen_draw",
     "systemcontroller": "system_controller",
     "system_controller": "system_controller",
     "quickwebsearch": "quick_web_search",
@@ -669,6 +685,89 @@ def _compress_stale_fast_tool_messages(messages: List[Dict[str, Any]]) -> None:
             )
 
 
+def _build_fast_draw_tool() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "screen_draw",
+            "description": (
+                "Draw fast 1-shot click-through visual pointers on screen (circle, box, arrow, highlight, "
+                "spotlight, label, ripple, laser, focus_dot) or clear drawings. "
+                "Prefer element_id + expected_text from [ACTIVE_SCREEN] for 1-pixel anchoring, or coord_mode='norm' (0-1000) "
+                "when pointing visually on [LIVE_VISION_SCREEN]. Max 5 items; auto-fades in ~14s. "
+                "For diagrams, SVGs, cards, widgets, timers, scoreboards, or restyling, call escalate_to_agentic."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "'draw' or 'clear'.",
+                    },
+                    "coord_mode": {
+                        "type": "string",
+                        "description": "'px' (default for element_id) or 'norm' (0-1000 normalized screen space for visual coords).",
+                    },
+                    "clear_first": {
+                        "type": "boolean",
+                        "description": "Clear previous canvas items before drawing.",
+                    },
+                    "ttl_seconds": {
+                        "type": "number",
+                        "description": "Optional auto-fade duration in seconds (default 14, max 60).",
+                    },
+                    "stagger_ms": {
+                        "type": "number",
+                        "description": "Optional stagger delay in ms between items (e.g. 60).",
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "1 to 5 visual annotation items.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "description": "One of: 'circle', 'box', 'arrow', 'highlight', 'spotlight', 'label', 'ripple', 'laser', 'focus_dot'.",
+                                },
+                                "element_id": {"type": "integer"},
+                                "expected_text": {"type": "string"},
+                                "from_element_id": {"type": "integer"},
+                                "to_element_id": {"type": "integer"},
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "w": {"type": "number"},
+                                "h": {"type": "number"},
+                                "r": {"type": "number"},
+                                "from_x": {"type": "number"},
+                                "from_y": {"type": "number"},
+                                "to_x": {"type": "number"},
+                                "to_y": {"type": "number"},
+                                "anchor": {"type": "string"},
+                                "color": {"type": "string", "description": "e.g. 'cyan', 'violet', 'amber', 'coral', 'mint', or hex."},
+                                "label": {"type": "string"},
+                                "text": {"type": "string"},
+                                "pulse": {"type": "boolean"},
+                                "ripple": {"type": "boolean"},
+                            },
+                            "required": ["type"],
+                        },
+                    },
+                    "is_final": {
+                        "type": "boolean",
+                        "description": "Default true. Speaks agent_reply immediately after drawing.",
+                    },
+                    "agent_reply": {
+                        "type": "string",
+                        "description": "Crisp reply starting with one emotion tag (e.g. '[cheerful] Settings button circle kar diya.').",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    }
+
+
 def _build_fast_brain_tools() -> list:
     tools = [
         {
@@ -832,6 +931,7 @@ def _build_fast_brain_tools() -> list:
             },
         )
 
+    tools.append(_build_fast_draw_tool())
     return tools
 
 
@@ -1084,7 +1184,7 @@ def _invoke_fast_llm(
                             "role": "user",
                             "content": (
                                 "[SYSTEM] Your previous tool call was rejected for invalid tool name or schema. "
-                                "Use ONLY exact tool names: gui, system_controller, quick_web_search, escalate_to_agentic. Retry now."
+                                "Use ONLY exact tool names: gui, screen_draw, system_controller, quick_web_search, escalate_to_agentic. Retry now."
                             ),
                         }]
                         continue
@@ -1525,6 +1625,19 @@ def _describe_fast_gui_call(args: dict) -> str:
     return act or "gui"
 
 
+def _describe_fast_draw_call(args: dict) -> str:
+    act = str(args.get("action") or "draw").strip().lower()
+    if act == "clear":
+        return "clear screen canvas"
+    items = args.get("items") if isinstance(args.get("items"), list) else []
+    if not items and args.get("type"):
+        return f"draw {args.get('type')}"
+    kinds = [str(it.get("type") or "") for it in items if isinstance(it, dict) and it.get("type")]
+    if kinds:
+        return f"draw {len(kinds)} ({', '.join(kinds[:3])})"
+    return f"screen_draw ({act})"
+
+
 def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = None) -> Optional[Dict[str, Any]]:
     start_ts = time.perf_counter()
     is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
@@ -1621,6 +1734,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
         has_explicit_gui_action = bool(_GUI_ACTION_VERB_RE.search(combined_query))
         has_action_intent = _needs_action_tool(combined_query)
+        is_draw_intent = bool(_DRAW_INTENT_RE.search(combined_query))
 
         routed_gui = (
             FAST_GUI_ENABLED
@@ -1637,14 +1751,19 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             and (not has_explicit_gui_action)
             and (
                 is_explicit_visual_qa
-                or (is_live_copilot and not has_action_intent)
+                or (is_live_copilot and not has_action_intent and not is_draw_intent)
             )
         )
 
         is_gui_likely = (
             (not is_proactive_reveal)
             and (not is_visual_qa)
-            and (_needs_screen_context(combined_query) or routed_gui)
+            and (_needs_screen_context(combined_query) or routed_gui or is_draw_intent)
+        )
+        is_draw_only_snapshot = (
+            is_draw_intent
+            and (not _needs_screen_context(combined_query))
+            and (not has_explicit_gui_action)
         )
         skip_init_snapshot = is_gui_likely and _is_app_launch_first(raw_command)
         if is_gui_likely and not _GUI_FOLLOWUP_RE.search(combined_query):
@@ -1705,7 +1824,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
                 if snap:
                     no_target_app = bool(snap.get("no_target_app", False))
-                    if not is_remote_silent and not no_target_app:
+                    if not is_remote_silent and not no_target_app and not is_draw_only_snapshot:
                         sync_gui_aura_for_foreground(
                             active=True,
                             mode="gui",
@@ -1792,8 +1911,19 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.extend(recent_messages)
         messages.append({"role": "user", "content": first_user_content})
 
-        tools = None if (is_proactive_reveal or use_vision_pool) else _build_fast_brain_tools()
-        is_action_likely = (not is_proactive_reveal) and (not use_vision_pool) and (is_gui_likely or has_action_intent)
+        if is_proactive_reveal:
+            tools = None
+        elif use_vision_pool:
+            tools = [_build_fast_draw_tool()] if is_draw_intent else None
+        else:
+            tools = _build_fast_brain_tools()
+        is_action_likely = (
+            (not is_proactive_reveal)
+            and (
+                (not use_vision_pool and (is_gui_likely or has_action_intent or is_draw_intent))
+                or (use_vision_pool and is_draw_intent)
+            )
+        )
         allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
 
         ordered_now = _get_ordered_vision_providers() if use_vision_pool else _get_ordered_providers()
@@ -1946,11 +2076,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             sys_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "system_controller"]
             gui_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "gui"]
+            draw_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "screen_draw"]
             other_calls = [
                 tc for tc in ordered_calls
-                if tc.get("name", "").strip() not in ("system_controller", "gui")
+                if tc.get("name", "").strip() not in ("system_controller", "gui", "screen_draw")
             ]
-            execution_order = sys_calls + other_calls + gui_calls
+            execution_order = sys_calls + other_calls + gui_calls + draw_calls
 
             assistant_tool_calls = []
             for idx, tc in enumerate(execution_order, 1):
@@ -2180,6 +2311,72 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     else:
                         needs_next_turn = True
 
+                elif tool_name == "screen_draw":
+                    executed_any_tool = True
+                    try:
+                        draw_args = json.loads(tool_args_str)
+                    except Exception as e:
+                        step_had_tool_failure = True
+                        terminal_ui.show_tool_event("screen_draw", "invalid args", status="error", error_detail=str(e)[:120])
+                        tool_result_messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": tool_name,
+                            "content": f"Invalid screen_draw JSON arguments: {e}",
+                        })
+                        needs_next_turn = True
+                        continue
+
+                    if not isinstance(draw_args, dict):
+                        step_had_tool_failure = True
+                        tool_result_messages.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": tool_name,
+                            "content": "Error: screen_draw arguments must be a JSON object.",
+                        })
+                        needs_next_turn = True
+                        continue
+
+                    draw_detail = _describe_fast_draw_call(draw_args)
+                    if not is_remote_silent:
+                        update_fast_status("gui", "Screen Draw", draw_detail, aura=False)
+
+                    t_draw = time.perf_counter()
+                    from tools.SystemTools.ScreenCanvasTool import handle_screen_draw
+                    draw_res = handle_screen_draw(draw_args)
+                    draw_dur = time.perf_counter() - t_draw
+                    draw_ok = bool(draw_res.get("ok"))
+
+                    terminal_ui.show_tool_event(
+                        "screen_draw",
+                        draw_detail,
+                        status="ok" if draw_ok else "error",
+                        duration_s=draw_dur,
+                        error_detail="" if draw_ok else str(draw_res.get("summary") or "")[:120],
+                    )
+                    metadata_tracker["system_events"].append(f"Screen Draw: {draw_detail}")
+                    handoff_steps.append(f"screen_draw({draw_detail}) -> {str(draw_res.get('summary') or '')[:160]}")
+                    tool_result_messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": str(draw_res.get("observation") or draw_res.get("summary") or "Done"),
+                    })
+
+                    if draw_ok:
+                        succeeded_any_tool = True
+                    else:
+                        step_had_tool_failure = True
+
+                    draw_reply = str(draw_args.get("agent_reply") or "").strip()
+                    draw_is_final = bool(draw_args.get("is_final", True))
+                    if draw_ok and draw_is_final:
+                        if draw_reply:
+                            response_parts.append(draw_reply)
+                    else:
+                        needs_next_turn = True
+
                 else:
                     step_had_tool_failure = True
                     logger.warning(f"⚠️ Unknown tool call from Fast Brain: {tool_name}")
@@ -2187,7 +2384,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": tool_name,
-                        "content": f"Tool '{tool_name}' is not available. Use: gui, system_controller, quick_web_search, or escalate_to_agentic.",
+                        "content": f"Tool '{tool_name}' is not available. Use: gui, screen_draw, system_controller, quick_web_search, or escalate_to_agentic.",
                     })
                     needs_next_turn = True
 
