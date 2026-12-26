@@ -319,6 +319,9 @@ def update_confirmed_facts(
     elif action_key == "file_transfer_action":
         clean_xfer = obs_str.replace("Observation:", "").replace("\n", " ").strip()
         facts_ledger[f"File Transfer ({action_detail[:30]})"] = clean_xfer[:250]
+    elif action_key == "screen_canvas":
+        clean_cv = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
+        facts_ledger["Screen Canvas State"] = clean_cv[:320]
     elif action_key == "ask_user":
         clean_ans = obs_str.replace("Observation:", "").replace("\n", " ").strip()
         facts_ledger[f"User Clarified ({action_detail[:35]})"] = clean_ans[:350]
@@ -1373,15 +1376,27 @@ If the <Mission> is fully complete, call 'complete_task'.
                             else:
                                 current_detail = _describe_agentic_gui_action(value)
                         elif key == "screen_canvas" and isinstance(value, dict):
-                            c_act = str(value.get("action") or "draw").strip().lower()
-                            if c_act == "draw":
-                                c_items = value.get("items") if isinstance(value.get("items"), list) else []
-                                current_detail = f"Canvas: draw ({len(c_items) or 1} item(s))"
-                            elif c_act in ("update", "restyle"):
-                                c_upds = value.get("updates") if isinstance(value.get("updates"), list) else []
-                                current_detail = f"Canvas: update ({len(c_upds) or 1})"
+                            ordered_cv_vals = [
+                                o_args
+                                for o_name, o_args in (ai_response.get("_ordered_tool_calls") or [])
+                                if o_name == "screen_canvas" and isinstance(o_args, dict)
+                            ]
+                            if len(ordered_cv_vals) > 1:
+                                cv_parts = []
+                                for cv_v in ordered_cv_vals[:4]:
+                                    cv_a = str(cv_v.get("action") or "draw").strip().lower()
+                                    cv_parts.append(cv_a)
+                                current_detail = f"Canvas: {' -> '.join(cv_parts)}"
                             else:
-                                current_detail = f"Canvas: {c_act}"
+                                c_act = str(value.get("action") or "draw").strip().lower()
+                                if c_act == "draw":
+                                    c_items = value.get("items") if isinstance(value.get("items"), list) else []
+                                    current_detail = f"Canvas: draw ({len(c_items) or 1} item(s))"
+                                elif c_act in ("update", "restyle"):
+                                    c_upds = value.get("updates") if isinstance(value.get("updates"), list) else []
+                                    current_detail = f"Canvas: update ({len(c_upds) or 1})"
+                                else:
+                                    current_detail = f"Canvas: {c_act}"
                         elif key == "mobile_action" and isinstance(value, dict):
                             mob_act = str(value.get("action") or "").strip()
                             if mob_act == "raw_command" or (not mob_act and value.get("termux_command")):
@@ -1522,6 +1537,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 "if your final answer is ready, call 'complete_task' immediately with your response."
                             )
                         break
+                    mem_obs = None
                     if "memory_actions" in executed_tools:
                         t_mem_start = time.perf_counter()
                         terminal_ui.show_tool_event(
@@ -1533,7 +1549,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                         )
                         mem_data = ai_response.get("memory_actions", {})
 
-                        if mem_data.get("recent_logs"):
+                        if isinstance(mem_data, dict) and mem_data.get("recent_logs"):
                             if memory_instance:
                                 query_value = mem_data.get("recent_logs")
                                 logger.info(
@@ -1542,13 +1558,13 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 history_data = memory_instance.get_chat_history_for_tool(
                                     query=query_value
                                 )
-                                observation = (
+                                mem_obs = (
                                     f"Observation: Retrieved conversation memory:\n\n{history_data}"
                                 )
                             else:
-                                observation = "Observation: Error -> Memory system instance is offline."
+                                mem_obs = "Observation: Error -> Memory system instance is offline."
 
-                        elif mem_data.get("lifetime_recall"):
+                        elif isinstance(mem_data, dict) and mem_data.get("lifetime_recall"):
                             query = mem_data.get("lifetime_recall")
                             logger.info(
                                 f"🧠 Agent requesting LTM Recall for: {query}"
@@ -1558,7 +1574,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     ltm_engine,
                                 )
 
-                                observation = (
+                                mem_obs = (
                                     ltm_engine.search_lifetime_memory(query)
                                 )
                             except Exception as e:
@@ -1566,15 +1582,29 @@ If the <Mission> is fully complete, call 'complete_task'.
                                     f"❌ LTM Recall tool crashed: {e}",
                                     extra={"ui_shown": True},
                                 )
-                                observation = (
+                                mem_obs = (
                                     f"Observation: LTM Recall error -> {e}"
                                 )
                         else:
-                            observation = "Observation: No valid memory target provided. Use 'recent_logs' or 'lifetime_recall'."
+                            mem_obs = "Observation: No valid memory target provided. Use 'recent_logs' or 'lifetime_recall'."
                         mem_duration = time.perf_counter() - t_mem_start
+                        mem_failed = _is_failure_prefix(str(mem_obs or ""))
+                        terminal_ui.show_tool_event(
+                            "memory_actions",
+                            mask_secrets_in_text(tool_details_map.get("memory_actions", "")),
+                            status="error" if mem_failed else "ok",
+                            step=step + 1,
+                            total_steps=max_steps,
+                            duration_s=mem_duration,
+                            error_detail=_extract_error_summary(mem_obs) if mem_failed else "",
+                        )
+                        per_tool_reported = True
 
-                    elif "ask_user" in executed_tools and silent:
-                        observation = (
+                    non_memory_tools = [t for t in executed_tools if t != "memory_actions"]
+                    other_obs = None
+
+                    if "ask_user" in non_memory_tools and silent:
+                        other_obs = (
                             "Observation: [SILENT/REMOTE MODE ACTIVE] Desktop input popup cannot be shown while running in background/remote mode. "
                             "Call 'complete_task' to ask the user your question directly."
                         )
@@ -1586,8 +1616,17 @@ If the <Mission> is fully complete, call 'complete_task'.
                             total_steps=max_steps,
                         )
                         per_tool_reported = True
-                    elif executed_tools:
+                    elif non_memory_tools:
                         from core.brain.executor import execute_tools_parallel, consume_confirmation_wait_time
+
+                        exec_payload = ai_response
+                        if "memory_actions" in executed_tools:
+                            exec_payload = {k: v for k, v in ai_response.items() if k != "memory_actions"}
+                            if isinstance(exec_payload.get("_ordered_tool_calls"), list):
+                                exec_payload["_ordered_tool_calls"] = [
+                                    (o_n, o_a) for o_n, o_a in exec_payload["_ordered_tool_calls"]
+                                    if o_n != "memory_actions"
+                                ]
 
                         def _on_tool_start(t_name):
                             if t_name == "ask_user":
@@ -1636,14 +1675,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 error_detail=_extract_error_summary(res_str) if failed else "",
                             )
 
-                        has_gui_tool = "gui_controller" in executed_tools
+                        has_gui_tool = "gui_controller" in non_memory_tools
                         if has_gui_tool:
                             from tools.SystemTools.GuiTools import (
                                 start_gui_abort_guard,
                                 stop_gui_abort_guard,
                                 sync_gui_aura_for_foreground,
                             )
-                            gui_val = ai_response.get("gui_controller")
+                            gui_val = exec_payload.get("gui_controller")
                             gui_scope = str(gui_val.get("scope") or "auto") if isinstance(gui_val, dict) else "auto"
                             if not silent:
                                 sync_gui_aura_for_foreground(
@@ -1656,8 +1695,8 @@ If the <Mission> is fully complete, call 'complete_task'.
                             start_gui_abort_guard()
                             gui_session_state["guard_started"] = True
                             try:
-                                observation = execute_tools_parallel(
-                                    ai_response,
+                                other_obs = execute_tools_parallel(
+                                    exec_payload,
                                     on_tool_start=_on_tool_start,
                                     on_tool_done=_on_tool_done,
                                 )
@@ -1665,13 +1704,25 @@ If the <Mission> is fully complete, call 'complete_task'.
                                 stop_gui_abort_guard()
                                 gui_session_state["guard_started"] = False
                         else:
-                            observation = execute_tools_parallel(
-                                ai_response,
+                            other_obs = execute_tools_parallel(
+                                exec_payload,
                                 on_tool_start=_on_tool_start,
                                 on_tool_done=_on_tool_done,
                             )
                         per_tool_reported = True
                         start_time += consume_confirmation_wait_time()
+
+                    if mem_obs is not None and other_obs is not None:
+                        if isinstance(other_obs, dict) and other_obs.get("type") == "image_payload":
+                            merged_obs = dict(other_obs)
+                            merged_obs["observation"] = f"[memory_actions Result]: {mem_obs}\n\n{other_obs.get('observation', '')}".strip()
+                            observation = merged_obs
+                        else:
+                            observation = f"[memory_actions Result]: {mem_obs}\n\n{other_obs}"
+                    elif mem_obs is not None:
+                        observation = mem_obs
+                    else:
+                        observation = other_obs
 
                     if observation:
                         if isinstance(observation, dict) and observation.get("type") == "image_payload":

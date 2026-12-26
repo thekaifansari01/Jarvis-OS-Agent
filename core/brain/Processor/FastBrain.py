@@ -69,6 +69,7 @@ _SCREEN_NEED_RE = re.compile(
     r"button|link|tab|tabs|window|windows|focus|switch\s+to|minimize|maximize|"
     r"search\s+box|search\s+bar|address\s+bar|input|checkbox|toggle|dropdown|menu|"
     r"dark\s+mode|light\s+mode|settings|dialog|cursor|mouse|unstar|star|subscribe|unsubscribe|"
+    r"save|copy|paste|undo|redo|cut|"
     r"type|likho|likh\s*do|enter\s+maar|dabao|daba\s*do|band\s+kar|is\s+par|ispe)\b",
     re.IGNORECASE,
 )
@@ -76,6 +77,7 @@ _SCREEN_NEED_RE = re.compile(
 _GUI_ACTION_VERB_RE = re.compile(
     r"\b(click|double\s*click|right\s*click|tap|press|hotkey|shortcut|scroll|drag|"
     r"focus|switch\s+to|minimize|maximize|toggle|type|likho|likh\s*do|enter\s+maar|"
+    r"save|copy|paste|undo|redo|cut|"
     r"dabao|daba\s*do|unstar|star|subscribe|unsubscribe|select|check|uncheck|"
     r"close\s+tab|new\s+tab|next\s+tab|previous\s+tab|refresh|reload|go\s+back)\b",
     re.IGNORECASE,
@@ -84,31 +86,53 @@ _GUI_ACTION_VERB_RE = re.compile(
 _CANVAS_STUDIO_RE = re.compile(
     r"\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|"
     r"pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|diff\s+card|svg|widget|step[_\s]?badge)\b|"
-    r"\b(timer|checklist|scoreboard|card|widget|diagram)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bana\s*do|update|restyle|done|tick|mark|hata|hta|remove|reset)\b",
+    r"\b(architecture)\b.{0,35}\b(banao|bnao|bana\s*do|bnado|bna\s*do|draw|diagram|screen|samjhao|explain)\b|"
+    r"\b(screen|draw|banao|bnao)\b.{0,40}\b(architecture|diagram|flowchart|widget|scoreboard|checklist)\b|"
+    r"\b(timer|checklist|scoreboard|card|widget|diagram)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bnao|bana\s*do|bnado|bna\s*do|update|restyle|done|tick|mark|hata|hta|remove|reset)\b",
     re.IGNORECASE,
 )
 
 _DRAW_INTENT_RE = re.compile(
-    r"\b(circle|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|focus\s*dot|"
-    r"annotate|draw\s+(?:a\s+|an\s+)?(?:circle|box|arrow|highlight|spotlight|label|line|ripple|laser)|"
+    r"\b(circle|rectangle|rect|square|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|focus\s*dot|"
+    r"annotate|draw\s+(?:again|dobara|dubara)|"
+    r"draw\s+(?:a\s+|an\s+)?(?:circle|rectangle|rect|square|box|arrow|highlight|spotlight|label|line|ripple|laser)|"
     r"show\s+me\s+where|kahan\s+hai\s+(?:wo\s+|ye\s+)?(?:button|icon|option|setting|settings|link|error|tab|menu)|"
     r"(?:button|icon|error|option|setting|settings)\s+dikhao|"
-    r"(?:circle|highlight|spotlight|point|arrow|laser|ripple)\s+(?:karo|kro|kar\s*do|kardo|kr\s*do|krdo|lagao|laga\s*do|lagado)|"
+    r"(?:circle|rectangle|rect|square|box|highlight|spotlight|point|arrow|laser|ripple)\s+(?:karo|kro|kar\s*do|kardo|kr\s*do|krdo|lagao|laga\s*do|lagado|banao|bnao)|"
     r"clear\s+(?:canvas|overlay|drawing|drawings)|(?:drawing|overlay|canvas)\s+(?:hatao|htao|hata\s*do|hta\s*do|clear|saaf))\b",
     re.IGNORECASE,
 )
 
 _HALLUCINATED_ACTION_RE = re.compile(
     r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|kar\s+raha|kar\s+rahi|maar\s+diy[ae]|de\s+diy[ae]|"
-    r"laga\s+diy[ae]|laga\s+di|hata\s+diy[ae]|hata\s+di|bana\s+diy[ae]|bana\s+di|"
+    r"laga\s+diy[ae]|laga\s+di|hata\s+diy[ae]|hata\s+di|bana\s+diy[ae]|bana\s+di|bna\s+diy[ae]|"
     r"khol\s+diy[ae]|khol\s+di|khol\s+raha|khol\s+rahi|band\s+kar\s+diy[ae]|band\s+kar\s+di|band\s+kar\s+raha|"
     r"chala\s+diy[ae]|chala\s+raha|set\s+kar\s+diy[ae]|set\s+kar\s+raha|badha\s+diy[ae]|badha\s+raha|"
     r"kam\s+kar\s+diy[ae]|kam\s+kar\s+raha|mute\s+kar\s+diy[ae]|mute\s+kar\s+raha|"
-    r"type\s+kar|click\s+kar|draw\s+kar|circle\s+kar|highlight\s+kar|circled|highlighted|pointed|drawn|spotlighted|"
+    r"agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|handoff\s+kar\s+rah[aei]|"
+    r"live\s+(?:screen\s+)?vision\s+(?:off|on|band|chalu)\s+kar\s+diy[ae]|"
+    r"save\s+(?:as\s+)?dialog\s+khol\s+rah[aei]|save\s+kar\s+(?:rah[aei]|diy[ae]|denge)|"
+    r"type\s+kar|click\s+kar|draw\s+kar|circle\s+kar|highlight\s+kar|mark\s+kar|circled|highlighted|pointed|drawn|spotlighted|"
     r"clicked|clicking|typed|typing|pressed|pressing|scrolled|scrolling|"
     r"launched|launching|opening|opened|closing|closed|muted|muting|unmuted|unmuting|"
     r"switched|switching|navigating|submitted|locked|locking|saved|captured|capturing|"
     r"playing|done\s+bhai|done\s+sir)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_FAKE_EXECUTION_RE = re.compile(
+    r"\b(agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|handoff\s+kar\s+rah[aei]|"
+    r"live\s+(?:screen\s+)?vision\s+(?:off|on|band|chalu)\s+kar\s+diy[ae]|"
+    r"save\s+(?:as\s+)?dialog\s+khol\s+rah[aei]|"
+    r"(?:notepad|chrome|brave|vscode|spotify|calculator|paint|cmd|terminal)\s+(?:khol|band\s+kar)\s+(?:rah[aei]|diy[ae])|"
+    r"(?:rectangle|circle|box|arrow|highlight|spotlight)\s+(?:draw|mark|laga|bana)\s+(?:kar\s+)?diy[ae]|"
+    r"draw\s+kar\s+diy[ae]|mark\s+kar\s+diy[ae]|click\s+kar\s+diy[ae]|type\s+kar\s+diy[ae])\b",
+    re.IGNORECASE,
+)
+
+_FAKE_ESCALATION_RE = re.compile(
+    r"\b(agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|"
+    r"handoff\s+kar\s+rah[aei]|fast\s+brain\s+ke\s+scope\s+se\s+bahar)\b",
     re.IGNORECASE,
 )
 
@@ -185,6 +209,7 @@ def _sanitize_fast_reply(text: str) -> str:
 
 _ACTION_INTENT_RE = re.compile(
     r"\b(open|launch|start|close|quit|exit|kholo|khol\s*do|khol\s*ke|khol\s*kar|band\s*k(?:a)?r(?:o|do)?|"
+    r"save|live\s+vision|screen\s+vision|"
     r"volume|awaaz|sound|mute|unmute|brightness|screenshot|lock\s*(?:pc|screen|laptop|computer)|"
     r"sleep\s*(?:pc|laptop|computer)|play|chalao|bajao|youtube|weather|mausam|temperature|"
     r"live\s+score|match\s+score|price|latest\s+news|breaking\s+news)\b",
@@ -376,8 +401,23 @@ def set_live_vision_mode(enabled: bool, ttl_seconds: Optional[float] = None) -> 
 
 
 def refresh_live_vision_ttl() -> None:
-    if is_live_vision_active():
-        set_live_vision_mode(True, ttl_seconds=LIVE_VISION_TTL_SECONDS)
+    global _LIVE_VISION_UNTIL, _LIVE_VISION_AURA_TIMER
+    if not LIVE_VISION_ENABLED:
+        return
+    ttl = float(LIVE_VISION_TTL_SECONDS)
+    with _STATE_LOCK:
+        if time.monotonic() >= _LIVE_VISION_UNTIL:
+            return
+        if _LIVE_VISION_AURA_TIMER is not None:
+            try:
+                _LIVE_VISION_AURA_TIMER.cancel()
+            except Exception:
+                pass
+        _LIVE_VISION_UNTIL = time.monotonic() + ttl
+        t = threading.Timer(ttl + 0.5, _expire_live_vision_aura)
+        t.daemon = True
+        t.start()
+        _LIVE_VISION_AURA_TIMER = t
 
 
 def make_result(response, **kwargs):
@@ -755,6 +795,7 @@ def _build_fast_brain_tools() -> list:
                             },
                         },
                         "system_action": {"type": "string", "description": "'lock', 'sleep', 'screenshot'"},
+                        "live_vision": {"type": "string", "description": "'on' or 'off' to enable or disable Live Screen Vision mode."},
                     },
                 },
             },
@@ -1198,6 +1239,7 @@ def _execute_system_controller_live(
     vol = args.get("volume") or {}
     bright = args.get("brightness") or {}
     sys_act = str(args.get("system_action") or "").strip().lower()
+    lv_act = str(args.get("live_vision") or "").strip().lower()
     is_final = bool(args.get("is_final", True))
 
     if isinstance(open_apps, list) and open_apps:
@@ -1223,6 +1265,7 @@ def _execute_system_controller_live(
     exec_payload = dict(args)
     exec_payload.pop("agent_reply", None)
     exec_payload.pop("is_final", None)
+    exec_payload.pop("live_vision", None)
 
     deferred_power_action = None
     if sys_act in ("lock", "sleep"):
@@ -1255,6 +1298,8 @@ def _execute_system_controller_live(
         sys_parts.append(f"brightness {bright.get('action', '')} {bright.get('value', '')}".strip())
     if sys_act:
         sys_parts.append(sys_act)
+    if lv_act in ("on", "off"):
+        sys_parts.append(f"live vision {lv_act}")
 
     detail_preview = " · ".join(sys_parts) or "executing"
     if not is_remote_silent:
@@ -1262,6 +1307,14 @@ def _execute_system_controller_live(
 
     t_exec = time.perf_counter()
     obs_parts = []
+
+    if lv_act in ("on", "off"):
+        lv_ok, lv_status = set_live_vision_mode(lv_act == "on")
+        if lv_ok:
+            metadata_tracker["system_events"].append(f"Live Vision {'ON' if lv_act == 'on' else 'OFF'}")
+            obs_parts.append(f"Live Vision turned {lv_act}.")
+        else:
+            obs_parts.append(f"Error: Live Vision unavailable ({lv_status}).")
 
     has_sync_payload = any(
         exec_payload.get(k)
@@ -1280,12 +1333,24 @@ def _execute_system_controller_live(
         timer.start()
         obs_parts.append(f"Scheduled PC {deferred_power_action} in 0.8s.")
 
+    pending_save_apps = []
+    if close_apps:
+        try:
+            from tools.OpenCloseApps.close_any import get_last_close_report
+            pending_save_apps = list(get_last_close_report().get("pending_save") or [])
+        except Exception:
+            pending_save_apps = []
+
     elapsed = time.perf_counter() - t_exec
     detail_str = " · ".join(sys_parts) or "executed"
     terminal_ui.show_tool_event("system_controller", detail_str, status="ok", duration_s=elapsed)
     logger.info(f"✅ system_controller live executed ({elapsed:.2f}s) | {detail_str}")
 
     agent_reply = str(args.get("agent_reply") or "").strip()
+    if pending_save_apps:
+        p_str = ", ".join(pending_save_apps)
+        obs_parts.append(f"Close requested for {p_str}, but it is still open waiting on an unsaved changes dialog.")
+        agent_reply = f"[calm] {p_str} mein unsaved changes hain — Save ya Don't Save dialog khul gaya hai, batao kya click karun?"
     observation = " | ".join(obs_parts) if obs_parts else f"Executed: {detail_str}"
     return (agent_reply if agent_reply else None), observation, is_final
 
@@ -1712,7 +1777,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             (not is_proactive_reveal)
             and (not is_visual_qa)
             and (not is_canvas_studio)
-            and (_needs_screen_context(combined_query) or routed_gui or is_draw_intent)
+            and (_needs_screen_context(combined_query) or has_explicit_gui_action or routed_gui or is_draw_intent)
         )
         is_draw_only_snapshot = (
             is_draw_intent
@@ -1865,18 +1930,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.extend(recent_messages)
         messages.append({"role": "user", "content": first_user_content})
 
-        if is_proactive_reveal:
-            tools = None
-        elif use_vision_pool:
-            tools = [_build_fast_draw_tool()] if is_draw_intent else None
-        else:
-            tools = _build_fast_brain_tools()
+        tools = None if is_proactive_reveal else _build_fast_brain_tools()
         is_action_likely = (
             (not is_proactive_reveal)
-            and (
-                (not use_vision_pool and (is_gui_likely or has_action_intent or is_draw_intent or is_canvas_studio))
-                or (use_vision_pool and is_draw_intent)
-            )
+            and (is_gui_likely or has_action_intent or is_draw_intent or is_canvas_studio or has_explicit_gui_action)
         )
         allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
 
@@ -1942,19 +1999,45 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             if not has_tool_calls:
                 stripped_reply = final_text.strip()
+                claimed_fake_escalation = bool(stripped_reply) and (_FAKE_ESCALATION_RE.search(stripped_reply) is not None)
+                explicit_fake_exec = bool(stripped_reply) and (_EXPLICIT_FAKE_EXECUTION_RE.search(stripped_reply) is not None)
                 looks_like_fake_or_stall = bool(stripped_reply) and (
                     _HALLUCINATED_ACTION_RE.search(stripped_reply) is not None
                     or _STALLING_ACTION_RE.search(stripped_reply) is not None
                     or _has_degenerate_output(stripped_reply)
                 )
                 is_stalling_after_error = last_tool_failed and looks_like_fake_or_stall
-                is_unexecuted_hallucination = is_action_likely and (not succeeded_any_tool) and looks_like_fake_or_stall
+                is_unexecuted_hallucination = (
+                    (tools is not None)
+                    and (not succeeded_any_tool)
+                    and (
+                        explicit_fake_exec
+                        or (is_action_likely and looks_like_fake_or_stall)
+                    )
+                )
+
+                if claimed_fake_escalation and not succeeded_any_tool:
+                    logger.info("🔀 Fast Brain claimed escalation in plain text — auto-invoking Agentic Brain handoff.")
+                    if guard_started:
+                        from tools.SystemTools.GuiTools import stop_fast_gui_guard
+                        stop_fast_gui_guard()
+                        guard_started = False
+                    return _handle_escalate_to_agentic(
+                        json.dumps({
+                            "agent_reply": _sanitize_fast_reply(stripped_reply) or "[focused] Agentic Brain ko handoff kar raha hoon...",
+                            "reason": "Auto-escalated from plain-text escalation claim",
+                        }),
+                        raw_command,
+                        memory_instance,
+                        handoff_steps=handoff_steps,
+                        from_gui=(is_gui_likely or any(s.startswith("gui(") for s in handoff_steps)),
+                    )
 
                 if (is_stalling_after_error or is_unexecuted_hallucination) and recovery_retries < 2 and step_idx < max_reflex_steps:
                     recovery_retries += 1
                     force_tool_next = True
                     ordered_cur = _get_ordered_providers()
-                    should_cooldown = (len(ordered_cur) > 1) and ((not last_tool_failed) or recovery_retries >= 2)
+                    should_cooldown = (not use_vision_pool) and (len(ordered_cur) > 1) and ((not last_tool_failed) or recovery_retries >= 2)
                     if should_cooldown:
                         _mark_provider_cooldown(ordered_cur[0][1], ordered_cur[0][2], _PROVIDER_COOLDOWN_SECONDS)
                         logger.warning(
@@ -1977,15 +2060,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         )
                     elif is_gui_likely:
                         correction_prompt = (
-                            "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui or system_controller. "
-                            "NOTHING was executed! You MUST invoke gui (call focus_window first if the target app is in [OPEN_WINDOWS]) "
-                            "or system_controller now, OR call escalate_to_agentic, OR honestly tell the user the target is not visible."
+                            "[SYSTEM CORRECTION] You replied as if the UI action was done WITHOUT calling gui, screen_draw, or system_controller. "
+                            "NOTHING was executed! You MUST invoke gui (call focus_window first if the target app is in [OPEN_WINDOWS]), "
+                            "screen_draw, or system_controller now, OR call escalate_to_agentic, OR honestly tell the user the target is not visible."
                         )
                     else:
                         correction_prompt = (
                             "[SYSTEM CORRECTION] You replied WITHOUT calling any tool! "
                             "NOTHING was executed on the system. Do NOT emit [ACTIVE_SCREEN] or fake status text. "
-                            "Invoke 'system_controller', 'quick_web_search', 'gui', or 'escalate_to_agentic' RIGHT NOW."
+                            "Invoke 'screen_draw', 'system_controller', 'quick_web_search', 'gui', or 'escalate_to_agentic' RIGHT NOW."
                         )
                     messages.append({"role": "user", "content": correction_prompt})
                     continue

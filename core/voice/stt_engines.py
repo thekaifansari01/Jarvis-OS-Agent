@@ -68,6 +68,8 @@ _CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
 _LEAD_PUNCT_RE = re.compile(r"^[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
 _TRAIL_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+$")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_INDIC_SCRIPT_RE = re.compile(r"[\u0900-\u0D7F]")
+_NON_DEVA_INDIC_RE = re.compile(r"[\u0980-\u0D7F]")
 _WIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.+#-]{1,22}")
 
 _WINDOW_STOPWORDS = frozenset({
@@ -871,6 +873,64 @@ class HinglishNormalizer:
         (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+of\b", re.IGNORECASE), r"\1 off"),
     )
 
+    _INDIC_ROMAN_ALIASES = {
+        "laiv": "live",
+        "laaiv": "live",
+        "vijan": "vision",
+        "vizan": "vision",
+        "veejan": "vision",
+        "aaph": "off",
+        "aaf": "off",
+        "oph": "off",
+        "of": "off",
+        "aan": "on",
+        "notpyad": "notepad",
+        "notpaid": "notepad",
+        "notped": "notepad",
+        "dro": "draw",
+        "dra": "draw",
+        "draa": "draw",
+        "rektangal": "rectangle",
+        "rektaangal": "rectangle",
+        "rektangil": "rectangle",
+        "rektengal": "rectangle",
+        "serch": "search",
+        "sarch": "search",
+        "baar": "bar",
+        "sarkal": "circle",
+        "sarkil": "circle",
+        "airo": "arrow",
+        "ero": "arrow",
+        "hailait": "highlight",
+        "haailait": "highlight",
+        "spotlait": "spotlight",
+        "skrin": "screen",
+        "skreen": "screen",
+        "klos": "close",
+        "kloz": "close",
+        "batan": "button",
+        "batn": "button",
+        "brev": "brave",
+        "krom": "chrome",
+        "dayagram": "diagram",
+        "daigram": "diagram",
+        "flochart": "flowchart",
+        "ejent": "agent",
+        "ejentik": "agentic",
+        "seiv": "save",
+        "sev": "save",
+        "desktap": "desktop",
+        "taimar": "timer",
+        "cheklist": "checklist",
+        "skorbord": "scoreboard",
+        "vidget": "widget",
+        "vijet": "widget",
+        "ovarlei": "overlay",
+        "ovarle": "overlay",
+        "kliyar": "clear",
+        "klier": "clear",
+    }
+
     DIRECT_PHONETIC_ALIASES = {
         "kaf": "kaif",
         "caf": "kaif",
@@ -951,9 +1011,37 @@ class HinglishNormalizer:
             prev_row = curr_row
         return prev_row[-1]
 
+    @staticmethod
+    def _normalize_indic_to_devanagari(text: str) -> str:
+        if not text or not _NON_DEVA_INDIC_RE.search(text):
+            return text
+        out = []
+        for ch in text:
+            cp = ord(ch)
+            if 0x0980 <= cp <= 0x0D7F:
+                base = (cp // 0x80) * 0x80
+                off = cp - base
+                if cp == 0x0A70:
+                    out.append("\u0902")
+                elif cp == 0x0A71:
+                    continue
+                elif (0x01 <= off <= 0x4D) or (0x66 <= off <= 0x6F):
+                    out.append(chr(0x0900 + off))
+                elif off in (0x55, 0x56, 0x57):
+                    continue
+                else:
+                    out.append(ch)
+            else:
+                out.append(ch)
+        return "".join(out)
+
     @classmethod
     def transliterate_devanagari_word(cls, word: str) -> str:
-        if not word or not _DEVANAGARI_RE.search(word):
+        if not word or not _INDIC_SCRIPT_RE.search(word):
+            return word
+        if _NON_DEVA_INDIC_RE.search(word):
+            word = cls._normalize_indic_to_devanagari(word)
+        if not _DEVANAGARI_RE.search(word):
             return word
         if word in cls.DEVANAGARI_TECH_MAP:
             return cls.DEVANAGARI_TECH_MAP[word]
@@ -1103,8 +1191,13 @@ class HinglishNormalizer:
                 repaired.append(f"{prefix}{cls.DEVANAGARI_TECH_MAP[low]}{clean_suffix}")
                 continue
 
-            if transliterate_devanagari and _DEVANAGARI_RE.search(core):
+            if transliterate_devanagari and _INDIC_SCRIPT_RE.search(core):
                 romanized = cls.transliterate_devanagari_word(core)
+                rom_low = romanized.lower()
+                if rom_low in cls._INDIC_ROMAN_ALIASES:
+                    romanized = cls._INDIC_ROMAN_ALIASES[rom_low]
+                elif rom_low in cls.DIRECT_PHONETIC_ALIASES:
+                    romanized = cls.DIRECT_PHONETIC_ALIASES[rom_low]
                 repaired.append(f"{prefix}{romanized}{clean_suffix}")
                 continue
 
@@ -1346,6 +1439,7 @@ class DeepgramNova3Streamer:
         "Jarvis",
         "Kaif Ansari",
         "Live Vision",
+        "Agentic",
         "WhatsApp",
         "Telegram",
         "GitHub",
@@ -1355,11 +1449,14 @@ class DeepgramNova3Streamer:
         "Brave",
         "Notepad",
         "Termux",
+        "rectangle",
+        "highlight",
+        "diagram",
+        "scoreboard",
+        "checklist",
+        "timer",
         "kholo",
         "band karo",
-        "badhao",
-        "kam karo",
-        "ruko",
         "samjhao",
     )
 

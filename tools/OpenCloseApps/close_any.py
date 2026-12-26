@@ -3,6 +3,7 @@ from ctypes import wintypes
 import os
 import platform
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -165,6 +166,8 @@ _JARVIS_CHILD_MARKERS = (
     "unifiedportal",
     "mcp_servers",
 )
+
+_LAST_CLOSE_STATE = threading.local()
 
 _user32 = None
 _WNDENUMPROC = None
@@ -437,11 +440,11 @@ def _close_by_processes(
     name_lower: str,
     target_exes: List[str],
     protected_pids: Set[int],
-) -> Optional[bool]:
+) -> Optional[str]:
     safe_exes = {e for e in target_exes if e not in _CRITICAL_PROCESSES}
     if not safe_exes:
         logger.warning(f"Refusing to terminate protected system process: '{raw}'")
-        return False
+        return "blocked"
 
     running = _find_running_processes(safe_exes, protected_pids)
     running_pids = {p.pid for p in running}
@@ -462,7 +465,7 @@ def _close_by_processes(
     if sent_windows > 0:
         running = _wait_processes_exit(running, timeout=1.8)
         if not running:
-            return True
+            return "closed"
         is_editor = any(
             (p.name() or "").lower() in _GRACEFUL_EDITOR_PROCESSES
             for p in running
@@ -470,7 +473,7 @@ def _close_by_processes(
         )
         if is_editor and _any_window_still_visible(matched_hwnds):
             logger.info(f"Graceful close requested for '{raw}' (waiting on unsaved prompt).")
-            return True
+            return "pending_save"
 
     if running:
         for p in running:
@@ -486,16 +489,31 @@ def _close_by_processes(
                 continue
         if alive:
             psutil.wait_procs(alive, timeout=1.0)
-        return True
+        return "closed"
 
-    return sent_windows > 0
+    return "closed" if sent_windows > 0 else None
 
 
-def close_any_app(apps_to_close) -> List[str]:
+def get_last_close_report() -> Dict[str, List[str]]:
+    rep = getattr(_LAST_CLOSE_STATE, "report", None)
+    if isinstance(rep, dict):
+        return {
+            "closed": list(rep.get("closed") or []),
+            "pending_save": list(rep.get("pending_save") or []),
+            "not_running": list(rep.get("not_running") or []),
+        }
+    return {"closed": [], "pending_save": [], "not_running": []}
+
+
+def close_any_app_detailed(apps_to_close) -> Dict[str, List[str]]:
     closed: List[str] = []
+    pending_save: List[str] = []
+    not_running: List[str] = []
 
     if not apps_to_close:
-        return closed
+        report = {"closed": closed, "pending_save": pending_save, "not_running": not_running}
+        _LAST_CLOSE_STATE.report = report
+        return report
 
     if isinstance(apps_to_close, str):
         apps_to_close = [apps_to_close]
@@ -515,6 +533,7 @@ def close_any_app(apps_to_close) -> List[str]:
                 closed.append(raw)
             else:
                 logger.warning(f"No open File Explorer windows found for '{raw}'.")
+                not_running.append(raw)
             continue
 
         file_terms = _extract_file_target_terms(raw)
@@ -524,16 +543,20 @@ def close_any_app(apps_to_close) -> List[str]:
                 closed.append(raw)
             else:
                 logger.warning(f"No open window found matching file '{raw}'.")
+                not_running.append(raw)
             continue
 
         target_exes = _resolve_target_exes(raw)
         if target_exes:
             proc_res = _close_by_processes(raw, name_lower, target_exes, protected_pids)
-            if proc_res is True:
+            if proc_res == "closed":
                 logger.info(f"Successfully closed: {raw}")
                 closed.append(raw)
                 continue
-            if proc_res is False:
+            if proc_res == "pending_save":
+                pending_save.append(raw)
+                continue
+            if proc_res == "blocked":
                 continue
 
         if _close_windows_by_terms([name_lower], protected_pids):
@@ -551,14 +574,23 @@ def close_any_app(apps_to_close) -> List[str]:
                 error_msg = str(e).lower()
                 if "not running" in error_msg:
                     logger.warning(f"'{raw}' is not currently running.")
+                    not_running.append(raw)
                 elif "not found" in error_msg:
                     logger.warning(f"Could not find any running app matching '{raw}'.")
+                    not_running.append(raw)
                 else:
                     logger.error(f"Unexpected error while closing '{raw}': {e}")
         else:
             logger.warning(f"'{raw}' is not currently running.")
+            not_running.append(raw)
 
-    return closed
+    report = {"closed": closed, "pending_save": pending_save, "not_running": not_running}
+    _LAST_CLOSE_STATE.report = report
+    return report
+
+
+def close_any_app(apps_to_close) -> List[str]:
+    return close_any_app_detailed(apps_to_close)["closed"]
 
 
 if __name__ == "__main__":

@@ -82,11 +82,11 @@ def infer_domains_from_command(command: str) -> List[str]:
         )
         or (
             re.search(
-                r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|svg|widget|card|arrow|ripple|laser|tutorial)\b",
+                r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|architecture|svg|widget|card|arrow|ripple|laser|tutorial)\b",
                 cmd,
             )
             and re.search(
-                r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|corner|center|on\s+screen|screen\s+p(?:ar|e))\b",
+                r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|corner|center|on\s+screen|screen\s+p(?:ar|e)|banao|bnao|bana\s*do|bnado)\b",
                 cmd,
             )
         )

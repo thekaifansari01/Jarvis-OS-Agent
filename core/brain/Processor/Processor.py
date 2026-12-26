@@ -140,10 +140,11 @@ class GenericSemanticRouter:
             "1. 'route': Either 'FAST' or 'AGENTIC'.\n"
             "2. 'english_query': A concise 4-10 word pure English translation of the user's core intent (strip Hinglish/fillers).\n"
             "3. 'domains': An array of 1 or 2 matching domain modules from: "
-            "['coding', 'ui_design', 'gui_automation', 'communication', 'scheduling', 'lifestyle', 'research_memory', 'system_mobile', 'creator_identity', 'general_none'].\n"
+            "['coding', 'ui_design', 'gui_automation', 'screen_canvas', 'communication', 'scheduling', 'lifestyle', 'research_memory', 'system_mobile', 'creator_identity', 'general_none'].\n"
             "   - 'coding': Writing/debugging code, scripts, backend, APIs, Python, Rust, PHP, JS, C++, SQL.\n"
             "   - 'ui_design': Web pages, dashboards, HTML/CSS/Tailwind/React, frontend layouts.\n"
             "   - 'gui_automation': Visually operating desktop apps, browser UI, Windows Settings, installers, clicking buttons, typing in UI fields, downloading/installing via UI, or managing open windows.\n"
+            "   - 'screen_canvas': Drawing flowcharts/architecture diagrams, custom SVG art/graphs, floating code/diff cards, live widgets (scoreboard, checklist, timer, progress, metric, sparkline), multi-step visual tutorials, or restyling/updating canvas items.\n"
             "   - 'communication': Drafting/sending/reading emails, WhatsApp, or Telegram messages.\n"
             "   - 'scheduling': Study plans, timetables, routines, productivity schedules, or Google Calendar events.\n"
             "   - 'lifestyle': Workout, diet, health, or daily habit advice.\n"
@@ -180,9 +181,12 @@ class GenericSemanticRouter:
             "User: 'Mera 7 din ka study plan banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"create a 7 day study schedule plan\", \"domains\": [\"scheduling\"]}\n"
             "User: 'Jarvis, Kaif ko email bhej do ki main late aaunga' -> {\"route\": \"AGENTIC\", \"english_query\": \"send email to Kaif about being late\", \"domains\": [\"communication\"]}\n"
             "User: 'Mere liye ek portfolio dashboard banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"build a portfolio web dashboard\", \"domains\": [\"ui_design\", \"coding\"]}\n"
+            "User: 'Meri screen par quantum computer ka architecture diagram banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"draw quantum computer architecture diagram on screen\", \"domains\": [\"screen_canvas\"]}\n"
             "User: 'Mere father ka naam kya hai?' -> {\"route\": \"AGENTIC\", \"english_query\": \"what is my father name\", \"domains\": [\"research_memory\"]}\n\n"
-            "### AUTH-AWARE ROUTING\n"
-            "If the user command requires a tool that depends on OAuth or API keys (email, calendar, telegram, whatsapp, Tavily-based search, image generation), STILL route to AGENTIC regardless of whether the service is currently connected. The Agentic Brain will surface any missing-auth message directly to the user."
+            "### EXPLICIT AGENTIC & AUTH-AWARE ROUTING\n"
+            "If the user explicitly addresses 'agentic' or asks the agent to draw a diagram/architecture/widget or run a deep task, ALWAYS route to AGENTIC.\n"
+            "If the user command requires a tool that depends on OAuth or API keys (email, calendar, telegram, whatsapp, Tavily-based search, image generation), STILL route to AGENTIC regardless of whether the service is currently connected. The Agentic Brain will surface any missing-auth message directly to the user.\n"
+            "Return ONLY a raw single-line JSON object with keys 'route', 'english_query', and 'domains'. No markdown fences, no commentary."
         )
 
         try:
@@ -195,24 +199,43 @@ class GenericSemanticRouter:
 
         user_content = f"[RECENT CONVERSATION HISTORY]\n{trimmed_history}\n\n[USER COMMAND]\n\"{command}\""
 
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-                {"role": "assistant", "content": "{\"route\": "}
-            ],
-            "temperature": 0.0,
-            "max_tokens": 600
-        }
+        def _post_router_call(session_obj, endpoint_url, model_name):
+            req_body = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 512,
+            }
+            model_l = str(model_name or "").lower()
+            ep_l = str(endpoint_url or "").lower()
+            used_extra = False
+            if any(tag in model_l for tag in ("deepseek", "qwen3", "qwen-3", "qwen4", "qwen-4", "gemma-4", "gemma4")):
+                req_body["chat_template_kwargs"] = {"enable_thinking": False}
+                used_extra = True
+            elif "api.groq.com" in ep_l and "qwen" in model_l:
+                req_body["reasoning_effort"] = "none"
+                used_extra = True
+            resp = session_obj.post(
+                f"{str(endpoint_url).rstrip('/')}/chat/completions",
+                json=req_body,
+                timeout=self.timeout,
+            )
+            if resp.status_code == 400 and used_extra:
+                req_body.pop("chat_template_kwargs", None)
+                req_body.pop("reasoning_effort", None)
+                resp = session_obj.post(
+                    f"{str(endpoint_url).rstrip('/')}/chat/completions",
+                    json=req_body,
+                    timeout=self.timeout,
+                )
+            return resp
 
         try:
             start_ts = time.perf_counter()
-            response = self.session.post(
-                f"{self.base_url}/chat/completions",
-                json=payload,
-                timeout=self.timeout
-            )
+            response = _post_router_call(self.session, self.base_url, self.model)
             latency_ms = (time.perf_counter() - start_ts) * 1000
 
             if response.status_code == 200:
@@ -247,23 +270,8 @@ class GenericSemanticRouter:
                         "Content-Type": "application/json"
                     })
 
-                    fallback_payload = {
-                        "model": FAST_BRAIN_MODEL,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_content},
-                            {"role": "assistant", "content": "{\"route\": "}
-                        ],
-                        "temperature": 0.0,
-                        "max_tokens": 600
-                    }
-
                     start_ts_fb = time.perf_counter()
-                    response_fb = fallback_session.post(
-                        f"{FAST_BRAIN_ENDPOINT}/chat/completions",
-                        json=fallback_payload,
-                        timeout=self.timeout
-                    )
+                    response_fb = _post_router_call(fallback_session, FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL)
                     latency_ms_fb = (time.perf_counter() - start_ts_fb) * 1000
 
                     if response_fb.status_code == 200:
@@ -370,11 +378,20 @@ _TIER1_AGENTIC_PATTERNS = [
     r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b',
     r'\bhttps?://\S+\b.{0,30}\b(read|summarize|scrape|explain|padho)\b',
     r'\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|svg|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|diff\s+card|step\s*\d+\s*badge)\b',
-    r'\b(timer)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bana\s*do|start|set|reset|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b',
-    r'\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen).{0,35}\b(diagram|flowchart|widget|timer|scoreboard|checklist|card|graph|chart|sketch|tutorial|step\s+by\s+step)\b',
+    r'\b(architecture)\b.{0,35}\b(banao|bnao|bana\s*do|bnado|bna\s*do|draw|diagram|screen|samjhao|explain)\b',
+    r'\b(diagram|flowchart|widget|card|graph|chart|wireframe|sketch)\b.{0,45}\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen|banao|bnao|bana\s*do|bnado|bna\s*do|draw)\b',
+    r'\b(timer)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bnao|bana\s*do|bnado|start|set|reset|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b',
+    r'\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen).{0,45}\b(architecture|diagram|flowchart|widget|timer|scoreboard|checklist|card|graph|chart|sketch|tutorial|step\s+by\s+step)\b',
     r'\b(restyle|update|change\s+color|move|rename|reset|tick|done\s+mark|mark\s+done|hata|hta|remove).{0,30}\b(card|widget|scoreboard|checklist|timer|diagram|canvas|overlay)\b',
     r'\b(card|widget|scoreboard|checklist|timer|diagram)\b.{0,35}\b(done\s+mark|mark\s+done|tick|update|restyle|color|hata|hta|remove|reset)\b',
 ]
+
+_TIER1_EXPLICIT_AGENTIC_RE = re.compile(
+    r'\bagentic\b|'
+    r'\bagent\s+(?:bhai|bro|sir|se|ko)\b.{0,45}\b(banao|bnao|bana\s*do|bnado|draw|diagram|architecture|flowchart|code|fix|build|create|write|search|check|find|samjhao|explain)\b|'
+    r'\b(banao|bnao|bana\s*do|bnado|draw|diagram|architecture|flowchart|code|fix|build|create|write|samjhao|explain)\b.{0,50}\bagent\b',
+    re.IGNORECASE,
+)
 
 _TIER1_FAST_PATTERNS = [
     r'\b(volume|awaaz|sound|brightness|screenshot|lock\s*(?:pc|screen|computer)|sleep\s*(?:pc|computer)|mute|unmute)\b',
@@ -393,9 +410,10 @@ _TIER1_FAST_GUI_PATTERNS = [
     r'\b(focus\s+window|switch\s+(?:window|to)|list\s+windows|minimize|maximize|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|reopen\s+tab|refresh\s+page|reload\s+page)\b',
     r'\b(search\s+box|address\s+bar|input\s+box|button|checkbox|toggle|dropdown|dark\s+mode|light\s+mode)\b',
     r'\b(type|likho|likh\s*do)\b.{0,45}\b(enter|search|box|bar|field|mein|me|par|pe)\b',
-    r'\b(circle|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|show\s+me\s+where)\b.{0,45}\b(button|icon|link|box|bar|error|bug|line|here|there|screen|tab|menu|option|setting|settings|kahan|yahan|wahan|ispe|uspe)\b',
+    r'\bsave\s+(?:it|this|that)\b',
+    r'\b(circle|rectangle|rect|square|box|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|show\s+me\s+where)\b.{0,45}\b(button|icon|link|box|bar|error|bug|line|here|there|screen|tab|menu|option|setting|settings|heading|title|kahan|yahan|wahan|ispe|uspe)\b',
     r'\b(kahan\s+hai|where\s+is)\b.{0,35}\b(button|icon|option|setting|settings|search|tab|menu|link|error)\b',
-    r'\b(circle|highlight|spotlight|point|arrow|laser|ripple)\s+(?:karo|kro|kar\s*do|kardo|kr\s*do|krdo|lagao|laga\s*do|lagado|it|that|this)\b',
+    r'\b(draw\s+(?:again|dobara|dubara)|(?:draw|circle|rectangle|rect|square|box|highlight|spotlight|point|arrow|laser|ripple)\s+(?:a\s+|an\s+)?(?:circle|rectangle|rect|square|box|arrow|highlight|spotlight|ripple|laser|karo|kro|kar\s*do|kardo|kr\s*do|krdo|lagao|laga\s*do|lagado|banao|bnao|it|that|this))\b',
 ]
 
 
@@ -410,6 +428,9 @@ def _classify_local_route_confident(command: str) -> Optional[str]:
             return "AGENTIC"
     except Exception:
         pass
+
+    if _TIER1_EXPLICIT_AGENTIC_RE.search(cmd_lower):
+        return "AGENTIC"
 
     for pattern in _TIER1_SENSITIVE_PATTERNS:
         if re.search(pattern, cmd_lower):
@@ -430,9 +451,6 @@ def _classify_local_route_confident(command: str) -> Optional[str]:
             return None
 
     if is_live_vision_query(cmd_lower) and not has_chain and len(cmd_lower) <= 180:
-        return "FAST"
-
-    if is_live_vision_active() and not has_chain and len(cmd_lower) <= 180:
         return "FAST"
 
     if FAST_GUI_ENABLED and len(cmd_lower) <= 130:
@@ -585,8 +603,23 @@ def _try_reflex_open_close_apps(
             show_popup=False,
         )
 
-    from tools.OpenCloseApps.close_any import close_any_app
-    closed = close_any_app(apps)
+    from tools.OpenCloseApps.close_any import close_any_app_detailed
+    close_rep = close_any_app_detailed(apps)
+    closed = close_rep.get("closed") or []
+    pending_save = close_rep.get("pending_save") or []
+    if pending_save:
+        p_str = ", ".join(pending_save)
+        closed_part = f" {', '.join(closed)} band kar diya, lekin" if closed else ""
+        reply = f"[calm]{closed_part} {p_str} mein unsaved changes hain — screen pe Save / Don't Save dialog khul gaya hai."
+        return _finalize_reflex_response(
+            reply,
+            start_ts,
+            "system_controller",
+            f"close {p_str} (unsaved prompt)",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": list(closed), "files_touched": [], "system_events": [f"Unsaved Prompt: {p_str}"]},
+            show_popup=False,
+        )
     if closed:
         names_str = ", ".join(closed)
         reply = f"[calm] {names_str} band kar diya." if len(closed) == 1 else f"[calm] {names_str} band kar diye."
@@ -615,14 +648,14 @@ def _try_reflex_open_close_apps(
 _LV_TARGET = r"(?:live\s+vision(?:\s+mode)?|screen\s+vision(?:\s+mode)?|live\s+screen(?:\s+mode)?|live\s+mode|screen\s+(?:co-?pilot|mode)|vision\s+mode|लाइव\s+वि[जज़]न(?:\s+मोड)?|लाइव\s+मोड)"
 
 _LIVE_VISION_ON_RE = re.compile(
-    rf"^(?:(?:turn\s+on|switch\s+on|start|enable|activate|on|own|one|chalu\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
-    rf"{_LV_TARGET}\s+(?:on|own|one|start|chalu|enable|activate|shuru|ओन|ऑन|चालू|शुरू)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
+    rf"^(?:(?:turn\s+on|switch\s+on|start|enable|activate|on|own|one|chalu\s+(?:kar(?:o|\s*do)?|kardo|kro|kr\s*do|krdo))\s+{_LV_TARGET}|"
+    rf"{_LV_TARGET}\s+(?:on|own|one|start|chalu|enable|activate|shuru|ओन|ऑन|चालू|शुरू)(?:\s*(?:kar(?:o|\s*do)?|kardo|kro|kr\s*do|krdo|करो|कर\s*दो))?)$",
     re.IGNORECASE,
 )
 
 _LIVE_VISION_OFF_RE = re.compile(
-    rf"^(?:(?:turn\s+off|switch\s+off|stop|disable|deactivate|close|off|of|band\s+kar(?:o|do)?)\s+{_LV_TARGET}|"
-    rf"{_LV_TARGET}\s+(?:off|of|stop|band|disable|deactivate|close|ऑफ|ऑफ़|बंद)(?:\s*(?:kar(?:o|do)?|kardo|करो|कर\s*दो))?)$",
+    rf"^(?:(?:turn\s+off|switch\s+off|stop|disable|deactivate|close|off|of|band\s+(?:kar(?:o|\s*do)?|kardo|kro|kr\s*do|krdo))\s+{_LV_TARGET}|"
+    rf"{_LV_TARGET}\s+(?:off|of|stop|band|disable|deactivate|close|ऑफ|ऑफ़|बंद)(?:\s*(?:kar(?:o|\s*do)?|kardo|kro|kr\s*do|krdo|करो|कर\s*दो))?)$",
     re.IGNORECASE,
 )
 
@@ -677,7 +710,7 @@ def _execute_live_vision_toggle(
         reason_reply = (
             "[calm] Bhai, LIVE_VISION_ENABLED .env mein off hai."
             if status_code == "disabled"
-            else "[sad] Bhai, screen vision ke liye .env mein GROQ_API_KEY, GEMINI_API_KEY, ya VISION_API_KEY add karo."
+            else f"[sad] Bhai, tera configured Fast Brain model ({FAST_BRAIN_MODEL}) vision support nahi karta. Live Vision ke liye .env mein vision-capable FAST_BRAIN_MODEL set karo."
         )
         return _finalize_reflex_response(
             reason_reply,
