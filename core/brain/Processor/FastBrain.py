@@ -27,12 +27,6 @@ from core.brain.config import (
     FAST_PREWARM_ENABLED,
     LIVE_VISION_ENABLED,
     LIVE_VISION_TTL_SECONDS,
-    VISION_API_KEY,
-    VISION_ENDPOINT,
-    VISION_MODEL,
-    GROQ_VISION_MODEL,
-    GEMINI_VISION_MODEL,
-    GEMINI_API_KEY,
     PRIMARY_API_KEY,
     PRIMARY_BASE_URL,
     PRIMARY_MODEL,
@@ -55,6 +49,10 @@ _PROVIDER_COOLDOWN_UNTIL: Dict[Tuple[str, str], float] = {}
 _PROVIDER_COOLDOWN_SECONDS = 60.0
 _LIVE_VISION_UNTIL = 0.0
 _LIVE_VISION_AURA_TIMER = None
+
+
+class _FastVisionUnsupportedError(RuntimeError):
+    pass
 
 FAST_SEARCH_SUMMARY_PROMPT = (
     "You are Jarvis, an ultra-fast, sharp, witty AI assistant built by Kaif Ansari (Mindly). "
@@ -274,56 +272,7 @@ def _build_provider_pool() -> List[Tuple[Any, str, str, str]]:
     return pool
 
 
-def _resolve_groq_vision_key() -> str:
-    env_key = (os.getenv("GROQ_API_KEY") or "").strip()
-    if env_key:
-        return env_key
-    if FAST_BRAIN_API_KEY and "api.groq.com" in str(FAST_BRAIN_ENDPOINT or "").lower():
-        return str(FAST_BRAIN_API_KEY).strip()
-    return ""
-
-
-def _build_vision_provider_pool(base_pool: List[Tuple[Any, str, str, str]]) -> List[Tuple[Any, str, str, str]]:
-    pool: List[Tuple[Any, str, str, str]] = []
-    seen = set()
-
-    groq_key = _resolve_groq_vision_key()
-    candidates = [
-        ("vision_custom", VISION_API_KEY, VISION_ENDPOINT, VISION_MODEL, 22.0),
-        ("groq_vision", groq_key, "https://api.groq.com/openai/v1", GROQ_VISION_MODEL, 22.0),
-        ("gemini_vision", GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/openai", GEMINI_VISION_MODEL, 22.0),
-    ]
-
-    for label, api_key, base_url, model, timeout_s in candidates:
-        if not api_key or not base_url or not model:
-            continue
-        norm_url = str(base_url).rstrip("/")
-        key = (norm_url.lower(), str(model).strip().lower())
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            client = openai.OpenAI(
-                api_key=api_key,
-                base_url=norm_url,
-                timeout=timeout_s,
-                max_retries=0,
-            )
-            pool.append((client, norm_url, str(model).strip(), label))
-        except Exception as e:
-            logger.warning(f"Failed initializing Vision provider '{label}': {e}")
-
-    for spec in base_pool:
-        key = (str(spec[1]).rstrip("/").lower(), str(spec[2]).strip().lower())
-        if key not in seen:
-            seen.add(key)
-            pool.append(spec)
-
-    return pool
-
-
 _PROVIDER_POOL = _build_provider_pool()
-_VISION_PROVIDER_POOL = _build_vision_provider_pool(_PROVIDER_POOL)
 fast_client = _PROVIDER_POOL[0][0] if _PROVIDER_POOL else None
 
 
@@ -341,23 +290,16 @@ def _wants_previous_vision_frame(command: str) -> bool:
 
 
 def _get_ordered_vision_providers() -> List[Tuple[Any, str, str, str]]:
-    if not _VISION_PROVIDER_POOL:
+    if not _PROVIDER_POOL:
         return []
-    now = time.monotonic()
-    healthy = []
-    cooling = []
+    fast_specs = [spec for spec in _PROVIDER_POOL if spec[3] == "fast"]
+    if not fast_specs:
+        return []
     with _STATE_LOCK:
-        for spec in _VISION_PROVIDER_POOL:
-            key = _provider_key(spec[1], spec[2])
-            if key in _VISION_UNSUPPORTED_KEYS:
-                continue
-            until = _PROVIDER_COOLDOWN_UNTIL.get(key, 0.0)
-            if now < until:
-                cooling.append((until, spec))
-            else:
-                healthy.append(spec)
-    cooling.sort(key=lambda item: item[0])
-    return healthy + [spec for _, spec in cooling]
+        return [
+            spec for spec in fast_specs
+            if _provider_key(spec[1], spec[2]) not in _VISION_UNSUPPORTED_KEYS
+        ]
 
 
 def has_vision_provider() -> bool:
@@ -525,8 +467,8 @@ def _can_use_fast_vision(endpoint: Optional[str] = None, model: Optional[str] = 
         return _provider_key(endpoint, model) not in _VISION_UNSUPPORTED_KEYS
 
 
-def _mark_fast_vision_unsupported(endpoint: str, model: str) -> None:
-    if FAST_GUI_VISION_MODE == "on":
+def _mark_fast_vision_unsupported(endpoint: str, model: str, force: bool = False) -> None:
+    if FAST_GUI_VISION_MODE == "on" and not force:
         return
     with _STATE_LOCK:
         _VISION_UNSUPPORTED_KEYS.add(_provider_key(endpoint, model))
@@ -1075,8 +1017,11 @@ def _invoke_fast_llm(
     tool_choice: str = "auto",
     prefer_vision_pool: bool = False,
 ) -> Tuple[str, Dict[int, Dict[str, str]], bool]:
-    ordered_specs = _get_ordered_vision_providers() if prefer_vision_pool else _get_ordered_providers()
-    if not ordered_specs and prefer_vision_pool:
+    if prefer_vision_pool:
+        ordered_specs = _get_ordered_vision_providers()
+        if not ordered_specs:
+            raise _FastVisionUnsupportedError(FAST_MODEL)
+    else:
         ordered_specs = _get_ordered_providers()
     if not ordered_specs:
         raise RuntimeError("No Fast Brain provider client configured.")
@@ -1094,7 +1039,7 @@ def _invoke_fast_llm(
             return "", {}, True
 
         working_messages = messages
-        if not _can_use_fast_vision(endpoint, model) and any(isinstance(m.get("content"), list) for m in working_messages):
+        if not prefer_vision_pool and not _can_use_fast_vision(endpoint, model) and any(isinstance(m.get("content"), list) for m in working_messages):
             working_messages = _strip_images_from_messages(working_messages)
 
         endpoint_l = endpoint.lower()
@@ -1171,11 +1116,9 @@ def _invoke_fast_llm(
                     continue
 
                 if _is_vision_error(err_str) and any(isinstance(m.get("content"), list) for m in working_messages):
-                    _mark_fast_vision_unsupported(endpoint, model)
-                    if prefer_vision_pool and (spec_idx + 1 < total_specs):
-                        next_model = ordered_specs[spec_idx + 1][2]
-                        logger.info(f"Vision provider ({model}) rejected image — switching to {next_model}.")
-                        break
+                    _mark_fast_vision_unsupported(endpoint, model, force=prefer_vision_pool)
+                    if prefer_vision_pool:
+                        raise _FastVisionUnsupportedError(model)
                     working_messages = _strip_images_from_messages(working_messages)
                     logger.info(f"Fast Brain ({model}) is text-only — switched Fast GUI to text mode.")
                     continue
@@ -1788,8 +1731,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         if is_visual_qa and is_live_copilot:
             refresh_live_vision_ttl()
 
-        if is_visual_qa and is_explicit_visual_qa and not has_vision_provider():
-            no_vis_msg = "[calm] Bhai, screen dekhne ke liye .env mein GROQ_API_KEY, GEMINI_API_KEY, ya VISION_API_KEY add karo."
+        if is_visual_qa and not has_vision_provider():
+            no_vis_msg = f"[calm] Bhai, tera configured Fast Brain model ({FAST_MODEL}) vision support nahi karta. Live Vision ke liye .env mein vision-capable FAST_BRAIN_MODEL set karo."
             if not is_remote_silent:
                 update_fast_reply(no_vis_msg, streaming=False, auto_hide_ms=4200)
             terminal_ui.show_response(
@@ -1982,7 +1925,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 allow_live_popup=allow_live_popup,
                 check_abort=guard_started,
                 tool_choice=step_tool_choice,
-                prefer_vision_pool=(use_vision_pool and step_idx == 1),
+                prefer_vision_pool=use_vision_pool,
             )
 
             if stream_aborted:
@@ -2606,6 +2549,21 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         send_telegram_update(final_response=result["response"])
         clear_telegram_context()
         return result
+
+    except _FastVisionUnsupportedError as vis_err:
+        no_vis_msg = f"[calm] Bhai, tera configured Fast Brain model ({vis_err}) vision/images support nahi karta. Live Vision ke liye .env mein vision-capable FAST_BRAIN_MODEL set karo."
+        logger.warning(f"Live Vision rejected by Fast Brain model '{vis_err}'.")
+        if not is_remote_silent:
+            update_fast_reply(no_vis_msg, streaming=False, auto_hide_ms=4200)
+        terminal_ui.show_response(
+            no_vis_msg,
+            brain="FAST",
+            elapsed_s=time.perf_counter() - start_ts,
+            tags=response_tags,
+        )
+        send_telegram_update(final_response=no_vis_msg)
+        clear_telegram_context()
+        return make_result(no_vis_msg, priority="high", agent_executed=True)
 
     except Exception as e:
         if guard_started:
