@@ -31,10 +31,13 @@ from core.brain.config import (
     STT_HIGHPASS_HZ,
     STT_MAX_DURATION_S,
     STT_MAX_WAIT_S,
+    STT_MIN_CONFIDENCE,
+    STT_MIN_VOICED_S,
     STT_NORMALIZE_DEVANAGARI,
     STT_POST_TTS_GUARD_S,
     STT_PREROLL_MS,
     STT_SAMPLE_RATE,
+    USER_NAME,
 )
 from core.logger.logger import logger
 from core.voice import interrupt
@@ -72,6 +75,7 @@ MEMORY_DIR_PATH = "Data/jarvis_memory"
 LTM_GRAPH_PATH = os.path.join(MEMORY_DIR_PATH, "lifetime_graph.json")
 CHAT_HISTORY_PATH = os.path.join(MEMORY_DIR_PATH, "master_chat_history.jsonl")
 DAILY_SUMMARIES_PATH = os.path.join(MEMORY_DIR_PATH, "daily_summaries.jsonl")
+CUSTOM_VOCAB_PATH = os.path.join(MEMORY_DIR_PATH, "custom_vocab.json")
 
 _WAKE_ONLY_RE = re.compile(
     r"^\s*(?:hey\s+|ok(?:ay)?\s+|हे\s+|ओके\s+)?(?:jarvis|जार्विस|जर्विस)[\s,!.:;।-]*$",
@@ -81,7 +85,17 @@ _WAKE_PREFIX_RE = re.compile(
     r"^\s*(?:hey\s+|ok(?:ay)?\s+|हे\s+|ओके\s+)?(?:jarvis|जार्विस|जर्विस)[\s,!.:;।-]+(.+)$",
     re.IGNORECASE,
 )
-_CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
+_WAKE_TAIL_ONLY_RE = re.compile(
+    r"^\s*(?:vis|rvis|arvis|jarv)[\s,!.:;।-]*$",
+    re.IGNORECASE,
+)
+_WAKE_TAIL_RE = re.compile(
+    r"^\s*(?:vis|rvis|arvis|jarv)[\s,!.:;।-]+(.+)$",
+    re.IGNORECASE,
+)
+_CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥؟،]+")
+_ALLOWED_STT_LANGS = frozenset({"en", "hi", "ur"})
+_GENERIC_USER_PLACEHOLDERS = frozenset({"", "sir", "user", "boss", "admin", "guest", "owner"})
 
 
 def download_vosk_model():
@@ -156,9 +170,6 @@ def download_vosk_model():
 class DynamicVocabularyManager:
     TIER_0_SEEDS = {
         "Jarvis": 4,
-        "Kaif": 4,
-        "Ansari": 4,
-        "Mindly": 3,
         "WhatsApp": 3,
         "Telegram": 3,
         "Gmail": 3,
@@ -174,9 +185,7 @@ class DynamicVocabularyManager:
         "Python": 3,
         "Termux": 3,
         "Gemini": 3,
-        "Kandhla": 3,
-        "Muzaffarnagar": 2,
-        "Shamli": 2,
+        "Spotify": 3,
     }
 
     PROTECTED_WORDS = {
@@ -212,11 +221,58 @@ class DynamicVocabularyManager:
         self._ltm_mtime = -1.0
         self._history_mtime = -1.0
         self._summary_mtime = -1.0
+        self._custom_mtime = -1.0
         self._ltm_entities = {}
         self._history_entities = {}
         self._summary_entities = {}
+        self._custom_entities = {}
         self._merged_hints = []
         self._rebuild_merged_state()
+
+    @staticmethod
+    def _get_user_name_seeds():
+        raw = str(USER_NAME or "").strip()
+        if not raw or raw.lower() in _GENERIC_USER_PLACEHOLDERS:
+            return {}
+        seeds = {}
+        tokens = re.findall(r"[A-Za-z]{3,20}", raw)
+        if len(tokens) >= 2:
+            full = " ".join(tokens[:2])
+            if len(full) <= 32:
+                seeds[full] = 5
+        for tok in tokens[:2]:
+            if tok.lower() not in _GENERIC_USER_PLACEHOLDERS:
+                seeds[tok] = 5
+        return seeds
+
+    def _extract_entities_from_custom_vocab(self, path):
+        extracted = {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return None
+        if isinstance(data, dict) and isinstance(data.get("terms"), list):
+            items = data["terms"]
+        elif isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = list(data.items())
+        else:
+            return {}
+        for entry in items:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                raw_term, raw_boost = entry
+                boost = max(1, min(5, int(raw_boost or 4)))
+            else:
+                raw_term, boost = entry, 4
+            term = str(raw_term or "").strip()
+            if not term or len(term) < 2 or len(term) > 36:
+                continue
+            if term.lower() in self.PROTECTED_WORDS:
+                continue
+            extracted[term] = max(extracted.get(term, 0), boost)
+        return extracted
 
     @staticmethod
     def _read_tail_lines(path, max_lines=120, max_bytes=65536):
@@ -332,7 +388,8 @@ class DynamicVocabularyManager:
     def _rebuild_merged_state(self):
         tier0_items = {w.lower(): (w, int(b)) for w, b in self.TIER_0_SEEDS.items()}
         dynamic_items = {}
-        for source_dict in (self._ltm_entities, self._history_entities, self._summary_entities):
+        user_seeds = self._get_user_name_seeds()
+        for source_dict in (user_seeds, self._custom_entities, self._ltm_entities, self._history_entities, self._summary_entities):
             for word, boost in source_dict.items():
                 low = word.lower()
                 if low in tier0_items:
@@ -344,14 +401,30 @@ class DynamicVocabularyManager:
                 else:
                     dynamic_items[low] = (word, int(boost))
 
-        sorted_dynamic = sorted(dynamic_items.values(), key=lambda x: (x[1], len(x[0])), reverse=True)[:12]
-        sorted_tier0 = sorted(tier0_items.values(), key=lambda x: (x[1], len(x[0])), reverse=True)[:12]
+        sorted_dynamic = sorted(dynamic_items.values(), key=lambda x: (x[1], len(x[0])), reverse=True)[:14]
+        sorted_tier0 = sorted(tier0_items.values(), key=lambda x: (x[1], len(x[0])), reverse=True)[:10]
         merged = sorted(sorted_dynamic + sorted_tier0, key=lambda x: (x[1], len(x[0])), reverse=True)
         self._merged_hints = [w for w, _ in merged[:16]]
 
     def refresh_if_needed(self):
         with self._lock:
             changed = False
+
+            if os.path.exists(CUSTOM_VOCAB_PATH):
+                try:
+                    mtime = os.path.getmtime(CUSTOM_VOCAB_PATH)
+                    if mtime != self._custom_mtime:
+                        res = self._extract_entities_from_custom_vocab(CUSTOM_VOCAB_PATH)
+                        if res is not None:
+                            self._custom_entities = res
+                            self._custom_mtime = mtime
+                            changed = True
+                except OSError:
+                    pass
+            elif self._custom_mtime != -1.0 or self._custom_entities:
+                self._custom_mtime = -1.0
+                self._custom_entities = {}
+                changed = True
 
             if os.path.exists(LTM_GRAPH_PATH):
                 try:
@@ -701,7 +774,7 @@ class UnifiedVoiceAssistant:
                 return "idle"
 
     @staticmethod
-    def _strip_wake_prefix(text: str) -> str:
+    def _strip_wake_prefix(text: str, strip_tail: bool = False) -> str:
         s = str(text or "").strip()
         if not s:
             return ""
@@ -712,6 +785,14 @@ class UnifiedVoiceAssistant:
             rest = m.group(1).strip()
             if rest:
                 return rest
+        if strip_tail:
+            if _WAKE_TAIL_ONLY_RE.match(s):
+                return ""
+            mt = _WAKE_TAIL_RE.match(s)
+            if mt:
+                rest = mt.group(1).strip()
+                if rest:
+                    return rest
         return s
 
     def _init_vosk_engine(self):
@@ -1083,19 +1164,23 @@ class UnifiedVoiceAssistant:
         except Exception as e:
             logger.debug(f"Buffer flush error: {e}")
 
-    def _format_live_caption(self, raw_final: str, raw_interim: str) -> tuple:
+    def _format_live_caption(self, raw_final: str, raw_interim: str, strip_tail: bool = False) -> tuple:
         norm_final = self.vocab_manager.repair_transcript(raw_final) if raw_final else ""
         norm_interim = self.vocab_manager.repair_transcript(raw_interim) if raw_interim else ""
         if norm_final:
-            disp_final = self._strip_wake_prefix(norm_final)
+            disp_final = self._strip_wake_prefix(norm_final, strip_tail=strip_tail)
             disp_interim = norm_interim
         else:
             disp_final = ""
-            disp_interim = self._strip_wake_prefix(norm_interim) if norm_interim else ""
+            disp_interim = self._strip_wake_prefix(norm_interim, strip_tail=strip_tail) if norm_interim else ""
         return disp_final, disp_interim
 
     def _on_dg_transcript(self, session_id: int, final_text: str, interim_text: str, is_final: bool, speech_final: bool):
-        disp_final, disp_interim = self._format_live_caption(final_text, interim_text)
+        with self._state_lock:
+            if not self.is_awake or session_id != self._session_id:
+                return
+            strip_tail = self._wake_source == "wake"
+        disp_final, disp_interim = self._format_live_caption(final_text, interim_text, strip_tail=strip_tail)
         with self._state_lock:
             if not self.is_awake or session_id != self._session_id:
                 return
@@ -1164,7 +1249,7 @@ class UnifiedVoiceAssistant:
         elif source == "manual":
             preroll_copy = list(self._preroll_frames)[-8:]
         else:
-            preroll_copy = list(self._preroll_frames)[-4:]
+            preroll_copy = list(self._preroll_frames)[-2:]
         self._preroll_frames.clear()
 
         now_mono = time.monotonic()
@@ -1206,7 +1291,7 @@ class UnifiedVoiceAssistant:
         )
         self._set_status("listening", "", queued=q_cnt, session_id=active_sid)
 
-    def _handoff_active_session(self, abort_only: bool = False):
+    def _handoff_active_session(self, abort_only: bool = False, voiced_s: float = 0.0, voiced_frames: int = 0):
         with self._state_lock:
             if not self.is_awake:
                 return
@@ -1246,7 +1331,7 @@ class UnifiedVoiceAssistant:
 
         preview_text = f"{last_final} {last_interim}".strip()
         self._set_status("understanding", preview_text, queued=q_cnt)
-        self._finalize_queue.put((sid, dg_session, wake_source))
+        self._finalize_queue.put((sid, dg_session, wake_source, float(voiced_s), int(voiced_frames)))
 
     def _finalize_worker_loop(self):
         while self.running:
@@ -1256,9 +1341,9 @@ class UnifiedVoiceAssistant:
                 continue
             if job is None:
                 break
-            sid, dg_session, wake_source = job
+            sid, dg_session, wake_source, voiced_s, voiced_frames = job
             try:
-                self._finalize_session_job(sid, dg_session, wake_source)
+                self._finalize_session_job(sid, dg_session, wake_source, voiced_s, voiced_frames)
             except Exception as e:
                 logger.error(f"STT finalize worker error: {e}")
             finally:
@@ -1269,8 +1354,37 @@ class UnifiedVoiceAssistant:
                 except ValueError:
                     pass
 
-    def _finalize_session_job(self, sid: int, dg_session, wake_source: str):
+    def _passes_hallucination_gate(self, normalized_cmd: str, quality: dict, voiced_s: float, voiced_frames: int) -> tuple:
+        tokens = [t for t in normalized_cmd.split() if t]
+        word_count = len(tokens)
+        if word_count == 0:
+            return False, "empty"
+
+        if word_count >= 4 and len(set(tokens)) == 1:
+            return False, "repetitive_stutter"
+
+        avg_conf = float(quality.get("avg_confidence", -1.0))
+        langs = quality.get("languages") or []
+
+        if avg_conf >= 0.0:
+            min_req = max(STT_MIN_CONFIDENCE, 0.58) if word_count == 1 else STT_MIN_CONFIDENCE
+            if avg_conf < min_req:
+                return False, f"low_confidence({avg_conf:.2f}<{min_req:.2f})"
+
+        if langs and not any(lg in _ALLOWED_STT_LANGS for lg in langs):
+            if avg_conf < 0.86 or voiced_s < 0.35:
+                return False, f"unexpected_lang({','.join(langs)},conf={avg_conf:.2f})"
+
+        if self.silero_vad.available and voiced_s < STT_MIN_VOICED_S:
+            soft_conf_req = 0.85 if word_count == 1 else 0.78
+            if avg_conf < soft_conf_req:
+                return False, f"low_voiced({voiced_s:.2f}s,frames={voiced_frames},conf={avg_conf:.2f})"
+
+        return True, "ok"
+
+    def _finalize_session_job(self, sid: int, dg_session, wake_source: str, voiced_s: float = 0.0, voiced_frames: int = 0):
         raw_text = dg_session.finish_and_collect(timeout=DEEPGRAM_FINALIZE_TIMEOUT)
+        quality = dg_session.get_quality_metrics()
 
         if not self.running or self._is_input_popup_active():
             self._set_status("idle", "")
@@ -1278,14 +1392,19 @@ class UnifiedVoiceAssistant:
             return
 
         repaired = self.vocab_manager.repair_transcript(raw_text)
-        stripped = self._strip_wake_prefix(repaired)
-        full_command = stripped.lower().strip()
-        normalized_cmd = _CMD_PUNCT_RE.sub("", full_command).strip()
+        stripped = self._strip_wake_prefix(repaired, strip_tail=(wake_source == "wake"))
+        full_command = stripped.strip()
+        normalized_cmd = _CMD_PUNCT_RE.sub("", full_command.lower()).strip()
         if normalized_cmd in ("stop", "ruko", "रुको"):
             full_command = "stop"
             normalized_cmd = "stop"
 
-        logger.info(f"📝 Transcript finalized (source={wake_source}, sid={sid}): '{full_command}'")
+        avg_conf = float(quality.get("avg_confidence", -1.0))
+        langs_str = ",".join(quality.get("languages") or []) or "-"
+        logger.info(
+            f"📝 Transcript finalized (source={wake_source}, sid={sid}, conf={avg_conf:.2f}, "
+            f"lang={langs_str}, voiced={voiced_s:.2f}s): '{full_command}'"
+        )
 
         with self._state_lock:
             in_fup = self._follow_up_active
@@ -1302,7 +1421,14 @@ class UnifiedVoiceAssistant:
             self.command_queue.put("")
             return
 
-        if full_command and normalized_cmd not in self.IGNORE_COMMANDS and len(normalized_cmd) >= 2:
+        is_basic_valid = bool(full_command) and (normalized_cmd not in self.IGNORE_COMMANDS) and (len(normalized_cmd) >= 2)
+        gate_ok, gate_reason = (
+            self._passes_hallucination_gate(normalized_cmd, quality, voiced_s, voiced_frames)
+            if is_basic_valid
+            else (False, "empty/ignore-list/too_short")
+        )
+
+        if is_basic_valid and gate_ok:
             logger.info(f"✅ Valid command accepted -> '{full_command}'")
             with self._state_lock:
                 self._follow_up_empty_streak = 0
@@ -1313,7 +1439,7 @@ class UnifiedVoiceAssistant:
             if self.use_azure_wake and not in_fup and not self._azure_running:
                 self._start_azure_listening()
         else:
-            logger.info("🚫 Command rejected (empty/ignore-list/too short).")
+            logger.info(f"🚫 Command rejected ({gate_reason}).")
             now_mono = time.monotonic()
             with self._state_lock:
                 if wake_source == "follow_up":
@@ -1641,8 +1767,10 @@ class UnifiedVoiceAssistant:
                     dg_session.send_audio(clean_pcm)
 
                     raw_final, raw_interim, dg_speech_final = dg_session.get_snapshot()
+                    strip_tail = wake_source == "wake"
                     has_meaningful_text = bool(
-                        self._strip_wake_prefix(raw_final) or self._strip_wake_prefix(raw_interim)
+                        self._strip_wake_prefix(raw_final, strip_tail=strip_tail)
+                        or self._strip_wake_prefix(raw_interim, strip_tail=strip_tail)
                     )
                     eff_silence = self.vad_controller.get_silence_timeout(
                         voiced_s=vad_state["voiced_s"],
@@ -1655,7 +1783,11 @@ class UnifiedVoiceAssistant:
                         self._handoff_active_session(abort_only=True)
                     elif (now_mono - wake_mono) > STT_MAX_DURATION_S:
                         logger.info("⏱️ Max command duration reached. Finalizing Deepgram stream.")
-                        self._handoff_active_session(abort_only=False)
+                        self._handoff_active_session(
+                            abort_only=False,
+                            voiced_s=vad_state["voiced_s"],
+                            voiced_frames=vad_state["voiced_frames"],
+                        )
                     elif not vad_state["has_spoken"] and not has_meaningful_text and (now_mono - wake_mono) > STT_MAX_WAIT_S:
                         logger.info("⏱️ No speech detected within timeout after wake. Ending capture.")
                         self._handoff_active_session(abort_only=True)
@@ -1664,7 +1796,11 @@ class UnifiedVoiceAssistant:
                             f"⏱️ End-of-speech reached (voiced={vad_state['voiced_s']:.2f}s, "
                             f"silence={vad_state['silence_s']:.2f}s, dg_sf={dg_speech_final}). Finalizing."
                         )
-                        self._handoff_active_session(abort_only=False)
+                        self._handoff_active_session(
+                            abort_only=False,
+                            voiced_s=vad_state["voiced_s"],
+                            voiced_frames=vad_state["voiced_frames"],
+                        )
                     elif (
                         not vad_state["has_spoken"]
                         and has_meaningful_text
@@ -1673,7 +1809,11 @@ class UnifiedVoiceAssistant:
                         and (now_mono - dg_first_text_mono) >= 0.75
                     ):
                         logger.info("⏱️ Deepgram speech_final confirmed soft speech. Finalizing.")
-                        self._handoff_active_session(abort_only=False)
+                        self._handoff_active_session(
+                            abort_only=False,
+                            voiced_s=vad_state["voiced_s"],
+                            voiced_frames=vad_state["voiced_frames"],
+                        )
 
             except Exception as e:
                 if not self.running:

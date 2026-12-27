@@ -37,6 +37,7 @@ from core.brain.config import (
     DEEPGRAM_API_KEY,
     DEEPGRAM_MODEL,
     DEEPGRAM_LANGUAGE,
+    DEEPGRAM_LANGUAGE_HINTS,
     DEEPGRAM_ENDPOINTING_MS,
     DEEPGRAM_KEYTERMS_ENABLED,
     DEEPGRAM_CONNECT_TIMEOUT,
@@ -54,6 +55,7 @@ from core.brain.config import (
     STT_SILENCE_DG_ACCEL_S,
     STT_HIGHPASS_HZ,
     STT_NORMALIZE_DEVANAGARI,
+    USER_NAME,
 )
 
 SILERO_VAD_MODEL_PATH = os.path.join("Data", "model", "vad", "silero_vad.onnx")
@@ -64,12 +66,13 @@ SILERO_VAD_URLS = (
 
 DEEPGRAM_WS_URL = "wss://api.deepgram.com/v1/listen"
 
-_CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
-_LEAD_PUNCT_RE = re.compile(r"^[.,!?;:\"'`~()\[\]{}\-—–।॥]+")
-_TRAIL_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥]+$")
+_CMD_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥؟،]+")
+_LEAD_PUNCT_RE = re.compile(r"^[.,!?;:\"'`~()\[\]{}\-—–।॥؟،]+")
+_TRAIL_PUNCT_RE = re.compile(r"[.,!?;:\"'`~()\[\]{}\-—–।॥؟،]+$")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
-_INDIC_SCRIPT_RE = re.compile(r"[\u0900-\u0D7F]")
-_NON_DEVA_INDIC_RE = re.compile(r"[\u0980-\u0D7F]")
+_GURMUKHI_GUJ_RE = re.compile(r"[\u0A00-\u0AFF]")
+_URDU_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
+_INDIC_OR_URDU_RE = re.compile(r"[\u0600-\u06FF\u0900-\u097F\u0A00-\u0AFF]")
 _WIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.+#-]{1,22}")
 
 _WINDOW_STOPWORDS = frozenset({
@@ -79,6 +82,19 @@ _WINDOW_STOPWORDS = frozenset({
     "profile", "personal", "default", "main", "index", "http", "https",
     "www", "com", "org", "net", "exe", "microsoft", "windows",
 })
+
+_GENERIC_USER_NAMES = frozenset({"", "sir", "user", "boss", "admin", "guest", "owner"})
+
+
+def _normalize_lang_code(raw_code: str) -> str:
+    clean = str(raw_code or "").strip().lower()
+    if not clean:
+        return ""
+    if "-" in clean:
+        clean = clean.split("-", 1)[0]
+    if "_" in clean:
+        clean = clean.split("_", 1)[0]
+    return clean
 
 
 def _download_silero_vad_model(dst_path: str) -> bool:
@@ -111,7 +127,7 @@ def _download_silero_vad_model(dst_path: str) -> bool:
     return False
 
 
-def get_active_window_keyterms(max_terms: int = 6) -> list:
+def get_active_window_keyterms(max_terms: int = 5) -> list:
     try:
         import pygetwindow as gw
         win = gw.getActiveWindow()
@@ -513,32 +529,30 @@ class SileroVadController:
 
 class HinglishNormalizer:
     DEVANAGARI_TECH_MAP = {
-        "जार्विस": "jarvis",
-        "जर्विस": "jarvis",
-        "कैफ": "kaif",
-        "कैफ़": "kaif",
-        "अंसारी": "ansari",
-        "माइंडली": "mindly",
-        "क्रोम": "chrome",
-        "ब्रेव": "brave",
-        "नोटपैड": "notepad",
-        "यूट्यूब": "youtube",
-        "युटुब": "youtube",
-        "व्हाट्सएप": "whatsapp",
-        "व्हाट्सऐप": "whatsapp",
-        "वाट्सएप": "whatsapp",
-        "टेलीग्राम": "telegram",
-        "जीमेल": "gmail",
-        "गूगल": "google",
-        "गिटहब": "github",
-        "वीएसकोड": "vscode",
+        "जार्विस": "Jarvis",
+        "जर्विस": "Jarvis",
+        "क्रोम": "Chrome",
+        "ब्रेव": "Brave",
+        "नोटपैड": "Notepad",
+        "यूट्यूब": "YouTube",
+        "युटुब": "YouTube",
+        "व्हाट्सएप": "WhatsApp",
+        "व्हाट्सऐप": "WhatsApp",
+        "वाट्सएप": "WhatsApp",
+        "टेलीग्राम": "Telegram",
+        "जीमेल": "Gmail",
+        "गूगल": "Google",
+        "गिटहब": "GitHub",
+        "वीएसकोड": "VSCode",
+        "स्पॉटिफाई": "Spotify",
+        "स्पोटिफाई": "Spotify",
         "सेटिंग्स": "settings",
         "सेटिंग": "settings",
         "कैलेंडर": "calendar",
-        "पायथन": "python",
-        "टरमक्स": "termux",
+        "पायथन": "Python",
+        "टरमक्स": "Termux",
         "टर्मिनल": "terminal",
-        "जेमिनी": "gemini",
+        "जेमिनी": "Gemini",
         "डेस्कटॉप": "desktop",
         "डॉक्यूमेंट्स": "documents",
         "डाउनलोड्स": "downloads",
@@ -568,7 +582,6 @@ class HinglishNormalizer:
         "कैमरा": "camera",
         "अलार्म": "alarm",
         "टाइमर": "timer",
-        "मौसम": "mausam",
         "वेदर": "weather",
         "न्यूज़": "news",
         "न्यूज": "news",
@@ -650,185 +663,140 @@ class HinglishNormalizer:
         "टाइम": "time",
         "डेट": "date",
         "प्रोजेक्ट": "project",
-        "फोल्डर": "folder",
+        "सॉन्ग": "song",
+        "जोक": "joke",
         "यह": "ye",
         "ये": "ye",
         "वह": "wo",
         "वो": "wo",
-        "इस": "is",
-        "उस": "us",
-        "उसमें": "usmein",
-        "इसमें": "ismein",
-        "इसके": "iske",
-        "उसके": "uske",
-        "इसको": "isko",
-        "उसको": "usko",
-        "इसपे": "ispe",
-        "उसपे": "uspe",
         "में": "mein",
         "मैं": "main",
-        "पर": "par",
-        "पे": "pe",
-        "को": "ko",
-        "से": "se",
-        "का": "ka",
-        "की": "ki",
-        "के": "ke",
-        "और": "aur",
-        "या": "ya",
-        "तो": "to",
-        "भी": "bhi",
-        "ही": "hi",
-        "ना": "na",
         "नहीं": "nahi",
         "नही": "nahi",
-        "मत": "mat",
-        "क्या": "kya",
         "क्यों": "kyun",
-        "कब": "kab",
-        "कौन": "kaun",
-        "कैसा": "kaisa",
-        "कैसी": "kaisi",
-        "कैसे": "kaise",
         "कहाँ": "kahan",
         "कहां": "kahan",
-        "कितना": "kitna",
-        "कितनी": "kitni",
-        "कितने": "kitne",
-        "लग": "lag",
-        "रहा": "raha",
-        "रही": "rahi",
-        "रहे": "rahe",
-        "है": "hai",
         "हैं": "hain",
         "हूँ": "hoon",
         "हूं": "hoon",
-        "हो": "ho",
-        "था": "tha",
-        "थी": "thi",
-        "थे": "the",
-        "गा": "ga",
-        "गी": "gi",
-        "गे": "ge",
-        "करो": "karo",
-        "कर": "kar",
-        "करना": "karna",
-        "करके": "karke",
-        "दो": "do",
-        "दे": "de",
-        "देना": "dena",
-        "करदो": "kardo",
-        "खोलो": "kholo",
-        "खोल": "khol",
-        "खोलदो": "kholdo",
-        "बंद": "band",
-        "चालू": "chalu",
-        "शुरू": "shuru",
-        "चलाओ": "chalao",
-        "चला": "chala",
-        "बजाओ": "bajao",
-        "बढ़ाओ": "badhao",
-        "बढ़ा": "badha",
-        "कम": "kam",
+        "हाँ": "haan",
+        "हां": "haan",
         "ज्यादा": "zyada",
         "ज़्यादा": "zyada",
+        "अच्छा": "achha",
+        "ठीक": "theek",
         "नीचे": "neeche",
-        "ऊपर": "upar",
-        "आगे": "aage",
         "पीछे": "peeche",
-        "दिख": "dikh",
-        "दिखाओ": "dikhao",
-        "देखो": "dekho",
-        "देख": "dekh",
-        "बताओ": "batao",
-        "बता": "bata",
-        "समझाओ": "samjhao",
-        "समझा": "samjha",
-        "पढ़ो": "padho",
-        "पढ़": "padh",
-        "लिखो": "likho",
-        "लिख": "likh",
-        "लिखा": "likha",
-        "भेजो": "bhejo",
-        "भेज": "bhej",
-        "सुनाओ": "sunao",
-        "सुनो": "suno",
-        "रुको": "ruko",
-        "रुक": "ruk",
-        "रोक": "rok",
-        "रोको": "roko",
-        "जाओ": "jao",
-        "आओ": "aao",
-        "लो": "lo",
-        "ले": "le",
-        "लेना": "lena",
-        "मेरा": "mera",
-        "मेरी": "meri",
-        "मेरे": "mere",
-        "तुम्हारा": "tumhara",
-        "तुम": "tum",
-        "तुम्हें": "tumhe",
-        "आप": "aap",
-        "अपना": "apna",
-        "अपनी": "apni",
-        "भाई": "bhai",
-        "यार": "yaar",
-        "नाम": "naam",
-        "काम": "kaam",
-        "आवाज़": "awaaz",
-        "आवाज": "awaaz",
         "यहाँ": "yahan",
         "यहां": "yahan",
         "वहाँ": "wahan",
         "वहां": "wahan",
-        "अभी": "abhi",
-        "आज": "aaj",
-        "कल": "kal",
-        "परसों": "parso",
-        "पहले": "pehle",
-        "बाद": "baad",
-        "फिर": "phir",
-        "बदला": "badla",
-        "नया": "naya",
-        "नई": "nayi",
-        "पुराना": "purana",
-        "अगला": "agla",
-        "पिछला": "pichla",
-        "वापस": "wapas",
-        "ठीक": "theek",
-        "अच्छा": "achha",
-        "बिल्कुल": "bilkul",
+        "आवाज़": "awaaz",
+        "आवाज": "awaaz",
         "ज़रूर": "zaroor",
         "जरूर": "zaroor",
-        "हाँ": "haan",
-        "हां": "haan",
-        "बस": "bas",
-        "रहने": "rehne",
         "छोड़": "chhod",
         "छोड़ो": "chhodo",
         "कुछ": "kuch",
-        "सब": "sab",
-        "कोई": "koi",
         "एक": "ek",
         "तीन": "teen",
         "चार": "chaar",
         "पाँच": "paanch",
         "पांच": "paanch",
-        "दस": "das",
         "बीस": "bees",
         "तीस": "tees",
-        "चालीस": "chalis",
-        "पचास": "pachas",
         "साठ": "saath",
-        "सत्तर": "sattar",
-        "अस्सी": "assi",
-        "नब्बे": "nabbe",
         "सौ": "sau",
-        "गाना": "gana",
-        "सॉन्ग": "song",
-        "जोक": "joke",
-        "धन्यवाद": "dhanyawad",
-        "शुक्रिया": "shukriya",
+    }
+
+    URDU_COMMON_MAP = {
+        "جاروس": "Jarvis",
+        "جاروِس": "Jarvis",
+        "کیا": "kya",
+        "ہے": "hai",
+        "ہیں": "hain",
+        "ہوں": "hoon",
+        "نہیں": "nahi",
+        "اور": "aur",
+        "میں": "mein",
+        "کر": "kar",
+        "کرو": "karo",
+        "کرنا": "karna",
+        "کردو": "kardo",
+        "کھول": "khol",
+        "کھولو": "kholo",
+        "بند": "band",
+        "چالو": "chalu",
+        "بھائی": "bhai",
+        "یار": "yaar",
+        "ٹھیک": "theek",
+        "ہاں": "haan",
+        "اچھا": "achha",
+        "بہت": "bahut",
+        "کچھ": "kuch",
+        "سب": "sab",
+        "ابھی": "abhi",
+        "آج": "aaj",
+        "کل": "kal",
+        "میرا": "mera",
+        "میری": "meri",
+        "میرے": "mere",
+        "نام": "naam",
+        "کام": "kaam",
+        "دیکھو": "dekho",
+        "دکھاؤ": "dikhao",
+        "بتاؤ": "batao",
+        "سمجھاؤ": "samjhao",
+        "سنو": "suno",
+        "رکو": "ruko",
+        "چلو": "chalo",
+        "پھر": "phir",
+        "سے": "se",
+        "کو": "ko",
+        "کا": "ka",
+        "کی": "ki",
+        "کے": "ke",
+        "پر": "par",
+        "تو": "to",
+        "بھی": "bhi",
+        "ہی": "hi",
+        "یہ": "ye",
+        "وہ": "wo",
+        "اس": "is",
+        "ہم": "hum",
+        "تم": "tum",
+        "آپ": "aap",
+        "کب": "kab",
+        "کیسے": "kaise",
+        "کہاں": "kahan",
+        "کیوں": "kyun",
+        "کون": "kaun",
+        "لیکن": "lekin",
+        "مگر": "magar",
+        "بس": "bas",
+        "بھیجو": "bhejo",
+        "لکھو": "likho",
+        "پڑھو": "padho",
+    }
+
+    _URDU_ASPIRATED = {
+        "ب": "bh", "پ": "ph", "ت": "th", "ٹ": "th", "ج": "jh",
+        "چ": "chh", "د": "dh", "ڈ": "dh", "ر": "rh", "ڑ": "rh",
+        "ک": "kh", "گ": "gh", "ل": "lh", "م": "mh", "ن": "nh",
+    }
+
+    _URDU_CHARS = {
+        "ا": "a", "آ": "aa", "أ": "a", "إ": "i", "ب": "b", "پ": "p",
+        "ت": "t", "ٹ": "t", "ث": "s", "ج": "j", "چ": "ch", "ح": "h",
+        "خ": "kh", "د": "d", "ڈ": "d", "ذ": "z", "ر": "r", "ڑ": "r",
+        "ز": "z", "ژ": "zh", "س": "s", "ش": "sh", "ص": "s", "ض": "z",
+        "ط": "t", "ظ": "z", "ع": "a", "غ": "gh", "ف": "f", "ق": "q",
+        "ک": "k", "گ": "g", "ل": "l", "م": "m", "ن": "n", "ں": "n",
+        "و": "o", "ہ": "h", "ھ": "h", "ۂ": "h", "ۃ": "t", "ء": "",
+        "ی": "i", "ے": "e", "ئ": "i", "ي": "i",
+        "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+        "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+        "؟": "?", "،": ",", "۔": ".",
     }
 
     _VOWELS = {
@@ -871,6 +839,7 @@ class HinglishNormalizer:
         (re.compile(r"\bown\s+(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\b", re.IGNORECASE), r"on \1"),
         (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+own\b", re.IGNORECASE), r"\1 on"),
         (re.compile(r"\b(live\s+vision|screen\s+vision|live\s+screen|screen\s+mode|vision\s+mode)\s+of\b", re.IGNORECASE), r"\1 off"),
+        (re.compile(r"\b(turn|switch|shut|power)\s+of\b", re.IGNORECASE), r"\1 off"),
     )
 
     _INDIC_ROMAN_ALIASES = {
@@ -882,11 +851,10 @@ class HinglishNormalizer:
         "aaph": "off",
         "aaf": "off",
         "oph": "off",
-        "of": "off",
         "aan": "on",
-        "notpyad": "notepad",
-        "notpaid": "notepad",
-        "notped": "notepad",
+        "notpyad": "Notepad",
+        "notpaid": "Notepad",
+        "notped": "Notepad",
         "dro": "draw",
         "dra": "draw",
         "draa": "draw",
@@ -910,8 +878,8 @@ class HinglishNormalizer:
         "kloz": "close",
         "batan": "button",
         "batn": "button",
-        "brev": "brave",
-        "krom": "chrome",
+        "brev": "Brave",
+        "krom": "Chrome",
         "dayagram": "diagram",
         "daigram": "diagram",
         "flochart": "flowchart",
@@ -932,32 +900,13 @@ class HinglishNormalizer:
     }
 
     DIRECT_PHONETIC_ALIASES = {
-        "kaf": "kaif",
-        "caf": "kaif",
-        "kayf": "kaif",
-        "qaif": "kaif",
-        "kef": "kaif",
-        "caif": "kaif",
-        "kaiph": "kaif",
-        "kefh": "kaif",
-        "caff": "kaif",
-        "kaff": "kaif",
-        "ansaree": "ansari",
-        "ansary": "ansari",
-        "unsari": "ansari",
-        "ansarii": "ansari",
-        "jarviz": "jarvis",
-        "jarves": "jarvis",
-        "jaarvis": "jarvis",
-        "watsapp": "whatsapp",
-        "whatsap": "whatsapp",
-        "githab": "github",
-        "termax": "termux",
-    }
-
-    NAME_CONTEXT_TRIGGERS = {
-        "cap", "cab", "calf", "cave", "chef", "safe", "case", "cash",
-        "cast", "care", "camp", "cake", "cafe", "half", "kept", "cat",
+        "jarviz": "Jarvis",
+        "jarves": "Jarvis",
+        "jaarvis": "Jarvis",
+        "watsapp": "WhatsApp",
+        "whatsap": "WhatsApp",
+        "githab": "GitHub",
+        "termax": "Termux",
     }
 
     WORLD_LEFT_CONTEXT = {
@@ -1012,13 +961,26 @@ class HinglishNormalizer:
         return prev_row[-1]
 
     @staticmethod
-    def _normalize_indic_to_devanagari(text: str) -> str:
-        if not text or not _NON_DEVA_INDIC_RE.search(text):
+    def _get_configured_user_first_name() -> str:
+        raw = str(USER_NAME or "").strip()
+        if not raw or raw.lower() in _GENERIC_USER_NAMES:
+            return ""
+        parts = re.findall(r"[A-Za-z]{3,20}", raw)
+        if not parts:
+            return ""
+        first = parts[0]
+        if first.lower() in _GENERIC_USER_NAMES:
+            return ""
+        return first
+
+    @staticmethod
+    def _normalize_gurmukhi_gujarati(text: str) -> str:
+        if not text or not _GURMUKHI_GUJ_RE.search(text):
             return text
         out = []
         for ch in text:
             cp = ord(ch)
-            if 0x0980 <= cp <= 0x0D7F:
+            if 0x0A00 <= cp <= 0x0AFF:
                 base = (cp // 0x80) * 0x80
                 off = cp - base
                 if cp == 0x0A70:
@@ -1027,8 +989,6 @@ class HinglishNormalizer:
                     continue
                 elif (0x01 <= off <= 0x4D) or (0x66 <= off <= 0x6F):
                     out.append(chr(0x0900 + off))
-                elif off in (0x55, 0x56, 0x57):
-                    continue
                 else:
                     out.append(ch)
             else:
@@ -1036,85 +996,166 @@ class HinglishNormalizer:
         return "".join(out)
 
     @classmethod
-    def transliterate_devanagari_word(cls, word: str) -> str:
-        if not word or not _INDIC_SCRIPT_RE.search(word):
+    def transliterate_urdu_word(cls, word: str) -> str:
+        if not word or not _URDU_SCRIPT_RE.search(word):
             return word
-        if _NON_DEVA_INDIC_RE.search(word):
-            word = cls._normalize_indic_to_devanagari(word)
-        if not _DEVANAGARI_RE.search(word):
-            return word
-        if word in cls.DEVANAGARI_TECH_MAP:
-            return cls.DEVANAGARI_TECH_MAP[word]
-
+        if word in cls.URDU_COMMON_MAP:
+            return cls.URDU_COMMON_MAP[word]
         out = []
         n = len(word)
         i = 0
         while i < n:
             ch = word[i]
+            cp = ord(ch)
+            if (0x064B <= cp <= 0x065F) or cp == 0x0670:
+                i += 1
+                continue
+            if (i + 1) < n and word[i + 1] == "ھ" and ch in cls._URDU_ASPIRATED:
+                out.append(cls._URDU_ASPIRATED[ch])
+                i += 2
+                continue
+            if ch in cls._URDU_CHARS:
+                out.append(cls._URDU_CHARS[ch])
+            elif ch.isascii():
+                out.append(ch)
+            i += 1
+        return "".join(out) or word
 
+    @classmethod
+    def transliterate_devanagari_word(cls, word: str) -> str:
+        if not word:
+            return word
+        if _URDU_SCRIPT_RE.search(word):
+            return cls.transliterate_urdu_word(word)
+        if _GURMUKHI_GUJ_RE.search(word):
+            word = cls._normalize_gurmukhi_gujarati(word)
+        if not _DEVANAGARI_RE.search(word):
+            return word
+        if word in cls.DEVANAGARI_TECH_MAP:
+            return cls.DEVANAGARI_TECH_MAP[word]
+
+        units = []
+        n = len(word)
+        i = 0
+        while i < n:
+            ch = word[i]
             if ch in cls._DIGITS:
-                out.append(cls._DIGITS[ch])
+                units.append(["O", cls._DIGITS[ch], False, "", ""])
                 i += 1
                 continue
-
             if ch in cls._VOWELS:
-                out.append(cls._VOWELS[ch])
-                i += 1
+                nasal = ""
+                j = i + 1
+                if j < n and word[j] in ("ं", "ँ", "ः"):
+                    if word[j] == "ं":
+                        nxt = word[j + 1] if (j + 1) < n else ""
+                        nasal = "m" if nxt in cls._LABIALS else "n"
+                    elif word[j] == "ँ":
+                        nasal = "n"
+                    else:
+                        nasal = "h"
+                    j += 1
+                units.append(["V", cls._VOWELS[ch], False, "", nasal])
+                i = j
                 continue
-
             if ch in cls._CONSONANTS:
                 base = cls._CONSONANTS[ch]
                 j = i + 1
                 if j < n and word[j] == "़":
                     base = cls._NUKTA_PAIRS.get(ch, base)
                     j += 1
-
+                has_halant = False
+                matra = ""
+                nasal = ""
                 if j < n and word[j] == "्":
-                    out.append(base)
-                    i = j + 1
-                    continue
-
-                if j < n and word[j] in cls._MATRAS:
-                    out.append(base + cls._MATRAS[word[j]])
-                    i = j + 1
-                    continue
-
-                out.append(base)
-                next_is_end = (j >= n) or (word[j] in ("ं", "ँ", "ः") and (j + 1) >= n)
-                if not next_is_end:
-                    out.append("a")
-                elif j < n and word[j] in ("ं", "ँ"):
-                    out.append("a")
+                    has_halant = True
+                    j += 1
+                elif j < n and word[j] in cls._MATRAS:
+                    matra = cls._MATRAS[word[j]]
+                    j += 1
+                if not has_halant and j < n and word[j] in ("ं", "ँ", "ः"):
+                    if word[j] == "ं":
+                        nxt = word[j + 1] if (j + 1) < n else ""
+                        nasal = "m" if nxt in cls._LABIALS else "n"
+                    elif word[j] == "ँ":
+                        nasal = "n"
+                    else:
+                        nasal = "h"
+                    j += 1
+                units.append(["C", base, has_halant, matra, nasal])
                 i = j
                 continue
-
             if ch == "ं":
                 nxt = word[i + 1] if (i + 1) < n else ""
-                out.append("m" if nxt in cls._LABIALS else "n")
+                units.append(["O", "m" if nxt in cls._LABIALS else "n", False, "", ""])
                 i += 1
                 continue
-
             if ch == "ँ":
-                out.append("n")
+                units.append(["O", "n", False, "", ""])
                 i += 1
                 continue
-
             if ch == "ः":
-                out.append("h")
+                units.append(["O", "h", False, "", ""])
                 i += 1
                 continue
-
             if ch in ("।", "॥"):
-                out.append(".")
+                units.append(["O", ".", False, "", ""])
                 i += 1
                 continue
-
             if ch in ("़", "्", "ऽ"):
                 i += 1
                 continue
-
-            out.append(ch)
+            units.append(["O", ch, False, "", ""])
             i += 1
+
+        u_len = len(units)
+        if u_len == 0:
+            return word
+
+        has_vowel = [False] * u_len
+        for idx, u in enumerate(units):
+            kind, _, has_halant, matra, nasal = u
+            if kind == "V":
+                has_vowel[idx] = True
+            elif kind == "C":
+                if has_halant:
+                    has_vowel[idx] = False
+                elif matra:
+                    has_vowel[idx] = True
+                elif idx == u_len - 1:
+                    has_vowel[idx] = (u_len == 1) or bool(nasal)
+                else:
+                    has_vowel[idx] = True
+
+        for idx in range(u_len - 2, 0, -1):
+            kind, _, has_halant, matra, nasal = units[idx]
+            if kind != "C" or has_halant or matra or nasal:
+                continue
+            prev_u = units[idx - 1]
+            next_u = units[idx + 1]
+            prev_blocks = (prev_u[0] == "C" and prev_u[2]) or (prev_u[0] == "O")
+            next_is_cv = (next_u[0] == "C") and (not next_u[2]) and has_vowel[idx + 1]
+            if not prev_blocks and next_is_cv:
+                has_vowel[idx] = False
+
+        out = []
+        for idx, u in enumerate(units):
+            kind, base, has_halant, matra, nasal = u
+            if kind == "C":
+                out.append(base)
+                if not has_halant:
+                    if matra:
+                        out.append(matra)
+                    elif has_vowel[idx]:
+                        out.append("a")
+                    if nasal:
+                        out.append(nasal)
+            elif kind == "V":
+                out.append(base)
+                if nasal:
+                    out.append(nasal)
+            else:
+                out.append(base)
 
         return "".join(out)
 
@@ -1168,6 +1209,9 @@ class HinglishNormalizer:
         if not raw_tokens:
             return ""
 
+        user_first = cls._get_configured_user_first_name()
+        user_first_low = user_first.lower() if user_first else ""
+
         repaired = []
         n = len(raw_tokens)
 
@@ -1178,20 +1222,24 @@ class HinglishNormalizer:
             m_suf = _TRAIL_PUNCT_RE.search(rest)
             suffix = m_suf.group(0) if m_suf else ""
             core = rest[:len(rest) - len(suffix)] if suffix else rest
-            clean_suffix = suffix.replace("।", ".").replace("॥", ".")
+            clean_suffix = suffix.replace("।", ".").replace("॥", ".").replace("؟", "?").replace("،", ",")
 
             if not core:
-                cleaned_raw = raw_tok.replace("।", ".").replace("॥", ".")
+                cleaned_raw = raw_tok.replace("।", ".").replace("॥", ".").replace("؟", "?").replace("،", ",")
                 repaired.append(cleaned_raw)
                 continue
 
             low = core.lower()
 
-            if low in cls.DEVANAGARI_TECH_MAP:
-                repaired.append(f"{prefix}{cls.DEVANAGARI_TECH_MAP[low]}{clean_suffix}")
+            if core in cls.DEVANAGARI_TECH_MAP:
+                repaired.append(f"{prefix}{cls.DEVANAGARI_TECH_MAP[core]}{clean_suffix}")
                 continue
 
-            if transliterate_devanagari and _INDIC_SCRIPT_RE.search(core):
+            if core in cls.URDU_COMMON_MAP:
+                repaired.append(f"{prefix}{cls.URDU_COMMON_MAP[core]}{clean_suffix}")
+                continue
+
+            if transliterate_devanagari and _INDIC_OR_URDU_RE.search(core):
                 romanized = cls.transliterate_devanagari_word(core)
                 rom_low = romanized.lower()
                 if rom_low in cls._INDIC_ROMAN_ALIASES:
@@ -1209,20 +1257,17 @@ class HinglishNormalizer:
                 repaired.append(f"{prefix}{cls.DIRECT_PHONETIC_ALIASES[low]}{clean_suffix}")
                 continue
 
-            prev_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 1].lower()).strip() if i > 0 else ""
-            prev2_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 2].lower()).strip() if i > 1 else ""
-            prev3_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 3].lower()).strip() if i > 2 else ""
-            next_low = _CMD_PUNCT_RE.sub("", raw_tokens[i + 1].lower()).strip() if (i + 1) < n else ""
-
-            is_name_context = (
-                (prev_low in ("naam", "नाम") and prev2_low in ("mera", "apna", "मेरा", "अपना"))
-                or (prev_low == "is" and prev2_low == "name" and prev3_low == "my")
-                or next_low in ("ansari", "ansaree", "ansary", "अंसारी")
-            )
-
-            if is_name_context and (low in cls.NAME_CONTEXT_TRIGGERS or cls._edit_distance(low, "kaif") <= 1):
-                repaired.append(f"{prefix}kaif{clean_suffix}")
-                continue
+            if user_first_low and len(low) >= 3 and low != user_first_low and low[0] == user_first_low[0]:
+                prev_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 1].lower()).strip() if i > 0 else ""
+                prev2_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 2].lower()).strip() if i > 1 else ""
+                prev3_low = _CMD_PUNCT_RE.sub("", raw_tokens[i - 3].lower()).strip() if i > 2 else ""
+                is_self_intro = (
+                    (prev_low in ("naam", "नाम") and prev2_low in ("mera", "apna", "मेरा", "अपना"))
+                    or (prev_low == "is" and prev2_low == "name" and prev3_low == "my")
+                )
+                if is_self_intro and cls._edit_distance(low, user_first_low) == 1:
+                    repaired.append(f"{prefix}{user_first}{clean_suffix}")
+                    continue
 
             repaired.append(f"{prefix}{core}{clean_suffix}")
 
@@ -1281,7 +1326,12 @@ class DeepgramSession:
 
         self._lock = threading.Lock()
         self._final_segments = []
+        self._final_confidences = []
+        self._final_words = []
+        self._detected_languages = []
         self._latest_interim = ""
+        self._latest_interim_confidence = 0.0
+        self._latest_interim_languages = []
         self._speech_final_received = False
         self._closed_for_audio = False
         self._aborted = False
@@ -1374,19 +1424,59 @@ class DeepgramSession:
         except Exception:
             pass
 
-    def record_transcript(self, text: str, is_final: bool, speech_final: bool, from_finalize: bool):
+    def record_transcript(
+        self,
+        text: str,
+        is_final: bool,
+        speech_final: bool,
+        from_finalize: bool,
+        confidence: float = 0.0,
+        words=None,
+        languages=None,
+    ):
         clean = str(text or "").strip()
+        norm_langs = []
+        if isinstance(languages, list):
+            for lg in languages:
+                code = _normalize_lang_code(lg)
+                if code and code not in norm_langs:
+                    norm_langs.append(code)
+
+        parsed_words = []
+        if isinstance(words, list):
+            for w in words:
+                if not isinstance(w, dict):
+                    continue
+                w_txt = str(w.get("punctuated_word") or w.get("word") or "").strip()
+                w_conf = float(w.get("confidence") or 0.0)
+                w_lang = _normalize_lang_code(w.get("language") or "")
+                if w_lang and w_lang not in norm_langs:
+                    norm_langs.append(w_lang)
+                if w_txt:
+                    parsed_words.append((w_txt, w_conf, w_lang))
+
         with self._lock:
             if self._aborted:
                 return None
             if is_final:
                 if clean:
                     self._final_segments.append(clean)
+                    if confidence > 0.0:
+                        self._final_confidences.append(float(confidence))
+                    if parsed_words:
+                        self._final_words.extend(parsed_words)
+                    for lg in norm_langs:
+                        if lg not in self._detected_languages:
+                            self._detected_languages.append(lg)
                 self._latest_interim = ""
+                self._latest_interim_confidence = 0.0
+                self._latest_interim_languages = []
                 if speech_final:
                     self._speech_final_received = True
             else:
                 self._latest_interim = clean
+                self._latest_interim_confidence = float(confidence) if clean else 0.0
+                self._latest_interim_languages = norm_langs if clean else []
             final_joined = " ".join(self._final_segments).strip()
             interim_cur = self._latest_interim
             ack_ev = self._finalize_ack_async
@@ -1423,23 +1513,88 @@ class DeepgramSession:
         with self._lock:
             return bool(self._final_segments or self._latest_interim)
 
+    def get_quality_metrics(self) -> dict:
+        with self._lock:
+            final_words = list(self._final_words)
+            final_confs = list(self._final_confidences)
+            langs = list(self._detected_languages)
+            has_final = bool(self._final_segments)
+            interim_conf = float(self._latest_interim_confidence)
+            interim_langs = list(self._latest_interim_languages)
+            has_interim = bool(self._latest_interim)
+
+        if not langs and interim_langs:
+            langs = interim_langs
+
+        word_confs = [c for _, c, _ in final_words if c > 0.0]
+        if word_confs:
+            avg_conf = sum(word_confs) / float(len(word_confs))
+            min_word_conf = min(word_confs)
+        elif final_confs:
+            avg_conf = sum(final_confs) / float(len(final_confs))
+            min_word_conf = min(final_confs)
+        elif has_interim and interim_conf > 0.0:
+            avg_conf = interim_conf
+            min_word_conf = interim_conf
+        else:
+            avg_conf = -1.0
+            min_word_conf = -1.0
+
+        return {
+            "avg_confidence": avg_conf,
+            "min_word_confidence": min_word_conf,
+            "word_count": len(final_words),
+            "languages": langs,
+            "has_final": has_final,
+        }
+
+    @staticmethod
+    def _merge_final_and_interim(final_joined: str, interim_cur: str) -> str:
+        if not final_joined:
+            return interim_cur
+        if not interim_cur:
+            return final_joined
+        f_tokens = [t for t in (_CMD_PUNCT_RE.sub("", w).lower() for w in final_joined.split()) if t]
+        raw_i_words = interim_cur.split()
+        i_nonempty = []
+        for idx, w in enumerate(raw_i_words):
+            tok = _CMD_PUNCT_RE.sub("", w).lower()
+            if tok:
+                i_nonempty.append((idx, tok))
+        if not i_nonempty:
+            return final_joined
+        clean_i = [tok for _, tok in i_nonempty]
+        max_k = min(len(f_tokens), len(clean_i))
+        overlap = 0
+        for k in range(max_k, 0, -1):
+            if f_tokens[-k:] == clean_i[:k]:
+                overlap = k
+                break
+        if overlap >= len(clean_i):
+            return final_joined
+        if overlap > 0:
+            start_idx = i_nonempty[overlap][0]
+            tail = " ".join(raw_i_words[start_idx:]).strip()
+            return f"{final_joined} {tail}".strip() if tail else final_joined
+        return f"{final_joined} {interim_cur}".strip()
+
     def finish_and_collect(self, timeout: float = DEEPGRAM_FINALIZE_TIMEOUT) -> str:
         self.request_finalize()
         self.done_event.wait(timeout=max(0.25, float(timeout) + 0.35))
         with self._lock:
             final_joined = " ".join(self._final_segments).strip()
             interim_cur = self._latest_interim.strip()
-        if final_joined and interim_cur and not final_joined.lower().endswith(interim_cur.lower()):
-            return f"{final_joined} {interim_cur}".strip()
-        return final_joined or interim_cur
+        return self._merge_final_and_interim(final_joined, interim_cur)
 
 
 class DeepgramNova3Streamer:
-    DEFAULT_KEYTERMS = (
+    CORE_KEYTERMS = (
         "Jarvis",
-        "Kaif Ansari",
         "Live Vision",
         "Agentic",
+    )
+
+    DEFAULT_KEYTERMS = (
         "WhatsApp",
         "Telegram",
         "GitHub",
@@ -1449,15 +1604,12 @@ class DeepgramNova3Streamer:
         "Brave",
         "Notepad",
         "Termux",
-        "rectangle",
-        "highlight",
-        "diagram",
-        "scoreboard",
-        "checklist",
-        "timer",
-        "kholo",
-        "band karo",
-        "samjhao",
+        "Spotify",
+        "Gmail",
+        "Windows",
+        "Python",
+        "ChatGPT",
+        "Gemini",
     )
 
     def __init__(
@@ -1465,12 +1617,14 @@ class DeepgramNova3Streamer:
         api_key: str = "",
         model: str = DEEPGRAM_MODEL,
         language: str = DEEPGRAM_LANGUAGE,
+        language_hints=DEEPGRAM_LANGUAGE_HINTS,
         sample_rate: int = STT_SAMPLE_RATE,
         endpointing_ms: int = DEEPGRAM_ENDPOINTING_MS,
     ):
         self.api_key = (api_key or DEEPGRAM_API_KEY or "").strip()
         self.model = str(model or "nova-3").strip()
         self.language = str(language or "multi").strip()
+        self.language_hints = tuple(str(h).strip().lower() for h in (language_hints or ()) if str(h).strip())
         self.sample_rate = int(sample_rate)
         self.endpointing_ms = int(endpointing_ms)
         self._header_kwarg = _connect_header_kwarg()
@@ -1478,6 +1632,7 @@ class DeepgramNova3Streamer:
         self._lock = threading.Lock()
         self._auth_cooldown_until = 0.0
         self._keyterms_supported = bool(DEEPGRAM_KEYTERMS_ENABLED)
+        self._language_hints_supported = bool(self.language_hints and self.language == "multi")
         self._loop = None
         self._thread = None
         self._started = False
@@ -1531,7 +1686,7 @@ class DeepgramNova3Streamer:
             self._started = self._loop is not None
             return self._loop
 
-    def _build_ws_url(self, keyterms: list, include_keyterms: bool) -> str:
+    def _build_ws_url(self, keyterms: list, include_keyterms: bool, include_language_hints: bool) -> str:
         params = [
             ("model", self.model),
             ("language", self.language),
@@ -1539,11 +1694,13 @@ class DeepgramNova3Streamer:
             ("sample_rate", str(self.sample_rate)),
             ("channels", "1"),
             ("interim_results", "true"),
-            ("punctuate", "true"),
             ("smart_format", "true"),
             ("endpointing", str(self.endpointing_ms)),
             ("vad_events", "true"),
         ]
+        if include_language_hints and self.language == "multi" and self.language_hints:
+            for hint in self.language_hints:
+                params.append(("language_hint", hint))
         if include_keyterms and keyterms:
             seen = set()
             added = 0
@@ -1562,7 +1719,13 @@ class DeepgramNova3Streamer:
     def _merge_keyterms(self, extra_hints) -> list:
         merged = []
         seen = set()
-        for src in (self.DEFAULT_KEYTERMS, get_active_window_keyterms(6), extra_hints or ()):
+        sources = (
+            self.CORE_KEYTERMS,
+            extra_hints or (),
+            get_active_window_keyterms(5),
+            self.DEFAULT_KEYTERMS,
+        )
+        for src in sources:
             for raw in src:
                 term = str(raw or "").strip()
                 low = term.lower()
@@ -1602,6 +1765,7 @@ class DeepgramNova3Streamer:
     async def _connect_ws(self, keyterms: list):
         with self._lock:
             use_kt = self._keyterms_supported
+            use_lh = self._language_hints_supported
 
         headers = {"Authorization": f"Token {self.api_key}"}
         connect_kwargs = {
@@ -1613,16 +1777,32 @@ class DeepgramNova3Streamer:
             "max_size": 2 * 1024 * 1024,
         }
 
-        url = self._build_ws_url(keyterms, include_keyterms=use_kt)
+        url = self._build_ws_url(keyterms, include_keyterms=use_kt, include_language_hints=use_lh)
         try:
             return await websockets.connect(url, **connect_kwargs)
         except Exception as e:
             code = _extract_ws_status_code(e)
+            if code == 400 and use_lh:
+                with self._lock:
+                    self._language_hints_supported = False
+                logger.warning("Deepgram rejected language_hint query param (400) — retrying without language_hint.")
+                retry_url = self._build_ws_url(keyterms, include_keyterms=use_kt, include_language_hints=False)
+                try:
+                    return await websockets.connect(retry_url, **connect_kwargs)
+                except Exception as e2:
+                    code2 = _extract_ws_status_code(e2)
+                    if code2 == 400 and use_kt:
+                        with self._lock:
+                            self._keyterms_supported = False
+                        logger.warning("Deepgram rejected keyterm query param (400) — retrying cleanly without keyterms.")
+                        bare_url = self._build_ws_url([], include_keyterms=False, include_language_hints=False)
+                        return await websockets.connect(bare_url, **connect_kwargs)
+                    raise
             if code == 400 and use_kt:
                 with self._lock:
                     self._keyterms_supported = False
                 logger.warning("Deepgram rejected keyterm query param (400) — retrying cleanly without keyterms.")
-                fallback_url = self._build_ws_url([], include_keyterms=False)
+                fallback_url = self._build_ws_url([], include_keyterms=False, include_language_hints=False)
                 return await websockets.connect(fallback_url, **connect_kwargs)
             raise
 
@@ -1698,12 +1878,31 @@ class DeepgramNova3Streamer:
                         channel = payload.get("channel") or {}
                         alts = channel.get("alternatives") or []
                         transcript = ""
+                        confidence = 0.0
+                        words = None
+                        languages = None
                         if alts and isinstance(alts[0], dict):
-                            transcript = str(alts[0].get("transcript") or "")
+                            alt0 = alts[0]
+                            transcript = str(alt0.get("transcript") or "")
+                            confidence = float(alt0.get("confidence") or 0.0)
+                            if isinstance(alt0.get("words"), list):
+                                words = alt0["words"]
+                            if isinstance(alt0.get("languages"), list):
+                                languages = alt0["languages"]
+                        if not languages and channel.get("detected_language"):
+                            languages = [channel.get("detected_language")]
                         is_final = bool(payload.get("is_final", False))
                         speech_final = bool(payload.get("speech_final", False))
                         from_finalize = bool(payload.get("from_finalize", False))
-                        session.record_transcript(transcript, is_final, speech_final, from_finalize)
+                        session.record_transcript(
+                            transcript,
+                            is_final,
+                            speech_final,
+                            from_finalize,
+                            confidence=confidence,
+                            words=words,
+                            languages=languages,
+                        )
                     elif msg_type == "Error":
                         desc = str(payload.get("description") or payload.get("message") or "Deepgram stream error")
                         logger.warning(f"Deepgram stream error: {desc}")
