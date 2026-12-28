@@ -527,7 +527,7 @@ def get_cached_elements_snapshot(source: str = "fast") -> list:
     out = []
     for el in els:
         item = dict(el)
-        if hwnd > 0 and not item.get("hwnd"):
+        if hwnd > 0 and "hwnd" not in item:
             item["hwnd"] = hwnd
         out.append(item)
     return out
@@ -1502,7 +1502,7 @@ def _detect_uia_elements_impl(
         else:
             elements.append(item_dict)
 
-    def bfs_walk(root_ctrl, max_depth=18, max_count=180):
+    def bfs_walk(root_ctrl, max_depth=18, max_count=180, force_hwnd=None):
         queue = deque([(root_ctrl, 0)])
         while queue and len(elements) < max_count and visited_nodes[0] < node_cap and time.perf_counter() <= deadline:
             ctrl, depth = queue.popleft()
@@ -1565,14 +1565,17 @@ def _detect_uia_elements_impl(
                             if dedup_key not in seen_keys:
                                 seen_keys.add(dedup_key)
                                 states = _extract_uia_states(child, role)
-                                _append_el({
+                                el_item = {
                                     "text": label,
                                     "bbox": (x1, y1, x2, y2),
                                     "role": clean_role,
                                     "source": "uia",
                                     "states": states,
                                     "value": val_text,
-                                })
+                                }
+                                if force_hwnd is not None:
+                                    el_item["hwnd"] = int(force_hwnd)
+                                _append_el(el_item)
 
                     if depth + 1 <= max_depth and role not in _LEAF_UIA_ROLES:
                         queue.append((child, depth + 1))
@@ -1613,7 +1616,7 @@ def _detect_uia_elements_impl(
                             continue
                         cls_name = (win.ClassName or "").strip()
                         if cls_name in extra_classes:
-                            bfs_walk(win, max_depth=6, max_count=total_cap)
+                            bfs_walk(win, max_depth=6, max_count=total_cap, force_hwnd=0)
                     except Exception:
                         continue
     except Exception as e:
@@ -1675,6 +1678,8 @@ def _merge_elements(text_els, uia_els, screen_size, fg_info):
         if not duplicate_uia:
             item = dict(u)
             item["zone"] = _assign_zone(item, screen_size, fg_info)
+            if item["zone"] == "TASKBAR":
+                item["hwnd"] = 0
             merged.append(item)
 
     for t in text_els:
@@ -1704,6 +1709,8 @@ def _merge_elements(text_els, uia_els, screen_size, fg_info):
         if not dup:
             item = dict(t)
             item["zone"] = _assign_zone(item, screen_size, fg_info)
+            if item["zone"] == "TASKBAR":
+                item["hwnd"] = 0
             merged.append(item)
 
     zone_order = {"DIALOG": 0, "TOP": 1, "MAIN": 2, "LEFT": 3, "RIGHT": 4, "TASKBAR": 5}
@@ -4279,3 +4286,19 @@ def get_vision_frame(
 def clear_vision_frame_buffer():
     with _VISION_LOCK:
         _VISION_FRAME_BUFFER.clear()
+
+
+def capture_canvas_verify_frame(max_width: int = 1280, quality: int = 84):
+    screenshot = _capture_rgb_raw()
+    if screenshot is None:
+        return None
+    img_b64, enc_w, enc_h = _encode_clean_jpeg(
+        screenshot,
+        max_width=max(640, int(max_width)),
+        quality=max(60, min(95, int(quality))),
+    )
+    return {
+        "img_b64": img_b64,
+        "screen_size": screenshot.size,
+        "encoded_size": (enc_w, enc_h),
+    }

@@ -1,6 +1,7 @@
 import queue
 import json
 import sys
+import time
 import zmq
 
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -25,10 +26,18 @@ class AgentZmqListener(QThread):
     def __init__(self):
         super().__init__()
         self.reply_queue = queue.Queue()
+        self.canvas_feedback_queue = queue.Queue()
         self._running = True
 
     def send_decision(self, payload: dict):
         self.reply_queue.put_nowait(payload)
+
+    def send_canvas_feedback(self, payload: dict):
+        if isinstance(payload, dict):
+            try:
+                self.canvas_feedback_queue.put_nowait(dict(payload))
+            except Exception:
+                pass
 
     def stop(self):
         self._running = False
@@ -61,12 +70,40 @@ class AgentZmqListener(QThread):
         except Exception:
             confirm_push.connect("tcp://127.0.0.1:5557")
 
+        canvas_push = context.socket(zmq.PUSH)
+        canvas_push.setsockopt(zmq.LINGER, 100)
+        canvas_push.setsockopt(zmq.SNDTIMEO, 200)
+        canvas_push.setsockopt(zmq.SNDHWM, 64)
+        try:
+            canvas_push.connect("tcp://127.0.0.1:5558")
+        except Exception:
+            pass
+
         poller = zmq.Poller()
         poller.register(sub_socket, zmq.POLLIN)
         poller.register(confirm_pull, zmq.POLLIN)
 
+        ready_at = time.monotonic() + 0.20
+        ready_sent = False
+
         while self._running:
             try:
+                if not ready_sent and time.monotonic() >= ready_at:
+                    ready_sent = True
+                    try:
+                        canvas_push.send_json({"event": "canvas_ready"}, flags=zmq.NOBLOCK)
+                    except Exception:
+                        pass
+
+                while not self.canvas_feedback_queue.empty():
+                    fb_data = self.canvas_feedback_queue.get_nowait()
+                    try:
+                        canvas_push.send_json(fb_data, flags=zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
+                    except Exception:
+                        pass
+
                 while not self.reply_queue.empty():
                     reply_data = self.reply_queue.get_nowait()
                     try:
@@ -191,6 +228,7 @@ class AgentZmqListener(QThread):
             sub_socket.close()
             confirm_pull.close()
             confirm_push.close()
+            canvas_push.close()
             context.term()
         except Exception:
             pass

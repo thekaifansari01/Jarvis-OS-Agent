@@ -84,11 +84,19 @@ _GUI_ACTION_VERB_RE = re.compile(
 )
 
 _CANVAS_STUDIO_RE = re.compile(
-    r"\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|"
-    r"pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|diff\s+card|svg|widget|step[_\s]?badge)\b|"
+    r"\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|er\s+diagram|uml\s+diagram|venn\s+diagram|wireframe|"
+    r"pomodoro|countdown\s+timer|stopwatch|scoreboard|checklist|sparkline|progress\s+bar|sticky\s+note|diff\s+card|bar\s+chart|pie\s+chart|line\s+graph|svg|widget|step[_\s]?badge)\b|"
     r"\b(architecture)\b.{0,35}\b(banao|bnao|bana\s*do|bnado|bna\s*do|draw|diagram|screen|samjhao|explain)\b|"
-    r"\b(screen|draw|banao|bnao)\b.{0,40}\b(architecture|diagram|flowchart|widget|scoreboard|checklist)\b|"
-    r"\b(timer|checklist|scoreboard|card|widget|diagram)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bnao|bana\s*do|bnado|bna\s*do|update|restyle|done|tick|mark|hata|hta|remove|reset)\b",
+    r"\b(screen|draw|banao|bnao)\b.{0,40}\b(architecture|diagram|flowchart|widget|scoreboard|checklist|chart|graph|plot|timeline|table|equation|formula|uml)\b|"
+    r"\b(chart|graph|plot|timeline|table|equation|formula|uml)\b.{0,35}\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen|banao|bnao|bana\s*do|bnado|draw|dikhao)\b|"
+    r"\b(timer|stopwatch|checklist|scoreboard|card|widget|diagram|chart|graph)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bnao|bana\s*do|bnado|bna\s*do|update|restyle|done|tick|mark|hata|hta|remove|reset|pause|resume)\b",
+    re.IGNORECASE,
+)
+
+_ADDITIVE_DRAW_RE = re.compile(
+    r"\b(also\s+(?:circle|highlight|point|mark|draw|add|show)|add\s+(?:another|one\s+more|a|an)|"
+    r"ek\s+aur|saath\s+mein|bhi\s+(?:circle|highlight|point|mark|draw|laga|dikha|banao|bnao)|"
+    r"(?:circle|highlight|arrow|box|spotlight)\s+bhi|keep\s+(?:the\s+)?(?:previous|old|existing|current))\b",
     re.IGNORECASE,
 )
 
@@ -146,7 +154,7 @@ _STALLING_ACTION_RE = re.compile(
 )
 
 _LEAKED_INTERNAL_TAG_RE = re.compile(
-    r"\[(?:ACTIVE_SCREEN|UPDATED_SCREEN|LIVE_VISION_SCREEN|LIVE_VISION_PREV_FRAME|CLEAN_INTENT|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
+    r"\[(?:ACTIVE_SCREEN|ACTIVE_SCREEN_CANVAS|UPDATED_SCREEN|LIVE_VISION_SCREEN|LIVE_VISION_PREV_FRAME|CLEAN_INTENT|OPEN_WINDOWS|TEXT_ONLY_GUI|SYSTEM(?:\s+CORRECTION)?|USER\s+MESSAGE|LIVE\s+FACTS)\][^\n]*",
     re.IGNORECASE,
 )
 
@@ -701,6 +709,10 @@ def _build_fast_draw_tool() -> dict:
                     "clear_first": {
                         "type": "boolean",
                         "description": "Clear previous canvas items before drawing.",
+                    },
+                    "keep_existing": {
+                        "type": "boolean",
+                        "description": "Set true to add new pointers without replacing previous fast_draw items.",
                     },
                     "ttl_seconds": {
                         "type": "number",
@@ -1779,12 +1791,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             and (not is_canvas_studio)
             and (_needs_screen_context(combined_query) or has_explicit_gui_action or routed_gui or is_draw_intent)
         )
+        needs_draw_grounding = (
+            FAST_GUI_ENABLED
+            and is_draw_intent
+            and (not is_proactive_reveal)
+            and (not is_canvas_studio)
+        )
         is_draw_only_snapshot = (
             is_draw_intent
             and (not _needs_screen_context(combined_query))
             and (not has_explicit_gui_action)
         )
-        skip_init_snapshot = is_gui_likely and _is_app_launch_first(raw_command)
+        skip_init_snapshot = (is_gui_likely or needs_draw_grounding) and _is_app_launch_first(raw_command)
         if is_gui_likely and not _GUI_FOLLOWUP_RE.search(combined_query):
             gui_hist = list(recent_messages[-4:])
             while gui_hist and gui_hist[0].get("role") != "user":
@@ -1832,10 +1850,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         initial_screen_img_b64 = None
         initial_vision_images: List[str] = []
 
-        if is_gui_likely and not skip_init_snapshot:
+        if (is_gui_likely or needs_draw_grounding) and not skip_init_snapshot:
             try:
                 from tools.SystemTools.GuiTools import get_fast_snapshot, sync_gui_aura_for_foreground
-                want_init_img = _can_use_fast_vision()
+                want_init_img = _can_use_fast_vision() and (not is_visual_qa)
                 snap = get_fast_snapshot(
                     max_age_s=6.0 if FAST_PREWARM_ENABLED else 0.0,
                     include_image=want_init_img,
@@ -1843,7 +1861,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
                 if snap:
                     no_target_app = bool(snap.get("no_target_app", False))
-                    if not is_remote_silent and not no_target_app and not is_draw_only_snapshot:
+                    if not is_remote_silent and not no_target_app and not is_draw_only_snapshot and not is_visual_qa:
                         sync_gui_aura_for_foreground(
                             active=True,
                             mode="gui",
@@ -1862,7 +1880,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         screen_lines.append(f"[OPEN_WINDOWS] {snap['open_windows_hint']}")
                     if not no_target_app and want_init_img and snap.get("img_b64"):
                         initial_screen_img_b64 = snap["img_b64"]
-                    elif not no_target_app:
+                    elif not no_target_app and not is_visual_qa:
                         screen_lines.append(_FAST_TEXT_ONLY_NOTICE)
                     initial_screen_block = "\n".join(screen_lines)
             except Exception as snap_err:
@@ -2374,6 +2392,14 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         })
                         needs_next_turn = True
                         continue
+
+                    if (
+                        str(draw_args.get("action") or "draw").strip().lower() == "draw"
+                        and "keep_existing" not in draw_args
+                        and not bool(draw_args.get("clear_first", False))
+                        and _ADDITIVE_DRAW_RE.search(combined_query)
+                    ):
+                        draw_args["keep_existing"] = True
 
                     draw_detail = _describe_fast_draw_call(draw_args)
                     if not is_remote_silent:

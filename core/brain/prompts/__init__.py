@@ -73,20 +73,20 @@ def infer_domains_from_command(command: str) -> List[str]:
 
     is_canvas_cmd = bool(
         re.search(
-            r"\b(screen[_\s]?canvas|screen[_\s]?draw|flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|spotlight|step[_\s]?badge|laser\s+pointer|focus[_\s]?dot|diff\s+card|overlay)\b",
+            r"\b(screen[_\s]?canvas|screen[_\s]?draw|flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|er\s+diagram|uml\s+diagram|venn\s+diagram|wireframe|pomodoro|countdown\s+timer|stopwatch|scoreboard|checklist|sparkline|progress\s+bar|sticky\s+note|spotlight|step[_\s]?badge|laser\s+pointer|focus[_\s]?dot|diff\s+card|bar\s+chart|pie\s+chart|line\s+graph|overlay)\b",
             cmd,
         )
         or (
-            re.search(r"\b(timer)\b", cmd)
-            and re.search(r"\b(laga|banao|bana|start|set|reset|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b", cmd)
+            re.search(r"\b(timer|stopwatch)\b", cmd)
+            and re.search(r"\b(laga|banao|bana|start|set|reset|pause|resume|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b", cmd)
         )
         or (
             re.search(
-                r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|architecture|svg|widget|card|arrow|ripple|laser|tutorial)\b",
+                r"\b(draw|sketch|annotate|highlight|circle|restyle|visualize|diagram|architecture|svg|widget|card|arrow|ripple|laser|tutorial|chart|graph|plot|timeline|table|equation|formula|uml)\b",
                 cmd,
             )
             and re.search(
-                r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|corner|center|on\s+screen|screen\s+p(?:ar|e)|banao|bnao|bana\s*do|bnado)\b",
+                r"\b(screen|desktop|overlay|canvas|live|floating|top[\s_-]?right|top[\s_-]?left|bottom[\s_-]?right|bottom[\s_-]?left|corner|center|on\s+screen|screen\s+p(?:ar|e)|banao|bnao|bana\s*do|bnado|dikhao|dikha\s*do)\b",
                 cmd,
             )
         )

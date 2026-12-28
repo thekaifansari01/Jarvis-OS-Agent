@@ -738,6 +738,27 @@ class ContextMemory:
             logger.warning(f"LTM facts block error: {e}")
         return ""
 
+    def _get_active_canvas_block(self) -> str:
+        try:
+            from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
+            snap = get_canvas_state_snapshot()
+            count = int(snap.get("count") or 0)
+            if count <= 0:
+                return ""
+            items = snap.get("items") or []
+            lines = [
+                f"[ACTIVE_SCREEN_CANVAS] ({count} active | visible={snap.get('visible', True)} | capture_excluded={snap.get('exclude_from_capture', True)})"
+            ]
+            for it in items[:8]:
+                ttl_s = it.get("ttl_remaining_s")
+                ttl_tag = f"ttl={ttl_s}s" if ttl_s is not None else "sticky"
+                lines.append(f"- {it.get('summary', it.get('id', 'item'))} [group={it.get('group', 'default')}, {ttl_tag}]")
+            if count > 8:
+                lines.append(f"- (+{count - 8} more items; call screen_canvas(action='list') for full list)")
+            return "\n".join(lines)
+        except Exception:
+            return ""
+
     def get_ephemeral_context(self, mode: str = "agentic", current_command: str = "") -> str:
         user_name = os.getenv("USER_NAME", "Sir")
         now = datetime.now()
@@ -762,6 +783,9 @@ class ContextMemory:
                 blocks.append(
                     f"[PENDING_PROACTIVE_INBOX] {len(unrevealed_items)} unread alert(s): {inbox_summary}"
                 )
+            canvas_block = self._get_active_canvas_block()
+            if canvas_block:
+                blocks.append(canvas_block)
             return "\n".join(blocks)
 
         with self._lock:
@@ -839,6 +863,9 @@ class ContextMemory:
             f"- Mode: {current_mode}\n"
             f"- Pending Confirmation: {confirm_str}"
         )
+        canvas_block = self._get_active_canvas_block()
+        if canvas_block:
+            blocks.append(canvas_block)
         if beh_block:
             blocks.append(f"[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]\n{beh_block}")
         if ltm_block:
@@ -937,6 +964,9 @@ class ContextMemory:
             f"- Mode: {current_mode}\n"
             f"- Pending Confirmation: {confirm_str}"
         )
+        canvas_block = self._get_active_canvas_block()
+        if canvas_block:
+            blocks.append(canvas_block)
         if ltm_block:
             blocks.append(ltm_block)
 

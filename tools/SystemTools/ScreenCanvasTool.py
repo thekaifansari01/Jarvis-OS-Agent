@@ -1,10 +1,12 @@
 import ctypes
 import difflib
 import json
+import os
 import platform
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -50,7 +52,10 @@ _AGENTIC_ALLOWED_TYPES = frozenset({
     "laser",
     "focus_dot",
     "svg",
+    "image",
 })
+
+_ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 
 _WIDGET_VARIANTS = frozenset({
     "scoreboard",
@@ -350,6 +355,53 @@ def resync_screen_canvas() -> dict:
     }
 
 
+def handle_canvas_feedback(payload: dict) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    event = str(payload.get("event") or "").strip().lower()
+    now = time.monotonic()
+
+    if event == "user_cleared":
+        group = str(payload.get("group") or "").strip()
+        with _STATE_LOCK:
+            _prune_expired_locked(now)
+            if group:
+                for k in [k for k, v in _SCENE_ITEMS.items() if v.get("group") == group]:
+                    _SCENE_ITEMS.pop(k, None)
+            else:
+                _SCENE_ITEMS.clear()
+        logger.info(f"ScreenCanvas synced user clear from overlay (group='{group or 'all'}').")
+        return True
+
+    if event == "user_removed":
+        raw_ids = payload.get("ids") or []
+        if payload.get("id"):
+            raw_ids = list(raw_ids) + [payload["id"]]
+        targets = {str(rid).strip() for rid in raw_ids if rid}
+        group = str(payload.get("group") or "").strip()
+        with _STATE_LOCK:
+            _prune_expired_locked(now)
+            if group:
+                for k, v in _SCENE_ITEMS.items():
+                    if v.get("group") == group:
+                        targets.add(k)
+            for k in targets:
+                _SCENE_ITEMS.pop(k, None)
+        logger.info(f"ScreenCanvas synced user removal from overlay ({len(targets)} item(s)).")
+        return True
+
+    if event == "canvas_ready":
+        with _STATE_LOCK:
+            _prune_expired_locked(now)
+            needs_sync = bool(_SCENE_ITEMS) or (not _SCENE_VISIBLE) or (not _SCENE_EXCLUDE_CAPTURE)
+        if needs_sync:
+            res = resync_screen_canvas()
+            logger.info(f"ScreenCanvas auto-resynced on overlay ready: {res.get('summary', '')}")
+        return True
+
+    return False
+
+
 def _next_item_id(prefix: str = "item") -> str:
     global _ID_SEQ
     with _STATE_LOCK:
@@ -483,6 +535,25 @@ def _resolve_element_bbox(
     return None, None, None, f"Could not resolve element_id={element_id} expected_text='{exp_clean}' (cached={len(elements)})."
 
 
+_SVG_RGBA_ATTR_RE = re.compile(
+    r'\b(fill|stroke)\s*=\s*"rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*([0-9]*\.?[0-9]+)\s*\)"',
+    re.IGNORECASE,
+)
+_SVG_TINY_UNSUPPORTED_RE = re.compile(
+    r"(<\s*(?:marker|filter|style|clippath)\b|\bmarker-(?:end|start|mid)\s*=)",
+    re.IGNORECASE,
+)
+
+
+def _convert_svg_rgba_match(match: re.Match) -> str:
+    prop = match.group(1).lower()
+    r = max(0, min(255, int(match.group(2))))
+    g = max(0, min(255, int(match.group(3))))
+    b = max(0, min(255, int(match.group(4))))
+    a = max(0.0, min(1.0, float(match.group(5))))
+    return f'{prop}="#{r:02x}{g:02x}{b:02x}" {prop}-opacity="{a:.3f}"'
+
+
 def sanitize_svg_markup(raw_svg: Any) -> Tuple[str, Optional[str]]:
     if not isinstance(raw_svg, str) or not raw_svg.strip():
         return "", "SVG item requires a non-empty 'svg' string."
@@ -497,8 +568,24 @@ def sanitize_svg_markup(raw_svg: Any) -> Tuple[str, Optional[str]]:
     s = _SVG_EVENT_ATTR_RE.sub("", s)
     s = _SVG_EXT_HREF_RE.sub("", s)
     s = _SVG_URL_EXT_RE.sub("none", s)
+    s = _SVG_RGBA_ATTR_RE.sub(_convert_svg_rgba_match, s)
     if "<svg" not in s.lower():
         return "", "SVG markup became empty after security sanitization."
+    bad_tiny = _SVG_TINY_UNSUPPORTED_RE.search(s)
+    if bad_tiny:
+        tok = bad_tiny.group(1).strip()
+        return "", (
+            f"Unsupported Qt SVG Tiny 1.2 feature '{tok}'. "
+            "Remove <marker>/<filter>/<style>/<clipPath>; draw arrowheads with <polygon> and use inline hex attributes, "
+            "or render a PNG via run_python_code and display with type='image'."
+        )
+    try:
+        root = ET.fromstring(s)
+        tag_local = root.tag.split("}")[-1].lower() if isinstance(root.tag, str) else ""
+        if tag_local != "svg":
+            return "", "SVG root element must be <svg>."
+    except ET.ParseError as exc:
+        return "", f"Invalid SVG XML ({exc}). Escape '&' as '&amp;' and verify all tags are properly closed."
     return s.strip(), None
 
 
@@ -647,7 +734,7 @@ def _prepare_item(
             if e_hwnd and resolved_hwnd is None:
                 resolved_hwnd = e_hwnd
 
-    if kind in ("card", "label"):
+    if kind in ("card", "label", "image"):
         t_eid = item.pop("target_element_id", None)
         t_exp = str(item.pop("target_expected_text", "") or "").strip()
         if t_eid is not None or t_exp:
@@ -672,6 +759,19 @@ def _prepare_item(
             return None, f"Item '{item_id}' (svg): {svg_err}"
         item["svg"] = clean_svg
 
+    elif kind == "image":
+        raw_path = str(item.get("path") or item.get("file_path") or "").strip()
+        if not raw_path:
+            return None, f"Item '{item_id}' (image) requires a local file 'path'."
+        abs_path = os.path.abspath(raw_path.replace("\\", "/"))
+        if not os.path.isfile(abs_path):
+            return None, f"Item '{item_id}' (image) file not found: '{abs_path}'."
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext not in _ALLOWED_IMAGE_EXTS:
+            return None, f"Item '{item_id}' (image) unsupported extension '{ext}'. Use PNG/JPG/WEBP."
+        item["path"] = abs_path
+        item.pop("file_path", None)
+
     elif kind == "widget":
         variant = str(item.get("variant") or "scoreboard").strip().lower()
         if variant not in _WIDGET_VARIANTS:
@@ -684,6 +784,8 @@ def _prepare_item(
             item["duration_s"] = _clamp_f(item.get("duration_s", 60.0), 1.0, 86400.0, 60.0)
             t_mode = str(item.get("mode") or "down").strip().lower()
             item["mode"] = t_mode if t_mode in ("down", "up") else "down"
+            if "paused" in item:
+                item["paused"] = bool(item["paused"])
 
     elif kind == "diagram":
         nodes = item.get("nodes")
@@ -692,6 +794,8 @@ def _prepare_item(
         item["nodes"] = [n for n in nodes if isinstance(n, dict)]
         if isinstance(item.get("edges"), list):
             item["edges"] = [e for e in item["edges"] if isinstance(e, dict)]
+        if isinstance(item.get("groups"), list):
+            item["groups"] = [g for g in item["groups"] if isinstance(g, dict)]
         direction = str(item.get("direction") or "lr").strip().lower()
         item["direction"] = direction if direction in ("lr", "tb") else "lr"
 
@@ -750,7 +854,11 @@ def _summarize_item(item: dict) -> str:
             return f"{item['id']}:progress('{txt[:20]}' {int(round((val / mx) * 100.0))}%)"
         if variant == "timer":
             dur = int(round(_clamp_f(item.get("duration_s", 60.0), 1.0, 86400.0, 60.0)))
-            return f"{item['id']}:timer('{txt[:20]}' {dur}s)"
+            p_tag = " PAUSED" if item.get("paused") else ""
+            return f"{item['id']}:timer('{txt[:20]}' {dur}s{p_tag})"
+    if kind == "image":
+        fname = os.path.basename(str(item.get("path") or ""))[:26]
+        return f"{item['id']}:image('{txt[:22] or fname}')"
     if txt:
         return f"{item['id']}:{kind}('{txt[:28]}')"
     return f"{item['id']}:{kind}"
@@ -876,6 +984,90 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
 
     if action == "resync":
         return resync_screen_canvas()
+
+    if action == "verify":
+        snap = get_canvas_state_snapshot()
+        if not snap["visible"]:
+            msg = "Canvas is currently hidden (visible=False); make it visible before verifying."
+            return {
+                "ok": False,
+                "status": "error",
+                "summary": msg,
+                "observation": f"Observation: Error -> {msg}",
+                "item_ids": [],
+                "active_count": snap["count"],
+            }
+        try:
+            from tools.SystemTools import GuiTools
+            if not GuiTools.is_gui_vision_enabled():
+                msg = f"Active model is text-only; visual verify skipped ({snap['count']} active item(s))."
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "summary": msg,
+                    "observation": f"Observation: {msg}",
+                    "item_ids": [it["id"] for it in snap["items"]],
+                    "active_count": snap["count"],
+                }
+        except Exception as e:
+            msg = f"Canvas verify unavailable: {e}"
+            return {
+                "ok": False,
+                "status": "error",
+                "summary": msg,
+                "observation": f"Observation: Error -> {msg}",
+                "item_ids": [],
+                "active_count": snap["count"],
+            }
+
+        with _STATE_LOCK:
+            was_excluded = bool(_SCENE_EXCLUDE_CAPTURE)
+
+        frame = None
+        try:
+            if was_excluded:
+                _publish_canvas_payload({
+                    "action": "visibility",
+                    "exclude_from_capture": False,
+                })
+                time.sleep(0.18)
+            frame = GuiTools.capture_canvas_verify_frame(max_width=1280, quality=84)
+        finally:
+            if was_excluded:
+                _publish_canvas_payload({
+                    "action": "visibility",
+                    "exclude_from_capture": True,
+                })
+                time.sleep(0.04)
+
+        if not frame or not frame.get("img_b64"):
+            msg = "Failed to capture screen for canvas verification."
+            return {
+                "ok": False,
+                "status": "error",
+                "summary": msg,
+                "observation": f"Observation: Error -> {msg}",
+                "item_ids": [],
+                "active_count": snap["count"],
+            }
+
+        item_desc = ", ".join(it["summary"] for it in snap["items"][:8]) or "empty"
+        sz = frame["screen_size"]
+        obs = (
+            f"Observation: Clean canvas verification screenshot attached (capture exclusion restored) | "
+            f"Screen: {sz[0]}x{sz[1]} | Active ({snap['count']}): {item_desc}. "
+            f"Inspect layout, legibility, and alignment; if anything overlaps or clips, fix via 'update' or 'draw'."
+        )
+        return {
+            "ok": True,
+            "status": "ok",
+            "type": "image_payload",
+            "data": [{"mime_type": "image/jpeg", "data": frame["img_b64"]}],
+            "summary": f"Captured visual verification frame ({snap['count']} item(s)).",
+            "observation": obs,
+            "item_ids": [it["id"] for it in snap["items"]],
+            "active_count": snap["count"],
+        }
 
     if action == "list":
         snap = get_canvas_state_snapshot()
@@ -1056,6 +1248,15 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
                         continue
                     p_out["svg"] = clean_svg
 
+                if "path" in p_out or "file_path" in p_out:
+                    raw_p = str(p_out.pop("file_path", None) or p_out.get("path") or "").strip()
+                    abs_p = os.path.abspath(raw_p.replace("\\", "/")) if raw_p else ""
+                    ext = os.path.splitext(abs_p)[1].lower() if abs_p else ""
+                    if not abs_p or not os.path.isfile(abs_p) or ext not in _ALLOWED_IMAGE_EXTS:
+                        errors.append(f"Invalid image path '{raw_p}'.")
+                        continue
+                    p_out["path"] = abs_p
+
                 ref_cm = str(p_out.get("coord_mode") or _SCENE_ITEMS[matched_ids[0]].get("coord_mode") or "px").strip().lower()
                 if ref_cm not in ("px", "norm"):
                     ref_cm = "px"
@@ -1101,6 +1302,17 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
                         entry["coord_mode"] = p_out["coord_mode"]
                     stored_p = entry.get("payload")
                     if isinstance(stored_p, dict):
+                        if "anchor" in p_out and not any(k in p_out for k in ("x", "y", "bbox")):
+                            stored_p.pop("x", None)
+                            stored_p.pop("y", None)
+                            stored_p.pop("bbox", None)
+                        elif ("x" in p_out or "y" in p_out) and "bbox" not in p_out:
+                            stored_p.pop("anchor", None)
+                            stored_p.pop("bbox", None)
+                        elif "bbox" in p_out:
+                            stored_p.pop("anchor", None)
+                            stored_p.pop("x", None)
+                            stored_p.pop("y", None)
                         for pk, pv in p_out.items():
                             if pk not in ("id", "animate", "tween_ms", "reset_timer"):
                                 stored_p[pk] = pv
@@ -1214,7 +1426,9 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
             }
 
         clear_first = bool(cmd.get("clear_first", False))
-        replace_group = str(cmd.get("replace_group") or ("fast_draw" if (is_fast and not clear_first) else "")).strip()
+        keep_existing = bool(cmd.get("keep_existing", False))
+        default_replace = "fast_draw" if (is_fast and not clear_first and not keep_existing) else ""
+        replace_group = str(cmd.get("replace_group") or default_replace).strip()
 
         active_cnt = _record_drawn_items(prepared, clear_first=clear_first, replace_group=replace_group)
         draw_payload = {
@@ -1253,7 +1467,7 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
             "active_count": active_cnt,
         }
 
-    msg = f"Unsupported canvas action '{action}'. Use: draw, update, remove, clear, list, visibility, resync."
+    msg = f"Unsupported canvas action '{action}'. Use: draw, update, remove, clear, list, visibility, verify, resync."
     return {
         "ok": False,
         "status": "error",

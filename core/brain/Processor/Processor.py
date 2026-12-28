@@ -197,7 +197,9 @@ class GenericSemanticRouter:
         except Exception:
             pass
 
-        user_content = f"[RECENT CONVERSATION HISTORY]\n{trimmed_history}\n\n[USER COMMAND]\n\"{command}\""
+        canvas_summary = _get_active_canvas_router_hint()
+        canvas_part = f"\n\n[ACTIVE_SCREEN_CANVAS]\n{canvas_summary}" if canvas_summary else ""
+        user_content = f"[RECENT CONVERSATION HISTORY]\n{trimmed_history}{canvas_part}\n\n[USER COMMAND]\n\"{command}\""
 
         def _post_router_call(session_obj, endpoint_url, model_name):
             req_body = {
@@ -377,14 +379,51 @@ _TIER1_AGENTIC_PATTERNS = [
     r'\b(how\s+to).{0,30}(code|build|fix|error|debug|install)\b',
     r'\b(kaise).{0,30}(code|banayein|fix|error|install)\b',
     r'\bhttps?://\S+\b.{0,30}\b(read|summarize|scrape|explain|padho)\b',
-    r'\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|svg|wireframe|pomodoro|countdown\s+timer|scoreboard|checklist|sparkline|diff\s+card|step\s*\d+\s*badge)\b',
+    r'\b(flowchart|architecture\s+diagram|system\s+diagram|mind\s*map|sequence\s+diagram|er\s+diagram|uml\s+diagram|venn\s+diagram|bar\s+chart|pie\s+chart|line\s+graph|svg|wireframe|pomodoro|countdown\s+timer|stopwatch|scoreboard|checklist|sparkline|progress\s+bar|sticky\s+note|diff\s+card|step\s*\d+\s*badge)\b',
     r'\b(architecture)\b.{0,35}\b(banao|bnao|bana\s*do|bnado|bna\s*do|draw|diagram|screen|samjhao|explain)\b',
-    r'\b(diagram|flowchart|widget|card|graph|chart|wireframe|sketch)\b.{0,45}\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen|banao|bnao|bana\s*do|bnado|bna\s*do|draw)\b',
-    r'\b(timer)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bnao|bana\s*do|bnado|start|set|reset|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b',
-    r'\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen).{0,45}\b(architecture|diagram|flowchart|widget|timer|scoreboard|checklist|card|graph|chart|sketch|tutorial|step\s+by\s+step)\b',
-    r'\b(restyle|update|change\s+color|move|rename|reset|tick|done\s+mark|mark\s+done|hata|hta|remove).{0,30}\b(card|widget|scoreboard|checklist|timer|diagram|canvas|overlay)\b',
-    r'\b(card|widget|scoreboard|checklist|timer|diagram)\b.{0,35}\b(done\s+mark|mark\s+done|tick|update|restyle|color|hata|hta|remove|reset)\b',
+    r'\b(diagram|flowchart|widget|card|graph|chart|plot|timeline|table|equation|formula|uml|wireframe|sketch)\b.{0,45}\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen|banao|bnao|bana\s*do|bnado|bna\s*do|draw|dikhao|dikha\s*do)\b',
+    r'\b(timer|stopwatch)\b.{0,35}\b(laga\s*do|lagado|lagao|banao|bnao|bana\s*do|bnado|start|set|reset|pause|resume|hata|hta|remove|band|minute|min|sec|top|bottom|screen)\b',
+    r'\b(screen\s+(?:pe|par)|on\s+(?:my\s+|the\s+)?screen).{0,45}\b(architecture|diagram|flowchart|widget|timer|stopwatch|scoreboard|checklist|card|graph|chart|plot|timeline|table|equation|formula|sketch|tutorial|step\s+by\s+step)\b',
+    r'\b(restyle|update|change\s+color|move|rename|reset|pause|resume|tick|done\s+mark|mark\s+done|hata|hta|remove).{0,30}\b(card|widget|scoreboard|checklist|timer|stopwatch|diagram|chart|graph|canvas|overlay)\b',
+    r'\b(card|widget|scoreboard|checklist|timer|stopwatch|diagram|chart|graph)\b.{0,35}\b(done\s+mark|mark\s+done|tick|update|restyle|color|hata|hta|remove|reset|pause|resume)\b',
 ]
+
+_ACTIVE_CANVAS_FOLLOWUP_RE = re.compile(
+    r'\b(pause|resume|restyle|recolor|reposition|resize|relocate|'
+    r'color\s+(?:change|badal|badlo|kar|kr)|rang\s+(?:badal|badlo|change)|'
+    r'(?:cyan|violet|purple|green|mint|amber|red|coral|blue|yellow|gold|pink|white)\s+(?:kar|kr|bana|color)|'
+    r'score\s+(?:badha|kam|update|change|kar|kr|\+|-|\d)|'
+    r'(?:done|tick|check|uncheck|complete)\s+(?:mark|kar|kr)|mark\s+(?:as\s+)?(?:done|complete)|'
+    r'(?:left|right|center|centre|top|bottom|upar|neeche|niche|side)\s+(?:mein|me|pe|par)?\s*(?:move|shift|khiska|rakh|le\s*ja|kar|kr)|'
+    r'(?:ise|isko|isse|ye|yeh|usko|use|isey)\s+(?:thoda\s+)?(?:bada|chota|chhota|hata|hta|remove|delete|pause|resume|reset|update|move|shift|hide|show|chupa|dikha))\b',
+    re.IGNORECASE,
+)
+
+_ACTIVE_CANVAS_EXCLUDE_RE = re.compile(
+    r'\b(volume|awaaz|sound|brightness|window|tab|tabs|chrome|brave|notepad|vscode|spotify|youtube|video|song|music|gana|track)\b',
+    re.IGNORECASE,
+)
+
+
+def _get_active_canvas_router_hint() -> str:
+    try:
+        from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
+        snap = get_canvas_state_snapshot()
+        count = int(snap.get("count") or 0)
+        if count <= 0:
+            return ""
+        summaries = [it.get("summary", it.get("id", "")) for it in (snap.get("items") or [])[:5]]
+        return f"{count} active item(s): {', '.join(summaries)}"
+    except Exception:
+        return ""
+
+
+def _is_active_canvas_followup(cmd_lower: str) -> bool:
+    if not cmd_lower or _ACTIVE_CANVAS_EXCLUDE_RE.search(cmd_lower):
+        return False
+    if not _ACTIVE_CANVAS_FOLLOWUP_RE.search(cmd_lower):
+        return False
+    return bool(_get_active_canvas_router_hint())
 
 _TIER1_EXPLICIT_AGENTIC_RE = re.compile(
     r'\bagentic\b|'
@@ -439,6 +478,9 @@ def _classify_local_route_confident(command: str) -> Optional[str]:
     for pattern in _TIER1_AGENTIC_PATTERNS:
         if re.search(pattern, cmd_lower):
             return "AGENTIC"
+
+    if _is_active_canvas_followup(cmd_lower):
+        return "AGENTIC"
 
     has_chain = bool(re.search(r'\b(then|phir|fir|baad\s+mein|uske\s+baad)\b', cmd_lower))
     if has_chain and len(cmd_lower) > 95:
@@ -1178,6 +1220,9 @@ def get_route_decision(command: str, memory_instance=None) -> str:
     if local_confident_route:
         local_ms = (time.perf_counter() - t_local) * 1000.0
         local_domains = normalize_domains(None, command)
+        if local_confident_route == "AGENTIC" and _is_active_canvas_followup(cmd_lower):
+            if "screen_canvas" not in local_domains:
+                local_domains = ["screen_canvas"] + [d for d in local_domains if d != "general_none"]
         if memory_instance and hasattr(memory_instance, "ephemeral"):
             memory_instance.ephemeral["current_english_query"] = command
             memory_instance.ephemeral["current_domain"] = select_behavioral_domain(local_domains)

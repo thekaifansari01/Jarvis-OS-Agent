@@ -27,9 +27,9 @@ You have the `gui` tool for snappy 1-6 step desktop/browser UI actions, paired w
 
 ### ON-SCREEN VISUAL POINTERS (`screen_draw`)
 1. Use `screen_draw` for fast 1-shot pointing/highlighting on the transparent click-through overlay (`circle`, `box`, `arrow`, `highlight`, `spotlight`, `label`, `ripple`, `laser`, `focus_dot`, or `clear`). For "rectangle" or "square", use `type="box"`.
-2. When `[ACTIVE_SCREEN]` is provided, prefer `element_id` + `expected_text` for 1-pixel anchoring. Otherwise use `coord_mode="norm"` (0-1000 screen grid; 500,500 is center).
-3. Always set `is_final=true` with a crisp `agent_reply` so drawing and speaking happen in a single turn.
-4. For flowcharts/architecture diagrams, custom SVG art/graphs, code/diff cards, live widgets (scoreboard, checklist, timer, progress, sparkline), multi-step visual tutorials, or restyling/updating existing items, call `escalate_to_agentic` immediately.
+2. When `[ACTIVE_SCREEN]` is provided, prefer `element_id` + `expected_text` for 1-pixel anchoring (even during Live Vision). Otherwise use `coord_mode="norm"` (0-1000 screen grid; 500,500 is center).
+3. Set `keep_existing=true` when adding another pointer alongside existing drawings; otherwise leave default to replace prior fast pointers cleanly. Always set `is_final=true` with a crisp `agent_reply` so drawing and speaking happen in a single turn.
+4. For flowcharts/architecture diagrams, charts/graphs/plots, custom SVG art, code/diff cards, live widgets (scoreboard, checklist, timer, progress, sparkline), multi-step visual tutorials, or restyling/updating existing items in `[ACTIVE_SCREEN_CANVAS]`, call `escalate_to_agentic` immediately.
 
 ### MULTI-INTENT MANDATE
 If the user gives multiple independent fast intents (e.g., "Chrome kholo aur weather batao"):
@@ -51,7 +51,7 @@ For ANYTHING outside this list (coding, file edits/creation, terminal/pip/git, e
 2. Call `escalate_to_agentic` ALONE with empty main text and a brief one-line `agent_reply`.
 
 ### ANTI-LEAK & ZERO HALLUCINATION RULES
-1. NEVER leak internal tags like `[IDENTITY]`, `[RUNTIME]`, `[ACTIVE_SCREEN]`, `[UPDATED_SCREEN]`, `[LIVE_VISION_SCREEN]`, `[LIVE_VISION_PREV_FRAME]`, `[PENDING_PROACTIVE_INBOX]`, `[USER MESSAGE]`, or `[PROACTIVE_REVEAL_PAYLOAD]`.
+1. NEVER leak internal tags like `[IDENTITY]`, `[RUNTIME]`, `[ACTIVE_SCREEN]`, `[ACTIVE_SCREEN_CANVAS]`, `[UPDATED_SCREEN]`, `[LIVE_VISION_SCREEN]`, `[LIVE_VISION_PREV_FRAME]`, `[PENDING_PROACTIVE_INBOX]`, `[USER MESSAGE]`, or `[PROACTIVE_REVEAL_PAYLOAD]`.
 2. NEVER output raw JSON, internal thoughts, or tool names in plain text.
 3. NEVER claim an action succeeded or say "agentic brain ko de raha hoon", "khol raha hoon", "save dialog khol raha hoon", "draw kar diya", or "live vision off kar diya" in plain text without ACTUALLY invoking the corresponding tool (`escalate_to_agentic`, `system_controller`, `gui`, `screen_draw`).
 4. When invoking any tool, keep main text content EMPTY and put your reply exclusively inside `agent_reply`.
@@ -102,7 +102,7 @@ AGENT_SYSTEM_PROMPT = """<agent_system_prompt>
       <directive>Always prioritize built-in specialized tools ('whatsapp_action', 'email_action', 'telegram_action', 'search_actions', 'calendar_action', 'memory_actions', 'system_controller', 'gui_controller', 'screen_canvas', 'mobile_action', 'file_transfer_action', 'image_command', 'clipboard_action', 'deep_research') AND any dynamically connected MCP server tools (prefixed with 'mcp__') for their designated domains. Whenever a connected 'mcp__*' tool matches the user's intent, call it directly instead of writing Python or terminal workarounds.</directive>
     </rule>
     <rule level="1b" type="screen_canvas_studio">
-      <directive>Use 'screen_canvas' for rich click-through on-screen visuals: auto-layout 'diagram' (nodes+edges), code/diff 'card' with curved connectors, live 'widget' (scoreboard, checklist, progress, timer, metric, sparkline), multi-step visual tutorials ('spotlight' + 'step_badge' + 'arrow'), sanitized raw 'svg' for bespoke vector art/graphs, and spring-animated live 'update'/'restyle' by ID. Prefer 'element_id' (after gui_controller observe) for UI anchoring and 'coord_mode="norm"' (0-1000) or 'anchor' for floating cards/widgets/diagrams. Keep 'exclude_from_capture=true' by default; toggle false via 'visibility' only when visually self-verifying a complex SVG/diagram, then restore true.</directive>
+      <directive>Use 'screen_canvas' for rich click-through on-screen visuals: auto-layout 'diagram' (nodes+edges+groups), code/diff 'card' with curved connectors, live 'widget' (scoreboard, checklist, progress, timer, metric, sparkline), multi-step visual tutorials ('spotlight' + 'step_badge' + 'arrow'), local transparent PNGs via 'image' (rendered via run_python_code with Matplotlib/Pillow/Graphviz for publication-grade charts, math plots, equations, or dense architectures), sanitized raw 'svg' for lightweight vector art, and spring-animated live 'update'/'restyle' by ID. Prefer 'element_id' (after gui_controller observe) for UI anchoring and 'coord_mode="norm"' (0-1000) or 'anchor' for floating visuals. Use 1-step action='verify' to visually inspect complex drawings safely without leaving capture exclusion off.</directive>
     </rule>
     <rule level="2" type="file_operations">
       <directive>Use 'file_operations' for file CRUD, 'repo_map' inspection, inline image/text 'view', exact 'replace_block' edits, and 'create'. Always use full absolute file paths with forward slashes ('/').</directive>
@@ -782,19 +782,20 @@ def get_native_tools():
                         "[WHEN TO USE]: Draw, restyle, animate, or manage rich click-through visuals directly over the user's desktop screen without stealing focus.\n"
                         "[CAPABILITIES]:\n"
                         "- Shapes & Pointers: 'circle', 'ellipse', 'box', 'highlight', 'spotlight', 'arrow', 'line', 'freehand', 'step_badge', 'ripple', 'laser', 'focus_dot', 'label'.\n"
-                        "- Rich Cards ('card'): Obsidian glass floating cards supporting markdown bullets, fenced ``` code blocks, +/- diff lines, and curved 'pointer_to' / 'target_element_id' connectors.\n"
-                        "- Live Widgets ('widget'): variants 'scoreboard' (rolling numbers), 'checklist', 'progress', 'timer' (live countdown/up), 'metric', 'sparkline'.\n"
-                        "- Native Diagrams ('diagram'): Auto-layout flowcharts & architecture diagrams from 'nodes' and 'edges' (shapes: rect, pill, diamond; animated dashed flow).\n"
-                        "- Bespoke Vector Art ('svg'): Sanitized inline <svg>...</svg> for literally anything custom (math graphs, wireframes, icons, sketches).\n"
-                        "[ACTIONS]: 'draw' (batch up to 35 items), 'update'/'restyle' (smooth spring-animated live changes by 'id' or 'group'), 'remove', 'clear', 'list', 'visibility' (toggle 'visible' or 'exclude_from_capture'), 'resync'.\n"
-                        "[ANCHORING]: Use 'element_id' (from gui_controller observe) for 1-pixel UI locking (auto-binds to app window via bind_hwnd), or 'coord_mode=\"norm\"' (0-1000) / 'anchor' (top_left, top_center, top_right, center, bottom_left, bottom_right)."
+                        "- Rich Cards ('card'): Obsidian glass floating cards supporting markdown bullets, inline bold/code, fenced ``` code blocks, +/- diff lines, and curved 'pointer_to' / 'target_element_id' connectors.\n"
+                        "- Live Widgets ('widget'): variants 'scoreboard' (rolling numbers), 'checklist', 'progress', 'timer' (live countdown/up with pause/resume), 'metric', 'sparkline'.\n"
+                        "- Native Diagrams ('diagram'): Auto-layout flowcharts & architecture diagrams from 'nodes', 'edges', and optional 'groups' subgraphs (shapes: rect, pill, diamond; animated dashed flow).\n"
+                        "- Rendered Images ('image'): Display any local PNG/JPG/WEBP (transparent Matplotlib charts, math plots, LaTeX equations, Graphviz UML/ER diagrams, Pillow infographics) with optional glass backdrop.\n"
+                        "- Bespoke Vector Art ('svg'): Sanitized XML-validated SVG Tiny 1.2 markup for lightweight custom icons and diagrams.\n"
+                        "[ACTIONS]: 'draw' (batch up to 35 items), 'update'/'restyle' (smooth spring-animated live changes by 'id' or 'group'), 'remove', 'clear', 'list', 'visibility', 'verify' (1-step clean visual self-check), 'resync'.\n"
+                        "[ANCHORING]: Use 'element_id' (from gui_controller observe) for 1-pixel UI locking (auto-binds and tracks window movement via bind_hwnd), or 'coord_mode=\"norm\"' (0-1000) / 'anchor' (top_left, top_center, top_right, center, bottom_left, bottom_right)."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
                             "action": types.Schema(
                                 type=types.Type.STRING,
-                                description="MANDATORY. One of: 'draw', 'update', 'restyle', 'remove', 'clear', 'list', 'visibility', 'resync'."
+                                description="MANDATORY. One of: 'draw', 'update', 'restyle', 'remove', 'clear', 'list', 'visibility', 'verify', 'resync'."
                             ),
                             "coord_mode": types.Schema(
                                 type=types.Type.STRING,
@@ -826,7 +827,7 @@ def get_native_tools():
                                     type=types.Type.OBJECT,
                                     properties={
                                         "id": types.Schema(type=types.Type.STRING),
-                                        "type": types.Schema(type=types.Type.STRING, description="circle, ellipse, box, highlight, spotlight, arrow, line, freehand, step_badge, label, card, widget, diagram, ripple, laser, focus_dot, svg."),
+                                        "type": types.Schema(type=types.Type.STRING, description="circle, ellipse, box, highlight, spotlight, arrow, line, freehand, step_badge, label, card, widget, diagram, ripple, laser, focus_dot, svg, image."),
                                         "group": types.Schema(type=types.Type.STRING),
                                         "coord_mode": types.Schema(type=types.Type.STRING),
                                         "anchor": types.Schema(type=types.Type.STRING, description="top_left, top_center, top_right, center_left, center, center_right, bottom_left, bottom_center, bottom_right."),
@@ -886,6 +887,7 @@ def get_native_tools():
                                         "subtitle": types.Schema(type=types.Type.STRING),
                                         "duration_s": types.Schema(type=types.Type.NUMBER),
                                         "mode": types.Schema(type=types.Type.STRING, description="For timer: 'down' or 'up'."),
+                                        "paused": types.Schema(type=types.Type.BOOLEAN, description="For timer: true to start paused."),
                                         "values": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
                                         "rows": types.Schema(
                                             type=types.Type.ARRAY,
@@ -932,7 +934,22 @@ def get_native_tools():
                                                 },
                                             ),
                                         ),
+                                        "groups": types.Schema(
+                                            type=types.Type.ARRAY,
+                                            description="Optional subgraph containers for type='diagram'.",
+                                            items=types.Schema(
+                                                type=types.Type.OBJECT,
+                                                properties={
+                                                    "id": types.Schema(type=types.Type.STRING),
+                                                    "label": types.Schema(type=types.Type.STRING),
+                                                    "color": types.Schema(type=types.Type.STRING),
+                                                    "nodes": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING)),
+                                                },
+                                            ),
+                                        ),
                                         "svg": types.Schema(type=types.Type.STRING, description="Complete inline <svg>...</svg> markup for type='svg'."),
+                                        "path": types.Schema(type=types.Type.STRING, description="Absolute local image path (PNG/JPG/WEBP) for type='image'."),
+                                        "keep_aspect_ratio": types.Schema(type=types.Type.BOOLEAN, description="Preserve aspect ratio for 'image' or 'svg' (default true)."),
                                     },
                                     required=["type"],
                                 ),
@@ -968,6 +985,7 @@ def get_native_tools():
                                         "subtitle": types.Schema(type=types.Type.STRING),
                                         "values": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
                                         "reset_timer": types.Schema(type=types.Type.BOOLEAN),
+                                        "paused": types.Schema(type=types.Type.BOOLEAN, description="For timer: true to pause, false to resume."),
                                         "ttl_seconds": types.Schema(type=types.Type.NUMBER),
                                         "rows": types.Schema(
                                             type=types.Type.ARRAY,
@@ -984,6 +1002,7 @@ def get_native_tools():
                                             ),
                                         ),
                                         "svg": types.Schema(type=types.Type.STRING),
+                                        "path": types.Schema(type=types.Type.STRING),
                                     },
                                 ),
                             ),

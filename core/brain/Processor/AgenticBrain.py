@@ -320,8 +320,26 @@ def update_confirmed_facts(
         clean_xfer = obs_str.replace("Observation:", "").replace("\n", " ").strip()
         facts_ledger[f"File Transfer ({action_detail[:30]})"] = clean_xfer[:250]
     elif action_key == "screen_canvas":
-        clean_cv = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
-        facts_ledger["Screen Canvas State"] = clean_cv[:320]
+        try:
+            from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
+            snap = get_canvas_state_snapshot()
+            cnt = int(snap.get("count") or 0)
+            if cnt == 0:
+                facts_ledger["Screen Canvas State"] = (
+                    f"Empty (0 active | visible={snap.get('visible', True)} | "
+                    f"capture_excluded={snap.get('exclude_from_capture', True)})"
+                )
+            else:
+                summaries = [it.get("summary", it.get("id", "")) for it in (snap.get("items") or [])[:8]]
+                extra = f" (+{cnt - 8} more)" if cnt > 8 else ""
+                facts_ledger["Screen Canvas State"] = (
+                    f"{cnt} active (visible={snap.get('visible', True)}, "
+                    f"capture_excluded={snap.get('exclude_from_capture', True)}): "
+                    f"{', '.join(summaries)}{extra}"
+                )[:360]
+        except Exception:
+            clean_cv = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
+            facts_ledger["Screen Canvas State"] = clean_cv[:320]
     elif action_key == "ask_user":
         clean_ans = obs_str.replace("Observation:", "").replace("\n", " ").strip()
         facts_ledger[f"User Clarified ({action_detail[:35]})"] = clean_ans[:350]

@@ -1307,16 +1307,26 @@ def handle_ask_user(ask_cmd: dict) -> str:
         "Do NOT call 'ask_user' again for this same question; either proceed with safe defaults or finish via 'complete_task'."
     )
 
-@with_observation
-def handle_screen_canvas_action(canvas_cmd: dict) -> str:
-    if not isinstance(canvas_cmd, dict):
-        return "[ERROR] screen_canvas arguments must be a JSON object."
-    action = str(canvas_cmd.get("action") or "draw").strip().lower()
-    logger.info(f"🎨 Agent executing Screen Canvas: {action}")
-    res = handle_screen_canvas(canvas_cmd)
-    if isinstance(res, dict):
-        return str(res.get("observation") or res.get("summary") or "Screen canvas updated.")
-    return str(res)
+def handle_screen_canvas_action(canvas_cmd: dict):
+    try:
+        if not isinstance(canvas_cmd, dict):
+            return "Observation: [ERROR] screen_canvas arguments must be a JSON object."
+        action = str(canvas_cmd.get("action") or "draw").strip().lower()
+        logger.info(f"🎨 Agent executing Screen Canvas: {action}")
+        res = handle_screen_canvas(canvas_cmd)
+        if isinstance(res, dict):
+            if res.get("type") == "image_payload":
+                return res
+            text = str(res.get("observation") or res.get("summary") or "Screen canvas updated.")
+            return text if text.startswith("Observation:") else f"Observation: {text}"
+        text = str(res)
+        return text if text.startswith("Observation:") else f"Observation: {text}"
+    except Exception as e:
+        logger.error(
+            f"❌ Tool execution failed in handle_screen_canvas_action: {e}\n{traceback.format_exc()}",
+            extra={"ui_shown": True},
+        )
+        return f"Observation: [ERROR] Tool runtime crash: {str(e)}"
 
 
 TOOL_REGISTRY = {
@@ -1436,8 +1446,7 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
             observations.append(str(result))
 
     non_gui_calls = [(n, d) for (n, d) in ordered_calls if n not in ("gui_controller", "screen_canvas")]
-    gui_calls = [(n, d) for (n, d) in ordered_calls if n == "gui_controller"]
-    canvas_calls = [(n, d) for (n, d) in ordered_calls if n == "screen_canvas"]
+    visual_calls = [(n, d) for (n, d) in ordered_calls if n in ("gui_controller", "screen_canvas")]
 
     if non_gui_calls:
         if len(non_gui_calls) == 1:
@@ -1457,35 +1466,36 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
                     except Exception as e:
                         observations.append(f"Observation Error: {e}")
 
-    gui_aborted = False
-    if gui_calls:
-        if any(n == "system_controller" for n, _ in non_gui_calls):
-            time.sleep(0.85)
-        for idx, (t_name, t_data) in enumerate(gui_calls):
-            try:
-                sub_data = dict(t_data)
-                if idx < len(gui_calls) - 1 and "auto_observe" not in sub_data:
-                    sub_data["auto_observe"] = False
-                res_name, res_val = run_tool(t_name, sub_data)
-                _collect_result(res_name, res_val)
-                if isinstance(res_val, str):
-                    head_slice = res_val[:220]
-                    if "[GUI_ABORTED]" in head_slice or "[USER_CANCELLED]" in head_slice:
-                        gui_aborted = True
-                        break
-                    if "Observation: Error" in head_slice or "[SAFETY_BRAKE]" in head_slice:
-                        break
-            except Exception as e:
-                observations.append(f"Observation Error: {e}")
-                break
-
-    if canvas_calls and not gui_aborted:
-        for t_name, t_data in canvas_calls:
-            try:
-                res_name, res_val = run_tool(t_name, t_data)
-                _collect_result(res_name, res_val)
-            except Exception as e:
-                observations.append(f"Observation Error: {e}")
+    if visual_calls:
+        had_sys_ctrl = any(n == "system_controller" for n, _ in non_gui_calls)
+        slept_for_sys = False
+        for idx, (t_name, t_data) in enumerate(visual_calls):
+            if t_name == "gui_controller":
+                if had_sys_ctrl and not slept_for_sys:
+                    time.sleep(0.85)
+                    slept_for_sys = True
+                try:
+                    sub_data = dict(t_data)
+                    next_is_gui = (idx + 1 < len(visual_calls)) and (visual_calls[idx + 1][0] == "gui_controller")
+                    if next_is_gui and "auto_observe" not in sub_data:
+                        sub_data["auto_observe"] = False
+                    res_name, res_val = run_tool(t_name, sub_data)
+                    _collect_result(res_name, res_val)
+                    if isinstance(res_val, str):
+                        head_slice = res_val[:220]
+                        if "[GUI_ABORTED]" in head_slice or "[USER_CANCELLED]" in head_slice:
+                            break
+                        if "Observation: Error" in head_slice or "[SAFETY_BRAKE]" in head_slice:
+                            break
+                except Exception as e:
+                    observations.append(f"Observation Error: {e}")
+                    break
+            else:
+                try:
+                    res_name, res_val = run_tool(t_name, t_data)
+                    _collect_result(res_name, res_val)
+                except Exception as e:
+                    observations.append(f"Observation Error: {e}")
 
     combined_images = non_gui_images + latest_gui_images
     if combined_images:

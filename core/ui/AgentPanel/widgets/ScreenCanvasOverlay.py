@@ -1,7 +1,9 @@
 import ctypes
 import hashlib
+import html
 import json
 import math
+import os
 import platform
 import re
 import sys
@@ -23,6 +25,7 @@ from PyQt5.QtGui import (
     QPolygonF,
     QRadialGradient,
     QRegion,
+    QTextDocument,
 )
 from PyQt5.QtWidgets import QApplication, QWidget
 
@@ -58,6 +61,8 @@ _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
+_GA_ROOTOWNER = 3
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
 _VK_CONTROL = 0x11
 _VK_SHIFT = 0x10
@@ -69,6 +74,7 @@ _WATCH_TICK_MS = 45
 _FADE_OUT_S = 0.28
 _DEFAULT_TWEEN_S = 0.28
 _LASER_DISSOLVE_S = 0.36
+_TIMER_DONE_GLOW_S = 6.0
 _MAX_PIXMAP_CACHE = 48
 
 _SPRING_SCALAR_KEYS = frozenset({
@@ -133,6 +139,16 @@ if platform.system() == "Windows":
         _USER32.SetWindowPos.restype = wintypes.BOOL
         _USER32.GetForegroundWindow.argtypes = []
         _USER32.GetForegroundWindow.restype = wintypes.HWND
+        _USER32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        _USER32.GetAncestor.restype = wintypes.HWND
+        _USER32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        _USER32.GetWindowRect.restype = wintypes.BOOL
+        _USER32.IsWindow.argtypes = [wintypes.HWND]
+        _USER32.IsWindow.restype = wintypes.BOOL
+        _USER32.IsWindowVisible.argtypes = [wintypes.HWND]
+        _USER32.IsWindowVisible.restype = wintypes.BOOL
+        _USER32.IsIconic.argtypes = [wintypes.HWND]
+        _USER32.IsIconic.restype = wintypes.BOOL
         _USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
         _USER32.GetAsyncKeyState.restype = ctypes.c_short
         _USER32.GetDC.argtypes = [wintypes.HWND]
@@ -173,6 +189,8 @@ if platform.system() == "Windows":
         _DWMAPI = ctypes.WinDLL("dwmapi", use_last_error=True)
         _DWMAPI.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(_MARGINS)]
         _DWMAPI.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+        _DWMAPI.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        _DWMAPI.DwmGetWindowAttribute.restype = ctypes.c_long
         _DWMAPI.DwmFlush.argtypes = []
         _DWMAPI.DwmFlush.restype = ctypes.c_long
     except Exception:
@@ -500,6 +518,8 @@ class _StandaloneCanvasZmqThread(QThread):
 
 
 class ScreenCanvasOverlay(QWidget):
+    user_canvas_changed = pyqtSignal(dict)
+
     def __init__(self, embedded: bool = False, standalone_addr: str = _STANDALONE_ZMQ_ADDR):
         super().__init__()
         self._embedded = bool(embedded)
@@ -531,6 +551,7 @@ class ScreenCanvasOverlay(QWidget):
         self._last_item_rects = {}
         self._frame_tag_rects = []
         self._frame_occupied_rects = []
+        self._frame_floating_rects = []
         self._id_counter = 0
         self._phase = 0.0
         self._last_tick = time.perf_counter()
@@ -888,6 +909,46 @@ class ScreenCanvasOverlay(QWidget):
         except Exception:
             return 0
 
+    @staticmethod
+    def _get_root_owner_hwnd(hwnd: int) -> int:
+        if _USER32 is None or not hwnd:
+            return 0
+        try:
+            return int(_USER32.GetAncestor(wintypes.HWND(int(hwnd)), _GA_ROOTOWNER) or 0)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _get_hwnd_rect_phys(hwnd: int):
+        if _USER32 is None or not hwnd:
+            return None
+        try:
+            h_win = wintypes.HWND(int(hwnd))
+            if not _USER32.IsWindow(h_win) or not _USER32.IsWindowVisible(h_win) or _USER32.IsIconic(h_win):
+                return None
+            if _DWMAPI is not None:
+                r = wintypes.RECT()
+                hr = _DWMAPI.DwmGetWindowAttribute(
+                    h_win,
+                    wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
+                    ctypes.byref(r),
+                    ctypes.sizeof(r),
+                )
+                if hr == 0 and r.right > r.left and r.bottom > r.top:
+                    return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+            r = wintypes.RECT()
+            if _USER32.GetWindowRect(h_win, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
+                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+        except Exception:
+            pass
+        return None
+
+    def _item_window_offset(self, item: dict):
+        off = item.get("_bind_offset")
+        if isinstance(off, (list, tuple)) and len(off) == 2:
+            return float(off[0]), float(off[1])
+        return 0.0, 0.0
+
     def showEvent(self, event):
         super().showEvent(event)
         self._affinity_retries = 0
@@ -945,6 +1006,23 @@ class ScreenCanvasOverlay(QWidget):
         dpr = self._primary_dpr()
         return fv / dpr
 
+    def _monitor_bounds_for_point(self, pt: QPointF) -> QRectF:
+        if not self._using_virtual_span:
+            return self._primary_bounds_local()
+        g = self.geometry()
+        gx = int(round(pt.x() + g.x()))
+        gy = int(round(pt.y() + g.y()))
+        for sc in QApplication.screens():
+            sg = sc.geometry()
+            if sg.contains(gx, gy):
+                return QRectF(
+                    float(sg.x() - g.x()),
+                    float(sg.y() - g.y()),
+                    max(1.0, float(sg.width())),
+                    max(1.0, float(sg.height())),
+                )
+        return self._primary_bounds_local()
+
     def _clamp_rect_to_primary(self, rect: QRectF, margin: float = 10.0) -> QRectF:
         pb = self._primary_bounds_local()
         r = QRectF(rect)
@@ -952,6 +1030,15 @@ class ScreenCanvasOverlay(QWidget):
         max_t = max(pb.top() + margin, pb.bottom() - r.height() - margin)
         r.moveLeft(max(pb.left() + margin, min(max_l, r.left())))
         r.moveTop(max(pb.top() + margin, min(max_t, r.top())))
+        return r
+
+    def _clamp_rect_to_monitor(self, rect: QRectF, margin: float = 10.0) -> QRectF:
+        mb = self._monitor_bounds_for_point(rect.center())
+        r = QRectF(rect)
+        max_l = max(mb.left() + margin, mb.right() - r.width() - margin)
+        max_t = max(mb.top() + margin, mb.bottom() - r.height() - margin)
+        r.moveLeft(max(mb.left() + margin, min(max_l, r.left())))
+        r.moveTop(max(mb.top() + margin, min(max_t, r.top())))
         return r
 
     def _resolve_anchor_rect(self, anchor: str, box_w: float, box_h: float, margin: float = 28.0) -> QRectF:
@@ -980,19 +1067,62 @@ class ScreenCanvasOverlay(QWidget):
         r = QRectF(pb.left() + x, pb.top() + y, box_w, box_h)
         return self._clamp_rect_to_primary(r, margin=8.0)
 
+    def _resolve_non_overlapping_anchor_rect(self, anchor: str, box_w: float, box_h: float, margin: float = 28.0) -> QRectF:
+        pb = self._primary_bounds_local()
+        anc = str(anchor or "center").strip().lower()
+        base = self._resolve_anchor_rect(anc, box_w, box_h, margin=margin)
+        if not self._frame_floating_rects:
+            return base
+
+        gap = 12.0
+        cand = QRectF(base)
+        is_bottom = anc.startswith("bottom")
+        is_right = anc.endswith("right")
+
+        for _ in range(10):
+            blocker = None
+            for occ in self._frame_floating_rects:
+                if cand.adjusted(-4.0, -4.0, 4.0, 4.0).intersects(occ):
+                    blocker = occ
+                    break
+            if blocker is None:
+                return cand
+            if is_bottom:
+                next_y = blocker.top() - box_h - gap
+                if next_y >= pb.top() + 10.0:
+                    cand.moveTop(next_y)
+                else:
+                    next_x = (blocker.left() - box_w - gap) if is_right else (blocker.right() + gap)
+                    cand.moveLeft(next_x)
+                    cand.moveTop(base.top())
+            else:
+                next_y = blocker.bottom() + gap
+                if next_y + box_h <= pb.bottom() - 48.0:
+                    cand.moveTop(next_y)
+                else:
+                    next_x = (blocker.left() - box_w - gap) if is_right else (blocker.right() + gap)
+                    cand.moveLeft(next_x)
+                    cand.moveTop(base.top())
+            cand = self._clamp_rect_to_primary(cand, margin=10.0)
+
+        return cand
+
     def _resolve_item_rect(self, item: dict, default_w: float = 160.0, default_h: float = 90.0) -> QRectF:
         cm = item.get("coord_mode", "px")
         ss = item.get("screen_size")
+        dx, dy = self._item_window_offset(item)
         bbox = item.get("bbox")
         if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
             x1, y1 = self._map_xy(bbox[0], bbox[1], cm, ss)
             x2, y2 = self._map_xy(bbox[2], bbox[3], cm, ss)
             lx1, rx2 = min(x1, x2), max(x1, x2)
             ty1, by2 = min(y1, y2), max(y1, y2)
-            return QRectF(lx1, ty1, max(6.0, rx2 - lx1), max(6.0, by2 - ty1))
+            return QRectF(lx1 + dx, ty1 + dy, max(6.0, rx2 - lx1), max(6.0, by2 - ty1))
 
         if item.get("x") is not None and item.get("y") is not None:
             lx, ly = self._map_xy(item["x"], item["y"], cm, ss)
+            lx += dx
+            ly += dy
             if item.get("w") is not None and item.get("h") is not None:
                 lw, lh = self._map_wh(item["w"], item["h"], cm, ss)
                 return QRectF(lx, ly, max(6.0, lw), max(6.0, lh))
@@ -1044,10 +1174,22 @@ class ScreenCanvasOverlay(QWidget):
             return True
         if target <= 0:
             return True
+        if _USER32 is not None:
+            try:
+                h_win = wintypes.HWND(target)
+                if not _USER32.IsWindow(h_win) or not _USER32.IsWindowVisible(h_win) or _USER32.IsIconic(h_win):
+                    return False
+            except Exception:
+                pass
         fg = self._fg_hwnd
         if fg == 0:
             return True
-        return fg == target or fg == self._win32_applied_hwnd
+        if fg == target or fg == self._win32_applied_hwnd:
+            return True
+        fg_root = self._get_root_owner_hwnd(fg)
+        if fg_root and fg_root == target:
+            return True
+        return False
 
     def _has_active_spotlight(self, now: float) -> bool:
         for it in self._items.values():
@@ -1058,6 +1200,8 @@ class ScreenCanvasOverlay(QWidget):
 
     def _timer_next_wake_s(self, item: dict, now: float):
         if item["type"] != "widget" or str(item.get("variant") or "").lower() != "timer":
+            return None
+        if item.get("paused"):
             return None
         if not self._is_item_hwnd_visible(item):
             return None
@@ -1091,6 +1235,14 @@ class ScreenCanvasOverlay(QWidget):
             return True
         if kind in ("laser", "focus_dot"):
             return True
+        if kind == "widget" and str(item.get("variant") or "").lower() == "timer" and not item.get("paused"):
+            mode = str(item.get("mode") or "down").strip().lower()
+            if mode != "up":
+                duration_s = max(1.0, _clamp_f(item.get("duration_s", 60.0), 1.0, 86400.0, 60.0))
+                origin = float(item.get("_timer_origin", start_at))
+                elapsed = max(0.0, now - origin)
+                if duration_s <= elapsed < (duration_s + _TIMER_DONE_GLOW_S):
+                    return True
         if kind == "diagram":
             edges = item.get("edges") or []
             if any(isinstance(e, dict) and e.get("animated_dash") for e in edges):
@@ -1106,19 +1258,20 @@ class ScreenCanvasOverlay(QWidget):
     def _connector_target_point(self, item: dict):
         cm = item.get("coord_mode", "px")
         ss = item.get("screen_size")
+        dx, dy = self._item_window_offset(item)
         ptr = item.get("pointer_to")
         tbbox = item.get("target_bbox")
         if isinstance(ptr, (list, tuple)) and len(ptr) >= 2:
             try:
                 tx, ty = self._map_xy(ptr[0], ptr[1], cm, ss)
-                return QPointF(tx, ty)
+                return QPointF(tx + dx, ty + dy)
             except (ValueError, TypeError):
                 return None
         if isinstance(tbbox, (list, tuple)) and len(tbbox) == 4:
             try:
                 bx1, by1 = self._map_xy(tbbox[0], tbbox[1], cm, ss)
                 bx2, by2 = self._map_xy(tbbox[2], tbbox[3], cm, ss)
-                return QPointF((bx1 + bx2) * 0.5, (by1 + by2) * 0.5)
+                return QPointF((bx1 + bx2) * 0.5 + dx, (by1 + by2) * 0.5 + dy)
             except (ValueError, TypeError):
                 return None
         return None
@@ -1133,6 +1286,8 @@ class ScreenCanvasOverlay(QWidget):
         ss = item.get("screen_size")
         pad = 92.0
 
+        wx_off, wy_off = self._item_window_offset(item)
+
         if kind in ("arrow", "line"):
             x1_raw = item.get("from_x", item.get("x1"))
             y1_raw = item.get("from_y", item.get("y1"))
@@ -1142,6 +1297,10 @@ class ScreenCanvasOverlay(QWidget):
                 return self.rect()
             x1, y1 = self._map_xy(x1_raw, y1_raw, cm, ss)
             x2, y2 = self._map_xy(x2_raw, y2_raw, cm, ss)
+            x1 += wx_off
+            y1 += wy_off
+            x2 += wx_off
+            y2 += wy_off
             dist = math.hypot(x2 - x1, y2 - y1)
             extra = max(110.0, dist * 0.36)
             if item.get("label"):
@@ -1159,8 +1318,8 @@ class ScreenCanvasOverlay(QWidget):
                     if isinstance(p, (list, tuple)) and len(p) >= 2:
                         try:
                             lx, ly = self._map_xy(p[0], p[1], cm, ss)
-                            xs.append(lx)
-                            ys.append(ly)
+                            xs.append(lx + wx_off)
+                            ys.append(ly + wy_off)
                         except (ValueError, TypeError):
                             pass
                 if xs and ys:
@@ -1170,7 +1329,7 @@ class ScreenCanvasOverlay(QWidget):
                         r = r.united(QRectF(cached_r))
                     return r.toAlignedRect().intersected(self.rect())
 
-        if kind in ("card", "label", "widget", "diagram"):
+        if kind in ("card", "label", "widget", "diagram", "image"):
             springs = item.get("_springs")
             if springs and any(k in springs for k in ("x", "y", "w", "h", "bbox")):
                 if cached_r is not None and not cached_r.isEmpty():
@@ -1285,15 +1444,14 @@ class ScreenCanvasOverlay(QWidget):
         try:
             ctrl = bool(_USER32.GetAsyncKeyState(_VK_CONTROL) & 0x8000)
             shift = bool(_USER32.GetAsyncKeyState(_VK_SHIFT) & 0x8000)
-            x_state = _USER32.GetAsyncKeyState(_VK_X)
-            x_down = bool(x_state & 0x8000)
-            x_tapped = bool(x_state & 0x0001)
-            panic_now = ctrl and shift and (x_down or x_tapped)
+            x_down = bool(_USER32.GetAsyncKeyState(_VK_X) & 0x8000)
+            panic_now = ctrl and shift and x_down
             if panic_now and not self._panic_was_down:
                 self._panic_was_down = True
                 self.process_canvas_event({"action": "clear", "immediate": False})
+                self.user_canvas_changed.emit({"event": "user_cleared", "group": ""})
                 return
-            if not (ctrl and shift and x_down):
+            if not panic_now:
                 self._panic_was_down = False
 
             now = time.perf_counter()
@@ -1307,6 +1465,7 @@ class ScreenCanvasOverlay(QWidget):
                         spot_ids = [k for k, v in self._items.items() if v["type"] == "spotlight"]
                         if spot_ids:
                             self.process_canvas_event({"action": "remove", "ids": spot_ids})
+                            self.user_canvas_changed.emit({"event": "user_removed", "ids": list(spot_ids)})
                             return
                     else:
                         self._esc_last_tap = now
@@ -1314,11 +1473,40 @@ class ScreenCanvasOverlay(QWidget):
             else:
                 self._esc_was_down = False
 
-            has_bound = any(it.get("bind_hwnd") for it in self._items.values())
-            if has_bound:
+            bound_items = [it for it in self._items.values() if it.get("bind_hwnd")]
+            if bound_items:
+                needs_redraw = False
                 new_fg = self._get_foreground_hwnd()
                 if new_fg != self._fg_hwnd:
                     self._fg_hwnd = new_fg
+                    needs_redraw = True
+
+                rect_cache = {}
+                for it in bound_items:
+                    bh = int(it["bind_hwnd"])
+                    if bh not in rect_cache:
+                        rect_cache[bh] = self._get_hwnd_rect_phys(bh)
+                    cur_r = rect_cache[bh]
+                    prev_vis = it.get("_last_bind_vis")
+                    now_vis = self._is_item_hwnd_visible(it)
+                    if prev_vis is not None and prev_vis != now_vis:
+                        needs_redraw = True
+                    it["_last_bind_vis"] = now_vis
+
+                    orig_r = it.get("_bind_origin_rect")
+                    if cur_r is not None and orig_r is None:
+                        it["_bind_origin_rect"] = cur_r
+                        it["_bind_offset"] = (0.0, 0.0)
+                    elif cur_r is not None and orig_r is not None:
+                        dx_p = float(cur_r[0] - orig_r[0])
+                        dy_p = float(cur_r[1] - orig_r[1])
+                        dx_l, dy_l = self._map_wh(dx_p, dy_p, "px", it.get("screen_size"))
+                        old_dx, old_dy = self._item_window_offset(it)
+                        if abs(dx_l - old_dx) > 0.5 or abs(dy_l - old_dy) > 0.5:
+                            it["_bind_offset"] = (dx_l, dy_l)
+                            needs_redraw = True
+
+                if needs_redraw:
                     self._force_full_repaint = True
                     self._schedule_timers()
                     if self.isVisible():
@@ -1455,7 +1643,7 @@ class ScreenCanvasOverlay(QWidget):
                 if old_r is not None:
                     dirty_region = dirty_region.united(old_r)
                 dirty_region = dirty_region.united(new_r)
-                if cur_item["type"] not in ("card", "label", "widget", "diagram"):
+                if cur_item["type"] not in ("card", "label", "widget", "diagram", "image"):
                     self._last_bounds[item_id] = new_r
 
         for item_id in expired_ids:
@@ -1543,6 +1731,9 @@ class ScreenCanvasOverlay(QWidget):
             item["screen_size"] = default_screen_size
         if item.get("bind_hwnd") is None and default_bind_hwnd is not None:
             item["bind_hwnd"] = default_bind_hwnd
+        if item.get("bind_hwnd"):
+            item["_bind_origin_rect"] = self._get_hwnd_rect_phys(item["bind_hwnd"])
+            item["_bind_offset"] = (0.0, 0.0)
         item["z_index"] = int(item.get("z_index") or 0)
         item["opacity"] = _clamp_f(item.get("opacity", 1.0), 0.05, 1.0, 1.0)
         item["pulse"] = bool(item.get("pulse", False))
@@ -1552,12 +1743,17 @@ class ScreenCanvasOverlay(QWidget):
         if kind == "svg":
             item["svg"] = _sanitize_svg_markup(item.get("svg") or "")
             self._evict_item_caches(item_id)
+        elif kind == "image":
+            self._evict_item_caches(item_id)
 
         delay_ms = _clamp_f(item.get("delay_ms", default_delay_ms), 0.0, 5000.0, 0.0)
         start_at = ts + (delay_ms / 1000.0)
 
         if kind == "widget" and str(item.get("variant") or "").lower() == "timer":
             item.setdefault("_timer_origin", start_at)
+            item["paused"] = bool(item.get("paused", False))
+            if item["paused"]:
+                item.setdefault("_paused_elapsed", 0.0)
 
         animate = bool(item.get("animate", True))
         if existing is not None and existing.get("_removing_at") is None:
@@ -1718,18 +1914,41 @@ class ScreenCanvasOverlay(QWidget):
                     springs = it.setdefault("_springs", {}) if do_anim else None
                     c_tweens = it.setdefault("_color_tweens", {}) if do_anim else None
 
-                    if do_anim and not cm_changed and ("x" in patch or "y" in patch) and (cur_view.get("x") is None or cur_view.get("y") is None):
+                    if "anchor" in patch and "x" not in patch and "y" not in patch and "bbox" not in patch:
+                        it.pop("x", None)
+                        it.pop("y", None)
+                        it.pop("bbox", None)
+                        cur_view.pop("x", None)
+                        cur_view.pop("y", None)
+                        cur_view.pop("bbox", None)
+                        if springs is not None:
+                            for pk_del in ("x", "y", "bbox"):
+                                springs.pop(pk_del, None)
+                    elif ("x" in patch or "y" in patch) and "bbox" not in patch:
                         cur_rect = self._last_item_rects.get(tid)
                         if cur_rect is None:
                             cur_rect = self._resolve_item_rect(cur_view, 160.0, 90.0)
                         seed_x, seed_y = self._reverse_map_xy(cur_rect.left(), cur_rect.top(), new_cm, it.get("screen_size"))
-                        if cur_view.get("x") is None:
-                            cur_view["x"] = seed_x
-                        if cur_view.get("y") is None:
-                            cur_view["y"] = seed_y
+                        if it.get("x") is None and "x" not in patch:
+                            it["x"] = seed_x
+                        if it.get("y") is None and "y" not in patch:
+                            it["y"] = seed_y
+                        if do_anim and not cm_changed:
+                            if cur_view.get("x") is None:
+                                cur_view["x"] = seed_x
+                            if cur_view.get("y") is None:
+                                cur_view["y"] = seed_y
                         it.pop("anchor", None)
-                        if "bbox" not in patch:
-                            it.pop("bbox", None)
+                        it.pop("bbox", None)
+                        if springs is not None:
+                            springs.pop("bbox", None)
+                    elif "bbox" in patch:
+                        it.pop("anchor", None)
+                        it.pop("x", None)
+                        it.pop("y", None)
+                        if springs is not None:
+                            springs.pop("x", None)
+                            springs.pop("y", None)
 
                     if do_anim and it["type"] == "widget" and str(it.get("variant") or "").lower() == "scoreboard" and isinstance(patch.get("rows"), list) and isinstance(cur_view.get("rows"), list):
                         old_map = {}
@@ -1755,6 +1974,10 @@ class ScreenCanvasOverlay(QWidget):
                             continue
                         if pk == "svg":
                             it["svg"] = _sanitize_svg_markup(pv)
+                            self._evict_item_caches(tid)
+                            continue
+                        if pk == "path":
+                            it["path"] = str(pv or "").strip()
                             self._evict_item_caches(tid)
                             continue
                         if pk == "ttl_seconds":
@@ -1796,8 +2019,25 @@ class ScreenCanvasOverlay(QWidget):
 
                         it[pk] = pv
 
-                    if patch.get("reset_timer") and it["type"] == "widget" and str(it.get("variant") or "").lower() == "timer":
-                        it["_timer_origin"] = now
+                    if "bbox" in patch or "bind_hwnd" in patch:
+                        if it.get("bind_hwnd"):
+                            it["_bind_origin_rect"] = self._get_hwnd_rect_phys(it["bind_hwnd"])
+                            it["_bind_offset"] = (0.0, 0.0)
+
+                    if it["type"] == "widget" and str(it.get("variant") or "").lower() == "timer":
+                        if patch.get("reset_timer"):
+                            it["_timer_origin"] = now
+                            it["_paused_elapsed"] = 0.0
+                        if "paused" in patch:
+                            want_paused = bool(patch["paused"])
+                            was_paused = bool(cur_view.get("paused", False))
+                            if want_paused and not was_paused:
+                                origin_t = float(it.get("_timer_origin", it.get("_start_at", now)))
+                                it["_paused_elapsed"] = max(0.0, now - origin_t)
+                            elif not want_paused and was_paused:
+                                saved_el = float(it.get("_paused_elapsed", 0.0))
+                                it["_timer_origin"] = now - saved_el
+                            it["paused"] = want_paused
 
                     if springs is not None and not springs:
                         it.pop("_springs", None)
@@ -1853,7 +2093,7 @@ class ScreenCanvasOverlay(QWidget):
                 if norm["type"] == "svg" and not norm.get("svg"):
                     continue
                 self._items[norm["id"]] = norm
-                if norm["type"] not in ("card", "label", "widget", "diagram"):
+                if norm["type"] not in ("card", "label", "widget", "diagram", "image"):
                     self._last_bounds[norm["id"]] = self._estimate_item_bounds(norm)
 
             if len(self._items) > 80:
@@ -2155,12 +2395,13 @@ class ScreenCanvasOverlay(QWidget):
         ss = item.get("screen_size")
         raw_pts = item.get("points")
         pts = []
+        wx_off, wy_off = self._item_window_offset(item)
         if isinstance(raw_pts, list) and raw_pts:
             for pair in raw_pts:
                 if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                     try:
                         lx, ly = self._map_xy(pair[0], pair[1], cm, ss)
-                        pts.append(QPointF(lx, ly))
+                        pts.append(QPointF(lx + wx_off, ly + wy_off))
                     except (ValueError, TypeError):
                         pass
         if not pts:
@@ -2410,10 +2651,11 @@ class ScreenCanvasOverlay(QWidget):
         if None in (x1_raw, y1_raw, x2_raw, y2_raw):
             return
 
+        wx_off, wy_off = self._item_window_offset(item)
         x1, y1 = self._map_xy(x1_raw, y1_raw, cm, ss)
         x2, y2 = self._map_xy(x2_raw, y2_raw, cm, ss)
-        p0 = QPointF(x1, y1)
-        p1 = QPointF(x2, y2)
+        p0 = QPointF(x1 + wx_off, y1 + wy_off)
+        p1 = QPointF(x2 + wx_off, y2 + wy_off)
         dx = p1.x() - p0.x()
         dy = p1.y() - p0.y()
         dist = math.hypot(dx, dy)
@@ -2493,11 +2735,12 @@ class ScreenCanvasOverlay(QWidget):
         cm = item.get("coord_mode", "px")
         ss = item.get("screen_size")
         pts = []
+        wx_off, wy_off = self._item_window_offset(item)
         for pair in raw_pts:
             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                 try:
                     lx, ly = self._map_xy(pair[0], pair[1], cm, ss)
-                    pts.append(QPointF(lx, ly))
+                    pts.append(QPointF(lx + wx_off, ly + wy_off))
                 except (ValueError, TypeError):
                     continue
         if len(pts) < 2:
@@ -2555,8 +2798,9 @@ class ScreenCanvasOverlay(QWidget):
         elif item.get("x") is not None and item.get("y") is not None:
             cm = item.get("coord_mode", "px")
             ss = item.get("screen_size")
+            wx_off, wy_off = self._item_window_offset(item)
             lx, ly = self._map_xy(item["x"], item["y"], cm, ss)
-            center = QPointF(lx, ly)
+            center = QPointF(lx + wx_off, ly + wy_off)
         else:
             center = rect.center()
 
@@ -2660,17 +2904,19 @@ class ScreenCanvasOverlay(QWidget):
         bh = float(bound.height()) + pad_y * 2.0
 
         if item.get("x") is not None and item.get("y") is not None:
+            wx_off, wy_off = self._item_window_offset(item)
             lx, ly = self._map_xy(item["x"], item["y"], item.get("coord_mode", "px"), item.get("screen_size"))
-            rect = QRectF(lx, ly, bw, bh)
+            base_rect = self._clamp_rect_to_monitor(QRectF(lx + wx_off, ly + wy_off, bw, bh), margin=8.0)
         elif item.get("bbox") is not None:
             b = self._resolve_item_rect(item, bw, bh)
-            rect = QRectF(b.center().x() - bw * 0.5, b.top() - bh - 10.0, bw, bh)
+            base_rect = self._clamp_rect_to_monitor(QRectF(b.center().x() - bw * 0.5, b.top() - bh - 10.0, bw, bh), margin=8.0)
         else:
-            rect = self._resolve_anchor_rect(item.get("anchor") or "top_center", bw, bh)
+            base_rect = self._resolve_non_overlapping_anchor_rect(item.get("anchor") or "top_center", bw, bh)
 
-        rect = self._clamp_rect_to_primary(rect, margin=8.0)
+        self._frame_floating_rects.append(QRectF(base_rect))
+        rect = QRectF(base_rect)
         rect.moveTop(rect.top() + (1.0 - enter_ease) * 8.0 + exit_drift)
-        self._last_item_rects[item["id"]] = QRectF(rect)
+        self._last_item_rects[item["id"]] = QRectF(base_rect)
         self._frame_occupied_rects.append(rect.adjusted(-6.0, -6.0, 6.0, 6.0))
 
         accent = _parse_color(item.get("border_color") or item.get("color"), (0, 212, 255))
@@ -2715,7 +2961,23 @@ class ScreenCanvasOverlay(QWidget):
 
         self._record_item_bounds(item["id"], rect.adjusted(-pad - 4.0, -pad - 4.0, pad + 4.0, pad + 6.0), [conn_r])
 
-    def _layout_card_blocks(self, body: str, inner_w: int, fm_b: QFontMetrics, fm_c: QFontMetrics) -> list:
+    def _build_inline_md_doc(self, raw_text: str, width: float, font: QFont, text_col: QColor) -> QTextDocument:
+        esc = html.escape(raw_text)
+        code_fam = html.escape(self._code_font_fam)
+        esc = re.sub(
+            r"`([^`]+)`",
+            rf"<span style=\"font-family:'{code_fam}';color:#7DD3FC;background-color:#0F172A;\">&nbsp;\1&nbsp;</span>",
+            esc,
+        )
+        esc = re.sub(r"\*\*([^*]+)\*\*", r"<b style=\"color:#F8FAFC;\">\1</b>", esc)
+        doc = QTextDocument()
+        doc.setDocumentMargin(0.0)
+        doc.setDefaultFont(font)
+        doc.setTextWidth(max(40.0, float(width)))
+        doc.setHtml(f"<div style=\"color:{text_col.name()};\">\n{esc}</div>")
+        return doc
+
+    def _layout_card_blocks(self, body: str, inner_w: int, fm_b: QFontMetrics, fm_c: QFontMetrics, f_body: QFont, text_col: QColor) -> list:
         blocks = []
         in_code = False
         for raw_ln in str(body or "").splitlines():
@@ -2732,17 +2994,27 @@ class ScreenCanvasOverlay(QWidget):
                     kind = "code"
                 txt = raw_ln if raw_ln else " "
                 h = max(fm_c.height() + 4, fm_c.boundingRect(0, 0, max(60, inner_w - 16), 300, Qt.TextWordWrap, txt).height() + 4)
-                blocks.append((kind, txt, float(h)))
+                blocks.append((kind, txt, float(h), None))
             else:
                 if not stripped:
-                    blocks.append(("spacer", "", 6.0))
+                    blocks.append(("spacer", "", 6.0, None))
                 elif stripped.startswith(("- ", "• ", "* ")):
                     txt = stripped[2:].strip()
-                    h = fm_b.boundingRect(0, 0, max(60, inner_w - 14), 300, Qt.TextWordWrap, txt).height() + 4
-                    blocks.append(("bullet", txt, float(h)))
+                    w_avail = max(60, inner_w - 14)
+                    if "**" in txt or "`" in txt:
+                        doc = self._build_inline_md_doc(txt, w_avail, f_body, text_col)
+                        blocks.append(("bullet", txt, float(math.ceil(doc.size().height()) + 4), doc))
+                    else:
+                        h = fm_b.boundingRect(0, 0, w_avail, 300, Qt.TextWordWrap, txt).height() + 4
+                        blocks.append(("bullet", txt, float(h), None))
                 else:
-                    h = fm_b.boundingRect(0, 0, max(60, inner_w), 400, Qt.TextWordWrap, raw_ln).height() + 4
-                    blocks.append(("text", raw_ln, float(h)))
+                    w_avail = max(60, inner_w)
+                    if "**" in raw_ln or "`" in raw_ln:
+                        doc = self._build_inline_md_doc(raw_ln, w_avail, f_body, text_col)
+                        blocks.append(("text", raw_ln, float(math.ceil(doc.size().height()) + 4), doc))
+                    else:
+                        h = fm_b.boundingRect(0, 0, w_avail, 400, Qt.TextWordWrap, raw_ln).height() + 4
+                        blocks.append(("text", raw_ln, float(h), None))
         return blocks
 
     def _draw_card_body(self, p: QPainter, lr: QRectF, title: str, blocks: list, th: float, sep_h: float, f_title: QFont, f_body: QFont, f_code: QFont, accent: QColor, bg_col: QColor, title_col: QColor, text_col: QColor, radius: float, alpha: float):
@@ -2774,13 +3046,6 @@ class ScreenCanvasOverlay(QWidget):
         bar_g.setColorAt(1.0, QColor(124, 108, 246, 0))
         p.setBrush(bar_g)
         p.drawRect(QRectF(lr.left(), lr.top(), lr.width(), 2.0))
-        p.restore()
-
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, int(28 * alpha)), 0.9))
-        p.drawRoundedRect(lr.adjusted(0.5, 0.5, -0.5, -0.5), max(1.0, radius - 0.5), max(1.0, radius - 0.5))
-        p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), int(115 * alpha)), 1.0))
-        p.drawRoundedRect(lr, radius, radius)
 
         cur_y = lr.top() + 14.0
         if title:
@@ -2795,7 +3060,13 @@ class ScreenCanvasOverlay(QWidget):
                 cur_y += sep_h
 
         tc = QColor(text_col.red(), text_col.green(), text_col.blue(), int(text_col.alpha() * alpha))
-        for b_kind, b_txt, b_h in blocks:
+        content_bottom = lr.bottom() - 14.0
+        clipped = False
+
+        for idx, (b_kind, b_txt, b_h, b_doc) in enumerate(blocks):
+            if cur_y + b_h > content_bottom and idx < len(blocks):
+                clipped = True
+                break
             if b_kind == "spacer":
                 cur_y += b_h
                 continue
@@ -2819,14 +3090,49 @@ class ScreenCanvasOverlay(QWidget):
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), int(225 * alpha)))
                 p.drawEllipse(QPointF(lr.left() + 21.0, cur_y + 8.0), 2.5, 2.5)
-                p.setFont(f_body)
-                p.setPen(tc)
-                p.drawText(QRectF(lr.left() + 31.0, cur_y, lr.width() - 48.0, b_h), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, b_txt)
+                if b_doc is not None:
+                    p.save()
+                    p.setOpacity(p.opacity() * alpha)
+                    p.translate(lr.left() + 31.0, cur_y)
+                    b_doc.drawContents(p)
+                    p.restore()
+                else:
+                    p.setFont(f_body)
+                    p.setPen(tc)
+                    p.drawText(QRectF(lr.left() + 31.0, cur_y, lr.width() - 48.0, b_h), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, b_txt)
             else:
-                p.setFont(f_body)
-                p.setPen(tc)
-                p.drawText(QRectF(lr.left() + 17.0, cur_y, lr.width() - 34.0, b_h), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, b_txt)
+                if b_doc is not None:
+                    p.save()
+                    p.setOpacity(p.opacity() * alpha)
+                    p.translate(lr.left() + 17.0, cur_y)
+                    b_doc.drawContents(p)
+                    p.restore()
+                else:
+                    p.setFont(f_body)
+                    p.setPen(tc)
+                    p.drawText(QRectF(lr.left() + 17.0, cur_y, lr.width() - 34.0, b_h), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, b_txt)
             cur_y += b_h
+
+        if clipped:
+            fade_r = QRectF(lr.left(), lr.bottom() - 28.0, lr.width(), 28.0)
+            fg = QLinearGradient(fade_r.topLeft(), fade_r.bottomLeft())
+            fg.setColorAt(0.0, QColor(bg_col.red(), bg_col.green(), bg_col.blue(), 0))
+            fg.setColorAt(0.65, QColor(bg_col.red(), bg_col.green(), bg_col.blue(), int(238 * alpha)))
+            fg.setColorAt(1.0, QColor(bg_col.red(), bg_col.green(), bg_col.blue(), int(248 * alpha)))
+            p.setPen(Qt.NoPen)
+            p.setBrush(fg)
+            p.drawRect(fade_r)
+            p.setFont(QFont(self._ui_font_fam, 8, QFont.Medium))
+            p.setPen(QColor(148, 163, 184, int(215 * alpha)))
+            p.drawText(QRectF(lr.left() + 17.0, lr.bottom() - 20.0, lr.width() - 34.0, 16.0), Qt.AlignRight | Qt.AlignVCenter, "...")
+
+        p.restore()
+
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, int(28 * alpha)), 0.9))
+        p.drawRoundedRect(lr.adjusted(0.5, 0.5, -0.5, -0.5), max(1.0, radius - 0.5), max(1.0, radius - 0.5))
+        p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), int(115 * alpha)), 1.0))
+        p.drawRoundedRect(lr, radius, radius)
 
     def _paint_card(self, painter: QPainter, item: dict, enter_t: float, alpha: float, pulse_mod: float, exit_drift: float, exit_scale: float):
         enter_ease = _ease_out_cubic(enter_t)
@@ -2839,6 +3145,7 @@ class ScreenCanvasOverlay(QWidget):
         title_size = int(_clamp_f(item.get("title_size", 12), 9, 40, 12))
         body_size = int(_clamp_f(item.get("font_size", 10), 8, 36, 10))
         pb = self._primary_bounds_local()
+        max_card_h = max(180.0, pb.height() * 0.72)
         cm = item.get("coord_mode", "px")
         ss = item.get("screen_size")
         if item.get("w") is not None:
@@ -2850,6 +3157,7 @@ class ScreenCanvasOverlay(QWidget):
         req_h = None
         if item.get("h") is not None:
             _, req_h = self._map_wh(100.0, item["h"], cm, ss)
+            req_h = min(max_card_h, req_h)
 
         accent = _parse_color(item.get("color") or item.get("border_color"), (0, 212, 255))
         bg_col = _parse_color(item.get("bg_color"), (13, 17, 27, 240))
@@ -2868,10 +3176,10 @@ class ScreenCanvasOverlay(QWidget):
             fm_c = QFontMetrics(f_code)
             inner_w = int(card_w - 34.0)
             th = (fm_t.boundingRect(0, 0, inner_w, 200, Qt.TextWordWrap, title).height() + 6) if title else 0
-            blocks = self._layout_card_blocks(body, inner_w, fm_b, fm_c) if body else []
+            blocks = self._layout_card_blocks(body, inner_w, fm_b, fm_c, f_body, text_col) if body else []
             bh = sum(b[2] for b in blocks) + (4.0 if blocks else 0.0)
             sep_h = 10.0 if (title and body) else 0.0
-            auto_h = max(62.0, float(th) + sep_h + bh + 28.0)
+            auto_h = min(max_card_h, max(62.0, float(th) + sep_h + bh + 28.0))
             card_h = max(auto_h, req_h) if req_h is not None else auto_h
             radius = min(radius_raw, card_h * 0.5)
             pm = None
@@ -2880,7 +3188,7 @@ class ScreenCanvasOverlay(QWidget):
             ckey = (
                 item["id"], "card", title, body, title_size, body_size,
                 int(round(card_w)), int(round(req_h)) if req_h is not None else 0,
-                round(radius_raw, 1), _color_key(accent), _color_key(bg_col),
+                int(round(max_card_h)), round(radius_raw, 1), _color_key(accent), _color_key(bg_col),
                 _color_key(title_col), _color_key(text_col), round(dpr, 2),
             )
             cached = self._cache_get(ckey)
@@ -2893,10 +3201,10 @@ class ScreenCanvasOverlay(QWidget):
                 fm_c = QFontMetrics(f_code)
                 inner_w = int(card_w - 34.0)
                 th = (fm_t.boundingRect(0, 0, inner_w, 200, Qt.TextWordWrap, title).height() + 6) if title else 0
-                blocks = self._layout_card_blocks(body, inner_w, fm_b, fm_c) if body else []
+                blocks = self._layout_card_blocks(body, inner_w, fm_b, fm_c, f_body, text_col) if body else []
                 bh = sum(b[2] for b in blocks) + (4.0 if blocks else 0.0)
                 sep_h = 10.0 if (title and body) else 0.0
-                auto_h = max(62.0, float(th) + sep_h + bh + 28.0)
+                auto_h = min(max_card_h, max(62.0, float(th) + sep_h + bh + 28.0))
                 card_h = max(auto_h, req_h) if req_h is not None else auto_h
                 radius = min(radius_raw, card_h * 0.5)
 
@@ -2913,14 +3221,16 @@ class ScreenCanvasOverlay(QWidget):
             pm, card_w, card_h, radius = cached
 
         if item.get("x") is not None and item.get("y") is not None:
+            wx_off, wy_off = self._item_window_offset(item)
             lx, ly = self._map_xy(item["x"], item["y"], cm, ss)
-            rect = QRectF(lx, ly, card_w, card_h)
+            base_rect = self._clamp_rect_to_monitor(QRectF(lx + wx_off, ly + wy_off, card_w, card_h), margin=10.0)
         else:
-            rect = self._resolve_anchor_rect(item.get("anchor") or "top_right", card_w, card_h)
+            base_rect = self._resolve_non_overlapping_anchor_rect(item.get("anchor") or "top_right", card_w, card_h)
 
-        rect = self._clamp_rect_to_primary(rect, margin=10.0)
+        self._frame_floating_rects.append(QRectF(base_rect))
+        rect = QRectF(base_rect)
         rect.moveTop(rect.top() + (1.0 - enter_ease) * 10.0 + exit_drift)
-        self._last_item_rects[item["id"]] = QRectF(rect)
+        self._last_item_rects[item["id"]] = QRectF(base_rect)
         self._frame_occupied_rects.append(rect.adjusted(-6.0, -6.0, 6.0, 6.0))
 
         conn_r = self._paint_connector(painter, rect, item, accent, enter_ease, alpha, pulse_mod)
@@ -2956,9 +3266,10 @@ class ScreenCanvasOverlay(QWidget):
             card_h = 56.0 + max(1, min(8, len(rows))) * 30.0
         elif variant == "checklist":
             card_w = 316.0
-            card_h = 56.0 + max(1, min(10, len(rows))) * 28.0
+            extra_more = 20.0 if len(rows) > 10 else 0.0
+            card_h = 56.0 + max(1, min(10, len(rows))) * 28.0 + extra_more
         elif variant == "timer":
-            card_w = 250.0
+            card_w = 256.0
             card_h = 104.0
         elif variant in ("metric", "sparkline"):
             card_w = 290.0
@@ -2973,15 +3284,17 @@ class ScreenCanvasOverlay(QWidget):
             w_m, _ = self._map_wh(item["w"], 100.0, cm, ss)
             card_w = max(210.0, w_m)
         if item.get("x") is not None and item.get("y") is not None:
+            wx_off, wy_off = self._item_window_offset(item)
             lx, ly = self._map_xy(item["x"], item["y"], cm, ss)
-            rect = QRectF(lx, ly, card_w, card_h)
+            base_rect = self._clamp_rect_to_monitor(QRectF(lx + wx_off, ly + wy_off, card_w, card_h), margin=10.0)
         else:
-            rect = self._resolve_anchor_rect(item.get("anchor") or "top_right", card_w, card_h)
+            base_rect = self._resolve_non_overlapping_anchor_rect(item.get("anchor") or "top_right", card_w, card_h)
 
-        rect = self._clamp_rect_to_primary(rect, margin=10.0)
+        self._frame_floating_rects.append(QRectF(base_rect))
+        rect = QRectF(base_rect)
         rect.moveTop(rect.top() + (1.0 - enter_ease) * 10.0 + exit_drift)
         pad = 12.0
-        self._last_item_rects[item["id"]] = QRectF(rect)
+        self._last_item_rects[item["id"]] = QRectF(base_rect)
         self._frame_occupied_rects.append(rect.adjusted(-6.0, -6.0, 6.0, 6.0))
         self._record_item_bounds(item["id"], rect.adjusted(-pad - 4.0, -pad - 4.0, pad + 4.0, pad + 4.0))
 
@@ -3062,12 +3375,19 @@ class ScreenCanvasOverlay(QWidget):
 
         cur_y = div_y + 8.0
         if variant == "scoreboard":
-            name_w = max(60.0, rect.width() - 110.0)
+            fm_score = QFontMetrics(f_score)
+            score_widths = [
+                float(fm_score.horizontalAdvance(str(r.get("score", r.get("value", 0))))) + 12.0
+                for r in rows[:8]
+                if isinstance(r, dict)
+            ]
+            score_w = max(54.0, min(rect.width() * 0.45, max(score_widths) if score_widths else 58.0))
+            name_w = max(60.0, rect.width() - score_w - 52.0)
             for row in rows[:8]:
                 if not isinstance(row, dict):
                     continue
                 r_name = fm_row.elidedText(str(row.get("name") or row.get("label") or row.get("text") or "").strip(), Qt.ElideRight, int(name_w))
-                r_val = str(row.get("score", row.get("value", 0)))
+                r_val = fm_score.elidedText(str(row.get("score", row.get("value", 0))), Qt.ElideRight, int(score_w))
                 r_col = _parse_color(row.get("color"), (accent.red(), accent.green(), accent.blue()))
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor(r_col.red(), r_col.green(), r_col.blue(), int(235 * alpha)))
@@ -3077,7 +3397,7 @@ class ScreenCanvasOverlay(QWidget):
                 painter.drawText(QRectF(rect.left() + 31.0, cur_y, name_w, 22.0), Qt.AlignLeft | Qt.AlignVCenter, r_name)
                 painter.setFont(f_score)
                 painter.setPen(QColor(r_col.red(), r_col.green(), r_col.blue(), int(250 * alpha)))
-                painter.drawText(QRectF(rect.right() - 74.0, cur_y, 58.0, 22.0), Qt.AlignRight | Qt.AlignVCenter, r_val)
+                painter.drawText(QRectF(rect.right() - score_w - 16.0, cur_y, score_w, 22.0), Qt.AlignRight | Qt.AlignVCenter, r_val)
                 cur_y += 30.0
         elif variant == "checklist":
             txt_w = max(80.0, rect.width() - 56.0)
@@ -3113,32 +3433,72 @@ class ScreenCanvasOverlay(QWidget):
                     painter.setPen(QColor(238, 243, 252, int(242 * alpha)))
                 painter.drawText(QRectF(rect.left() + 38.0, cur_y, txt_w, 22.0), Qt.AlignLeft | Qt.AlignVCenter, txt)
                 cur_y += 28.0
+            if len(rows) > 10:
+                painter.setFont(QFont(self._ui_font_fam, 8, QFont.Medium))
+                painter.setPen(QColor(148, 163, 184, int(200 * alpha)))
+                painter.drawText(QRectF(rect.left() + 38.0, cur_y - 2.0, txt_w, 18.0), Qt.AlignLeft | Qt.AlignVCenter, f"+{len(rows) - 10} more...")
         elif variant == "timer":
             duration_s = max(1.0, _clamp_f(item.get("duration_s", 60.0), 1.0, 86400.0, 60.0))
             mode = str(item.get("mode") or "down").strip().lower()
+            is_paused = bool(item.get("paused", False))
             origin = float(item.get("_timer_origin", item.get("_start_at", item.get("_created_at", now))))
-            elapsed = max(0.0, now - origin)
+            elapsed = float(item.get("_paused_elapsed", 0.0)) if is_paused else max(0.0, now - origin)
             if mode == "up":
                 shown = elapsed
                 frac = min(1.0, elapsed / duration_s)
+                is_done = False
             else:
                 shown = max(0.0, duration_s - elapsed)
                 frac = max(0.0, min(1.0, shown / duration_s))
-            mins = int(shown) // 60
-            secs = int(shown) % 60
-            time_str = f"{mins:02d}:{secs:02d}"
-            f_big = QFont(self._code_font_fam, 19, QFont.Bold)
+                is_done = (not is_paused) and (elapsed >= duration_s)
+            total_sec = int(shown)
+            hrs = total_sec // 3600
+            mins = (total_sec % 3600) // 60
+            secs = total_sec % 60
+            time_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
+            f_big = QFont(self._code_font_fam, 16 if hrs > 0 else 19, QFont.Bold)
             painter.setFont(f_big)
-            painter.setPen(QColor(248, 250, 252, int(250 * alpha)))
-            painter.drawText(QRectF(rect.left() + 16.0, cur_y - 2.0, rect.width() - 32.0, 30.0), Qt.AlignLeft | Qt.AlignVCenter, time_str)
+            if is_done:
+                t_col = QColor(52, 211, 153, int(252 * alpha))
+            elif is_paused:
+                t_col = QColor(245, 158, 11, int(245 * alpha))
+            else:
+                t_col = QColor(248, 250, 252, int(250 * alpha))
+            painter.setPen(t_col)
+            painter.drawText(QRectF(rect.left() + 16.0, cur_y - 2.0, rect.width() - 92.0, 30.0), Qt.AlignLeft | Qt.AlignVCenter, time_str)
+
+            if is_paused or is_done:
+                badge_txt = "PAUSED" if is_paused else "DONE"
+                b_col = QColor(245, 158, 11) if is_paused else QColor(52, 211, 153)
+                badge_r = QRectF(rect.right() - 78.0, cur_y + 3.0, 62.0, 20.0)
+                painter.setPen(QPen(QColor(b_col.red(), b_col.green(), b_col.blue(), int(180 * alpha)), 1.0))
+                painter.setBrush(QColor(b_col.red(), b_col.green(), b_col.blue(), int(34 * alpha)))
+                painter.drawRoundedRect(badge_r, 6.0, 6.0)
+                painter.setFont(QFont(self._ui_font_fam, 7, QFont.Bold))
+                painter.setPen(QColor(b_col.red(), b_col.green(), b_col.blue(), int(248 * alpha)))
+                painter.drawText(badge_r, Qt.AlignCenter, badge_txt)
+
+            if is_done and (elapsed - duration_s) < _TIMER_DONE_GLOW_S:
+                done_pulse = 0.55 + 0.45 * math.sin(self._phase * 3.0)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(52, 211, 153, int(140 * done_pulse * alpha)), 2.2))
+                painter.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0)
+
             track = QRectF(rect.left() + 16.0, cur_y + 34.0, rect.width() - 32.0, 8.0)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(255, 255, 255, int(24 * alpha)))
             painter.drawRoundedRect(track, 4.0, 4.0)
-            if frac > 0.01:
+            if is_done:
+                painter.setBrush(QColor(52, 211, 153, int(220 * alpha)))
+                painter.drawRoundedRect(track, 4.0, 4.0)
+            elif frac > 0.01:
                 fg = QLinearGradient(track.topLeft(), track.topRight())
-                fg.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), int(245 * alpha)))
-                fg.setColorAt(1.0, QColor(124, 108, 246, int(245 * alpha)))
+                if is_paused:
+                    fg.setColorAt(0.0, QColor(245, 158, 11, int(225 * alpha)))
+                    fg.setColorAt(1.0, QColor(251, 146, 60, int(225 * alpha)))
+                else:
+                    fg.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), int(245 * alpha)))
+                    fg.setColorAt(1.0, QColor(124, 108, 246, int(245 * alpha)))
                 painter.setBrush(fg)
                 painter.drawRoundedRect(QRectF(track.left(), track.top(), max(6.0, track.width() * frac), track.height()), 4.0, 4.0)
         elif variant in ("metric", "sparkline"):
@@ -3215,7 +3575,108 @@ class ScreenCanvasOverlay(QWidget):
             painter.setBrush(fg)
             painter.drawRoundedRect(fill_r, 5.0, 5.0)
 
-    def _draw_diagram_body(self, painter: QPainter, container: QRectF, item: dict, nodes: list, edges: list, direction: str, title: str, accent: QColor, node_w: float, node_h: float, gap_x: float, gap_y: float, header_h: float, pad: float, scale: float, enter_t: float, alpha: float, pulse_mod: float):
+    @staticmethod
+    def _compute_diagram_layout(nodes: list, edges: list, direction: str) -> tuple:
+        valid_nodes = []
+        node_order = []
+        seen_ids = set()
+        for idx, nd in enumerate(nodes):
+            if not isinstance(nd, dict):
+                continue
+            nid = str(nd.get("id") or f"n{idx}").strip()
+            if nid in seen_ids:
+                nid = f"{nid}_{idx}"
+            seen_ids.add(nid)
+            valid_nodes.append((nid, nd))
+            node_order.append(nid)
+
+        if not valid_nodes:
+            return {}, [], 1.0, 1.0
+
+        all_explicit = all(("col" in nd and "row" in nd) for _, nd in valid_nodes)
+        if all_explicit:
+            raw_coords = {}
+            occupied = set()
+            has_collision = False
+            for nid, nd in valid_nodes:
+                try:
+                    c = float(nd["col"])
+                    r = float(nd["row"])
+                except (ValueError, TypeError):
+                    has_collision = True
+                    break
+                cell = (round(c, 2), round(r, 2))
+                if cell in occupied:
+                    has_collision = True
+                    break
+                occupied.add(cell)
+                raw_coords[nid] = (c, r)
+            if not has_collision:
+                min_c = min(v[0] for v in raw_coords.values())
+                min_r = min(v[1] for v in raw_coords.values())
+                grid = {k: (v[0] - min_c, v[1] - min_r) for k, v in raw_coords.items()}
+                span_c = max(v[0] for v in grid.values()) + 1.0
+                span_r = max(v[1] for v in grid.values()) + 1.0
+                return grid, node_order, span_c, span_r
+
+        adj = {nid: [] for nid in node_order}
+        preds = {nid: [] for nid in node_order}
+        in_deg = {nid: 0 for nid in node_order}
+        for ed in edges:
+            if not isinstance(ed, dict):
+                continue
+            sid = str(ed.get("from") or "").strip()
+            did = str(ed.get("to") or "").strip()
+            if sid in adj and did in adj and sid != did and did not in adj[sid]:
+                adj[sid].append(did)
+                preds[did].append(sid)
+                in_deg[did] += 1
+
+        layers = {}
+        rem_deg = dict(in_deg)
+        queue = [nid for nid in node_order if rem_deg[nid] == 0]
+        for nid in queue:
+            layers[nid] = 0
+
+        while len(layers) < len(node_order):
+            if not queue:
+                next_seed = next(n for n in node_order if n not in layers)
+                vis_p = [layers[p] for p in preds[next_seed] if p in layers]
+                layers[next_seed] = (max(vis_p) + 1) if vis_p else 0
+                queue.append(next_seed)
+            while queue:
+                u = queue.pop(0)
+                u_layer = layers[u]
+                for v in adj[u]:
+                    if v in layers:
+                        continue
+                    rem_deg[v] -= 1
+                    if rem_deg[v] <= 0:
+                        vis_p = [layers[p] for p in preds[v] if p in layers]
+                        layers[v] = max(u_layer + 1, (max(vis_p) + 1) if vis_p else 0)
+                        queue.append(v)
+
+        by_layer = {}
+        for nid in node_order:
+            lv = layers.get(nid, 0)
+            by_layer.setdefault(lv, []).append(nid)
+
+        max_in_layer = max(len(v) for v in by_layer.values())
+        grid = {}
+        for lv in sorted(by_layer.keys()):
+            lv_nodes = by_layer[lv]
+            offset = (max_in_layer - len(lv_nodes)) * 0.5
+            for slot_idx, nid in enumerate(lv_nodes):
+                if direction == "tb":
+                    grid[nid] = (offset + float(slot_idx), float(lv))
+                else:
+                    grid[nid] = (float(lv), offset + float(slot_idx))
+
+        span_c = max(v[0] for v in grid.values()) + 1.0
+        span_r = max(v[1] for v in grid.values()) + 1.0
+        return grid, node_order, span_c, span_r
+
+    def _draw_diagram_body(self, painter: QPainter, container: QRectF, item: dict, nodes: list, edges: list, groups: list, node_grid: dict, node_order: list, title: str, accent: QColor, node_w: float, node_h: float, gap_x: float, gap_y: float, header_h: float, pad: float, group_extra_top: float, scale: float, enter_t: float, alpha: float, pulse_mod: float):
         if bool(item.get("backdrop", True)):
             bg_col = _parse_color(item.get("bg_color"), (11, 15, 24, 234))
             bg_col.setAlpha(int(bg_col.alpha() * alpha))
@@ -3241,26 +3702,55 @@ class ScreenCanvasOverlay(QWidget):
             )
 
         node_rects = {}
-        node_grid = {}
         node_meta = {}
-        node_order = []
         for idx, nd in enumerate(nodes):
             if not isinstance(nd, dict):
                 continue
-            nid = str(nd.get("id") or f"n{idx}").strip()
-            if direction == "tb":
-                c = int(nd.get("col", 0))
-                r = int(nd.get("row", idx))
-            else:
-                c = int(nd.get("col", idx))
-                r = int(nd.get("row", 0))
+            nid = node_order[len(node_meta)] if len(node_meta) < len(node_order) else str(nd.get("id") or f"n{idx}").strip()
+            c, r = node_grid.get(nid, (float(idx), 0.0))
             nx = container.left() + (pad + c * (node_w + gap_x)) * scale
-            ny = container.top() + (pad + header_h + r * (node_h + gap_y)) * scale
-            nr = QRectF(nx, ny, node_w * scale, node_h * scale)
-            node_rects[nid] = nr
-            node_grid[nid] = (c, r)
+            ny = container.top() + (pad + header_h + group_extra_top + r * (node_h + gap_y)) * scale
+            node_rects[nid] = QRectF(nx, ny, node_w * scale, node_h * scale)
             node_meta[nid] = nd
-            node_order.append(nid)
+
+        if groups:
+            grp_alpha = alpha * _ease_out_cubic(min(1.0, enter_t * 1.4))
+            f_grp = QFont(self._ui_font_fam, max(7, int(round(8.5 * scale))), QFont.Bold)
+            fm_grp = QFontMetrics(f_grp)
+            for grp in groups:
+                if not isinstance(grp, dict):
+                    continue
+                member_ids = [str(m).strip() for m in (grp.get("nodes") or []) if str(m).strip() in node_rects]
+                if not member_ids:
+                    continue
+                g_rect = QRectF(node_rects[member_ids[0]])
+                for mid in member_ids[1:]:
+                    g_rect = g_rect.united(node_rects[mid])
+                g_pad = 14.0 * scale
+                g_top_pad = 24.0 * scale
+                g_box = g_rect.adjusted(-g_pad, -g_top_pad, g_pad, g_pad)
+                gc = _parse_color(grp.get("color"), (124, 108, 246))
+                painter.setBrush(QColor(gc.red(), gc.green(), gc.blue(), int(18 * grp_alpha)))
+                painter.setPen(_make_stroke_pen(QColor(gc.red(), gc.green(), gc.blue(), int(125 * grp_alpha)), 1.15, dashed=True))
+                painter.drawRoundedRect(g_box, 12.0 * scale, 12.0 * scale)
+                g_lbl = str(grp.get("label") or grp.get("title") or "").strip()
+                if g_lbl:
+                    painter.setFont(f_grp)
+                    painter.setPen(QColor(gc.red(), gc.green(), gc.blue(), int(235 * grp_alpha)))
+                    g_lbl_w = max(40.0, g_box.width() - 20.0 * scale)
+                    painter.drawText(
+                        QRectF(g_box.left() + 10.0 * scale, g_box.top() + 3.0 * scale, g_lbl_w, 18.0 * scale),
+                        Qt.AlignLeft | Qt.AlignVCenter,
+                        fm_grp.elidedText(g_lbl.upper(), Qt.ElideRight, int(g_lbl_w)),
+                    )
+
+        edge_pairs = set()
+        for ed in edges:
+            if isinstance(ed, dict):
+                s_k = str(ed.get("from") or "").strip()
+                d_k = str(ed.get("to") or "").strip()
+                if s_k and d_k:
+                    edge_pairs.add((s_k, d_k))
 
         edge_t = _clamp_f((enter_t - 0.30) / 0.70, 0.0, 1.0, 1.0) if enter_t < 1.0 else 1.0
         edge_ease = _ease_out_cubic(edge_t)
@@ -3279,13 +3769,14 @@ class ScreenCanvasOverlay(QWidget):
             dc, dr = node_grid[did]
             dx = dst.center().x() - src.center().x()
             dy = dst.center().y() - src.center().y()
+            is_bidir = (did, sid) in edge_pairs and sid != did
 
-            if sr == dr and abs(dc - sc) > 1:
+            if abs(sr - dr) < 0.15 and abs(dc - sc) > 1.05:
                 p0 = QPointF(src.center().x(), src.top())
                 p1 = QPointF(dst.center().x(), dst.top())
                 arch_y = min(p0.y(), p1.y()) - max(24.0, node_h * 0.65 * scale)
                 c1, c2 = QPointF(p0.x(), arch_y), QPointF(p1.x(), arch_y)
-            elif sc == dc and abs(dr - sr) > 1:
+            elif abs(sc - dc) < 0.15 and abs(dr - sr) > 1.05:
                 p0 = QPointF(src.right(), src.center().y())
                 p1 = QPointF(dst.right(), dst.center().y())
                 arch_x = max(p0.x(), p1.x()) + max(24.0, gap_x * 0.65 * scale)
@@ -3300,6 +3791,16 @@ class ScreenCanvasOverlay(QWidget):
                 p1 = QPointF(dst.center().x(), dst.top() if dy >= 0 else dst.bottom())
                 mid_y = (p0.y() + p1.y()) * 0.5
                 c1, c2 = QPointF(p0.x(), mid_y), QPointF(p1.x(), mid_y)
+
+            if is_bidir:
+                elen = max(1.0, math.hypot(p1.x() - p0.x(), p1.y() - p0.y()))
+                nx = -(p1.y() - p0.y()) / elen
+                ny = (p1.x() - p0.x()) / elen
+                off = 9.0 * scale
+                p0 = QPointF(p0.x() + nx * off, p0.y() + ny * off)
+                p1 = QPointF(p1.x() + nx * off, p1.y() + ny * off)
+                c1 = QPointF(c1.x() + nx * off * 1.4, c1.y() + ny * off * 1.4)
+                c2 = QPointF(c2.x() + nx * off * 1.4, c2.y() + ny * off * 1.4)
 
             path = QPainterPath(p0)
             path.cubicTo(c1, c2, p1)
@@ -3332,7 +3833,7 @@ class ScreenCanvasOverlay(QWidget):
                 mp = path.pointAtPercent(0.5)
                 ef = QFont(self._ui_font_fam, max(7, int(round(8.5 * scale))), QFont.DemiBold)
                 efm = QFontMetrics(ef)
-                max_ew = max(44.0, (gap_x - 8.0) * scale)
+                max_ew = max(48.0, (gap_x - 6.0) * scale)
                 shown_lbl = efm.elidedText(elbl, Qt.ElideRight, int(max_ew))
                 ew = float(efm.horizontalAdvance(shown_lbl)) + 12.0
                 eh = float(efm.height()) + 4.0
@@ -3346,7 +3847,6 @@ class ScreenCanvasOverlay(QWidget):
 
         f_lbl = QFont(self._ui_font_fam, max(8, int(round(10 * scale))), QFont.DemiBold)
         f_sub = QFont(self._ui_font_fam, max(7, int(round(8 * scale))), QFont.Normal)
-        fm_l = QFontMetrics(f_lbl)
         fm_s = QFontMetrics(f_sub)
         n_total = max(1, len(node_order))
 
@@ -3395,20 +3895,32 @@ class ScreenCanvasOverlay(QWidget):
             else:
                 rad = nr.height() * 0.5 if shape == "pill" else 10.0 * scale
                 painter.drawRoundedRect(nr, rad, rad)
-                inset_x = 8.0
+                inset_x = 10.0
 
-            inner_w = int(max(24.0, nr.width() - inset_x * 2.0))
+            inner_w = max(24.0, nr.width() - inset_x * 2.0)
             if sub:
                 painter.setFont(f_lbl)
                 painter.setPen(QColor(248, 250, 252, int(250 * n_alpha)))
-                painter.drawText(QRectF(nr.left() + inset_x, nr.top() + nr.height() * 0.17, nr.width() - inset_x * 2.0, nr.height() * 0.38), Qt.AlignCenter, fm_l.elidedText(lbl, Qt.ElideRight, inner_w))
+                painter.drawText(
+                    QRectF(nr.left() + inset_x, nr.top() + nr.height() * 0.10, inner_w, nr.height() * 0.52),
+                    Qt.AlignCenter | Qt.TextWordWrap,
+                    lbl,
+                )
                 painter.setFont(f_sub)
                 painter.setPen(QColor(168, 182, 204, int(225 * n_alpha)))
-                painter.drawText(QRectF(nr.left() + inset_x, nr.top() + nr.height() * 0.53, nr.width() - inset_x * 2.0, nr.height() * 0.32), Qt.AlignCenter, fm_s.elidedText(sub, Qt.ElideRight, inner_w))
+                painter.drawText(
+                    QRectF(nr.left() + inset_x, nr.top() + nr.height() * 0.62, inner_w, nr.height() * 0.30),
+                    Qt.AlignCenter,
+                    fm_s.elidedText(sub, Qt.ElideRight, int(inner_w)),
+                )
             else:
                 painter.setFont(f_lbl)
                 painter.setPen(QColor(248, 250, 252, int(250 * n_alpha)))
-                painter.drawText(nr.adjusted(inset_x, 2.0, -inset_x, -2.0), Qt.AlignCenter, fm_l.elidedText(lbl, Qt.ElideRight, inner_w))
+                painter.drawText(
+                    nr.adjusted(inset_x, 4.0, -inset_x, -4.0),
+                    Qt.AlignCenter | Qt.TextWordWrap,
+                    lbl,
+                )
             painter.restore()
 
     def _paint_diagram(self, painter: QPainter, item: dict, enter_t: float, alpha: float, pulse_mod: float, exit_drift: float, exit_scale: float):
@@ -3417,54 +3929,52 @@ class ScreenCanvasOverlay(QWidget):
         if not isinstance(nodes, list) or not nodes:
             return
         edges = item.get("edges") if isinstance(item.get("edges"), list) else []
+        groups = item.get("groups") if isinstance(item.get("groups"), list) else []
         direction = str(item.get("direction") or "lr").strip().lower()
         title = str(item.get("title") or "").strip()
         accent = _parse_color(item.get("color"), (0, 212, 255))
 
+        node_grid, node_order, span_c, span_r = self._compute_diagram_layout(nodes, edges, direction)
+        if not node_order:
+            return
+
+        fm_probe = QFontMetrics(QFont(self._ui_font_fam, 10, QFont.DemiBold))
+        longest_lbl = max((fm_probe.horizontalAdvance(str(nd.get("label") or "")) for nd in nodes if isinstance(nd, dict)), default=90)
+        has_long_wrapped = any(isinstance(nd, dict) and len(str(nd.get("label") or "")) > 18 for nd in nodes)
+        has_sub = any(isinstance(nd, dict) and str(nd.get("sublabel") or "").strip() for nd in nodes)
+        auto_nw = max(144.0, min(206.0, float(longest_lbl) + 32.0))
+        auto_nh = 66.0 if (has_long_wrapped and has_sub) else (60.0 if (has_long_wrapped or has_sub) else 54.0)
+
         has_edge_labels = any(isinstance(e, dict) and str(e.get("label") or "").strip() for e in edges)
-        n_count = len(nodes)
-        node_w = _clamp_f(item.get("node_w", 142.0), 84.0, 240.0, 142.0)
-        node_h = _clamp_f(item.get("node_h", 54.0), 36.0, 120.0, 54.0)
-        gap_x = 72.0 if has_edge_labels else 56.0
-        gap_y = 44.0
+        node_w = _clamp_f(item.get("node_w", auto_nw), 96.0, 250.0, auto_nw)
+        node_h = _clamp_f(item.get("node_h", auto_nh), 40.0, 130.0, auto_nh)
+        gap_x = 80.0 if has_edge_labels else 60.0
+        gap_y = 54.0 if groups else 46.0
         header_h = 34.0 if title else 0.0
-        pad = 24.0
+        group_extra_top = 20.0 if groups else 0.0
+        pad = 32.0 if groups else 24.0
 
-        cols_used = []
-        rows_used = []
-        for idx, nd in enumerate(nodes):
-            if not isinstance(nd, dict):
-                continue
-            if direction == "tb":
-                c = int(nd.get("col", 0))
-                r = int(nd.get("row", idx))
-            else:
-                c = int(nd.get("col", idx))
-                r = int(nd.get("row", 0))
-            cols_used.append(c)
-            rows_used.append(r)
-
-        max_c = (max(cols_used) + 1) if cols_used else n_count
-        max_r = (max(rows_used) + 1) if rows_used else 1
-        auto_w = pad * 2.0 + max_c * node_w + max(0, max_c - 1) * gap_x
-        auto_h = pad * 2.0 + header_h + max_r * node_h + max(0, max_r - 1) * gap_y
+        auto_w = pad * 2.0 + span_c * node_w + max(0.0, span_c - 1.0) * gap_x
+        auto_h = pad * 2.0 + header_h + group_extra_top + span_r * node_h + max(0.0, span_r - 1.0) * gap_y
 
         pb = self._primary_bounds_local()
-        scale = min(1.0, (pb.width() * 0.86) / max(1.0, auto_w), (pb.height() * 0.80) / max(1.0, auto_h))
+        scale = min(1.0, (pb.width() * 0.88) / max(1.0, auto_w), (pb.height() * 0.82) / max(1.0, auto_h))
         box_w = auto_w * scale
         box_h = auto_h * scale
 
         cm = item.get("coord_mode", "px")
         ss = item.get("screen_size")
         if item.get("x") is not None and item.get("y") is not None:
+            wx_off, wy_off = self._item_window_offset(item)
             lx, ly = self._map_xy(item["x"], item["y"], cm, ss)
-            container = QRectF(lx, ly, box_w, box_h)
+            base_container = self._clamp_rect_to_monitor(QRectF(lx + wx_off, ly + wy_off, box_w, box_h), margin=12.0)
         else:
-            container = self._resolve_anchor_rect(item.get("anchor") or "center", box_w, box_h)
+            base_container = self._resolve_non_overlapping_anchor_rect(item.get("anchor") or "center", box_w, box_h)
 
-        container = self._clamp_rect_to_primary(container, margin=12.0)
+        self._frame_floating_rects.append(QRectF(base_container))
+        container = QRectF(base_container)
         container.moveTop(container.top() + (1.0 - enter_ease) * 10.0 + exit_drift)
-        self._last_item_rects[item["id"]] = QRectF(container)
+        self._last_item_rects[item["id"]] = QRectF(base_container)
         self._frame_occupied_rects.append(container.adjusted(-6.0, -6.0, 6.0, 6.0))
         bake_pad = 16.0
         self._record_item_bounds(item["id"], container.adjusted(-bake_pad, -bake_pad, bake_pad, bake_pad))
@@ -3479,6 +3989,7 @@ class ScreenCanvasOverlay(QWidget):
                 _color_key(accent), bool(item.get("backdrop", True)),
                 json.dumps(nodes, sort_keys=True, default=str),
                 json.dumps(edges, sort_keys=True, default=str),
+                json.dumps(groups, sort_keys=True, default=str),
                 round(dpr, 2),
             )
             pm = self._cache_get(ckey)
@@ -3489,7 +4000,7 @@ class ScreenCanvasOverlay(QWidget):
                 p = QPainter(pm)
                 p.setRenderHint(QPainter.Antialiasing, True)
                 p.setRenderHint(QPainter.TextAntialiasing, True)
-                self._draw_diagram_body(p, QRectF(bake_pad, bake_pad, box_w, box_h), item, nodes, edges, direction, title, accent, node_w, node_h, gap_x, gap_y, header_h, pad, scale, 1.0, 1.0, 1.0)
+                self._draw_diagram_body(p, QRectF(bake_pad, bake_pad, box_w, box_h), item, nodes, edges, groups, node_grid, node_order, title, accent, node_w, node_h, gap_x, gap_y, header_h, pad, group_extra_top, scale, 1.0, 1.0, 1.0)
                 p.end()
                 self._cache_put(ckey, pm)
             self._blit_baked_pixmap(painter, pm, container, bake_pad, alpha, exit_scale)
@@ -3501,7 +4012,7 @@ class ScreenCanvasOverlay(QWidget):
             painter.translate(c)
             painter.scale(exit_scale, exit_scale)
             painter.translate(-c)
-        self._draw_diagram_body(painter, container, item, nodes, edges, direction, title, accent, node_w, node_h, gap_x, gap_y, header_h, pad, scale, enter_t, alpha, pulse_mod)
+        self._draw_diagram_body(painter, container, item, nodes, edges, groups, node_grid, node_order, title, accent, node_w, node_h, gap_x, gap_y, header_h, pad, group_extra_top, scale, enter_t, alpha, pulse_mod)
         painter.restore()
 
     def _paint_svg(self, painter: QPainter, item: dict, enter_t: float, alpha: float, pulse_mod: float, exit_drift: float, exit_scale: float):
@@ -3562,6 +4073,143 @@ class ScreenCanvasOverlay(QWidget):
         painter.drawPixmap(QPointF(dx, dy), pm)
         painter.restore()
 
+    def _paint_image(self, painter: QPainter, item: dict, enter_t: float, alpha: float, pulse_mod: float, exit_drift: float, exit_scale: float):
+        path = str(item.get("path") or "").strip()
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            mtime = round(os.path.getmtime(path), 3)
+        except OSError:
+            return
+
+        enter_ease = _ease_out_cubic(enter_t)
+        pop_scale = (0.96 + 0.04 * _ease_out_back(enter_t, 1.05)) if enter_t < 1.0 else 1.0
+        pb = self._primary_bounds_local()
+        cm = item.get("coord_mode", "px")
+        ss = item.get("screen_size")
+        keep_ar = bool(item.get("keep_aspect_ratio", True))
+        title = str(item.get("title") or "").strip()
+        use_backdrop = bool(item.get("backdrop", bool(title)))
+        radius = _clamp_f(item.get("radius", 14.0), 0.0, 32.0, 14.0)
+        accent = _parse_color(item.get("color") or item.get("border_color"), (0, 212, 255))
+        bg_col = _parse_color(item.get("bg_color"), (11, 15, 24, 236))
+
+        max_w = pb.width() * 0.84
+        max_h = pb.height() * 0.80
+        req_w = None
+        req_h = None
+        if item.get("w") is not None and item.get("h") is not None:
+            req_w, req_h = self._map_wh(item["w"], item["h"], cm, ss)
+        elif item.get("w") is not None:
+            req_w, _ = self._map_wh(item["w"], 100.0, cm, ss)
+        elif item.get("h") is not None:
+            _, req_h = self._map_wh(100.0, item["h"], cm, ss)
+
+        dpr = self._primary_dpr()
+        bake_pad = 14.0
+        ckey = (
+            item["id"], "image", path, mtime,
+            int(round(req_w)) if req_w is not None else 0,
+            int(round(req_h)) if req_h is not None else 0,
+            keep_ar, use_backdrop, title, round(radius, 1),
+            _color_key(accent), _color_key(bg_col), round(dpr, 2),
+        )
+        cached = self._cache_get(ckey)
+        if cached is None:
+            src_img = QImage(path)
+            if src_img.isNull() or src_img.width() <= 0 or src_img.height() <= 0:
+                return
+            nat_w = float(src_img.width()) / dpr
+            nat_h = float(src_img.height()) / dpr
+            if req_w is not None and req_h is not None:
+                if keep_ar:
+                    sc = min(req_w / max(1.0, nat_w), req_h / max(1.0, nat_h))
+                    draw_w, draw_h = nat_w * sc, nat_h * sc
+                else:
+                    draw_w, draw_h = req_w, req_h
+            elif req_w is not None:
+                sc = req_w / max(1.0, nat_w)
+                draw_w, draw_h = req_w, nat_h * sc
+            elif req_h is not None:
+                sc = req_h / max(1.0, nat_h)
+                draw_w, draw_h = nat_w * sc, req_h
+            else:
+                sc = min(1.0, max_w / max(1.0, nat_w), max_h / max(1.0, nat_h))
+                draw_w, draw_h = nat_w * sc, nat_h * sc
+
+            draw_w = max(24.0, min(max_w, draw_w))
+            draw_h = max(24.0, min(max_h, draw_h))
+            inner_pad = 14.0 if use_backdrop else 0.0
+            hdr_h = 30.0 if title else 0.0
+            box_w = draw_w + inner_pad * 2.0
+            box_h = draw_h + inner_pad * 2.0 + hdr_h
+
+            pm = QPixmap(max(1, int(math.ceil((box_w + bake_pad * 2.0) * dpr))), max(1, int(math.ceil((box_h + bake_pad * 2.0) * dpr))))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+            lr = QRectF(bake_pad, bake_pad, box_w, box_h)
+            if use_backdrop:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(0, 0, 0, 52))
+                p.drawRoundedRect(lr.adjusted(-3.0, 2.0, 3.0, 8.0), radius + 1.5, radius + 1.5)
+                p.setBrush(bg_col)
+                p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 118), 1.05))
+                p.drawRoundedRect(lr, radius, radius)
+                p.setPen(QPen(QColor(255, 255, 255, 28), 0.85))
+                p.drawLine(QPointF(lr.left() + radius, lr.top() + 0.9), QPointF(lr.right() - radius, lr.top() + 0.9))
+
+            if title:
+                f_hdr = QFont(self._ui_font_fam, 11, QFont.Bold)
+                fm_hdr = QFontMetrics(f_hdr)
+                p.setFont(f_hdr)
+                p.setPen(QColor(248, 250, 252, 248))
+                tw = max(40.0, box_w - 32.0)
+                p.drawText(QRectF(lr.left() + 16.0, lr.top() + 8.0, tw, 22.0), Qt.AlignLeft | Qt.AlignVCenter, fm_hdr.elidedText(title, Qt.ElideRight, int(tw)))
+
+            img_rect = QRectF(lr.left() + inner_pad, lr.top() + inner_pad + hdr_h, draw_w, draw_h)
+            img_rad = max(0.0, radius - 4.0) if use_backdrop else radius
+            if img_rad > 0.5:
+                clip = QPainterPath()
+                clip.addRoundedRect(img_rect, img_rad, img_rad)
+                p.save()
+                p.setClipPath(clip)
+                p.drawImage(img_rect, src_img)
+                p.restore()
+            else:
+                p.drawImage(img_rect, src_img)
+
+            p.end()
+            cached = (pm, box_w, box_h)
+            self._cache_put(ckey, cached)
+
+        pm, box_w, box_h = cached
+        if item.get("x") is not None and item.get("y") is not None:
+            wx_off, wy_off = self._item_window_offset(item)
+            lx, ly = self._map_xy(item["x"], item["y"], cm, ss)
+            base_rect = self._clamp_rect_to_monitor(QRectF(lx + wx_off, ly + wy_off, box_w, box_h), margin=10.0)
+        elif item.get("bbox") is not None:
+            b = self._resolve_item_rect(item, box_w, box_h)
+            base_rect = self._clamp_rect_to_monitor(QRectF(b.left(), b.top(), box_w, box_h), margin=10.0)
+        else:
+            base_rect = self._resolve_non_overlapping_anchor_rect(item.get("anchor") or "center", box_w, box_h)
+
+        self._frame_floating_rects.append(QRectF(base_rect))
+        rect = QRectF(base_rect)
+        rect.moveTop(rect.top() + (1.0 - enter_ease) * 10.0 + exit_drift)
+        self._last_item_rects[item["id"]] = QRectF(base_rect)
+        self._frame_occupied_rects.append(rect.adjusted(-6.0, -6.0, 6.0, 6.0))
+
+        conn_r = self._paint_connector(painter, rect, item, accent, enter_ease, alpha, pulse_mod)
+        self._blit_baked_pixmap(painter, pm, rect, bake_pad, alpha, pop_scale * exit_scale)
+        if item.get("pulse", False):
+            self._paint_pulse_rim(painter, rect, radius, accent, alpha, pulse_mod)
+        self._record_item_bounds(item["id"], rect.adjusted(-bake_pad - 4.0, -bake_pad - 4.0, bake_pad + 4.0, bake_pad + 4.0), [conn_r])
+
     def paintEvent(self, event):
         if not self._canvas_visible or not self._items:
             if self._use_dwm_surface and _USER32 is not None:
@@ -3589,6 +4237,7 @@ class ScreenCanvasOverlay(QWidget):
         now = time.perf_counter()
         self._frame_tag_rects.clear()
         self._frame_occupied_rects.clear()
+        self._frame_floating_rects.clear()
 
         ordered = sorted(self._items.values(), key=lambda it: (it.get("z_index", 0), it.get("_created_at", 0.0)))
 
@@ -3607,7 +4256,7 @@ class ScreenCanvasOverlay(QWidget):
                 normal_entries.append((item, enter_t, alpha, pulse_mod, exit_drift, exit_scale))
 
         for item, _, _, _, _, _ in normal_entries:
-            if item["type"] in ("card", "widget", "label", "diagram"):
+            if item["type"] in ("card", "widget", "label", "diagram", "image"):
                 r = self._last_item_rects.get(item["id"])
                 if r is not None:
                     self._frame_occupied_rects.append(r.adjusted(-6.0, -6.0, 6.0, 6.0))
@@ -3709,6 +4358,10 @@ class ScreenCanvasOverlay(QWidget):
             if not has_spot:
                 b_rect = self._last_bounds.get(item["id"])
                 if b_rect is not None and not dirty_region.intersects(b_rect):
+                    if item["type"] in ("card", "widget", "label", "diagram", "image"):
+                        prev_r = self._last_item_rects.get(item["id"])
+                        if prev_r is not None:
+                            self._frame_floating_rects.append(QRectF(prev_r))
                     continue
             kind = item["type"]
             if kind in ("circle", "ellipse"):
@@ -3737,6 +4390,8 @@ class ScreenCanvasOverlay(QWidget):
                 self._paint_diagram(painter, item, enter_t, alpha, pulse_mod, exit_drift, exit_scale)
             elif kind == "svg":
                 self._paint_svg(painter, item, enter_t, alpha, pulse_mod, exit_drift, exit_scale)
+            elif kind == "image":
+                self._paint_image(painter, item, enter_t, alpha, pulse_mod, exit_drift, exit_scale)
 
     def stop_all(self):
         if self._cleaned:

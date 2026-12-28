@@ -283,3 +283,90 @@ def clear_screen_canvas_zmq(group: str = "", immediate: bool = False) -> bool:
         "group": str(group or "").strip(),
         "immediate": bool(immediate),
     })
+
+
+_CANVAS_FEEDBACK_ADDR = "tcp://127.0.0.1:5558"
+_feedback_lock = threading.Lock()
+_feedback_started = False
+_feedback_handlers = []
+
+
+def register_canvas_feedback_handler(handler) -> None:
+    if not callable(handler):
+        return
+    with _feedback_lock:
+        if handler not in _feedback_handlers:
+            _feedback_handlers.append(handler)
+
+
+def _dispatch_canvas_feedback(payload: dict) -> None:
+    if not isinstance(payload, dict):
+        return
+    try:
+        from tools.SystemTools.ScreenCanvasTool import handle_canvas_feedback
+        handle_canvas_feedback(payload)
+    except Exception:
+        pass
+    with _feedback_lock:
+        handlers = list(_feedback_handlers)
+    for fn in handlers:
+        try:
+            fn(payload)
+        except Exception:
+            pass
+
+
+def _canvas_feedback_loop() -> None:
+    pull_sock = None
+    try:
+        pull_sock = context.socket(zmq.PULL)
+        pull_sock.setsockopt(zmq.LINGER, 0)
+        pull_sock.bind(_CANVAS_FEEDBACK_ADDR)
+    except Exception:
+        if pull_sock is not None:
+            try:
+                pull_sock.close()
+            except Exception:
+                pass
+        return
+
+    poller = zmq.Poller()
+    poller.register(pull_sock, zmq.POLLIN)
+
+    try:
+        while True:
+            try:
+                from core.utils.shutdown import is_shutdown
+                if is_shutdown():
+                    break
+            except Exception:
+                pass
+            socks = dict(poller.poll(250))
+            if pull_sock in socks and socks[pull_sock] == zmq.POLLIN:
+                for _ in range(50):
+                    try:
+                        msg = pull_sock.recv_json(flags=zmq.NOBLOCK)
+                        if isinstance(msg, dict):
+                            _dispatch_canvas_feedback(msg)
+                    except zmq.Again:
+                        break
+                    except Exception:
+                        break
+    finally:
+        try:
+            pull_sock.close()
+        except Exception:
+            pass
+
+
+def start_canvas_feedback_listener() -> None:
+    global _feedback_started
+    with _feedback_lock:
+        if _feedback_started:
+            return
+        _feedback_started = True
+    t = threading.Thread(target=_canvas_feedback_loop, daemon=True, name="CanvasFeedbackListener")
+    t.start()
+
+
+start_canvas_feedback_listener()

@@ -6,7 +6,7 @@ SCREEN_CANVAS_PROMPT = """<domain_module name="screen_canvas_visual_studio">
 
   <primitive_selection_matrix>
     <rule name="diagram_before_svg">
-      For flowcharts, system architectures, pipelines, state machines, or decision trees (3-15 nodes), ALWAYS use type='diagram' with structured 'nodes' (id, label, sublabel, col, row, shape: rect/pill/diamond, color) and 'edges' (from, to, label, animated_dash). Do NOT hand-code fragile raw SVG for standard box-and-arrow diagrams.
+      For flowcharts, system architectures, pipelines, state machines, or decision trees (3-15 nodes), ALWAYS use type='diagram' with structured 'nodes' (id, label, sublabel, shape: rect/pill/diamond, color), 'edges' (from, to, label, animated_dash), and optional 'groups' (id, label, nodes, color) for architectural layers. Layout is computed automatically from edges if col/row are omitted, and bi-directional edges auto-separate cleanly.
     </rule>
     <rule name="rich_cards_for_code_and_explanations">
       Use type='card' for explanations, walkthrough notes, code snippets, or bug fixes. Inside 'text', use bullet lines ('- ...') and fenced code blocks (```) where lines starting with '-' render as red deletions and '+' render as green additions. When explaining a visible UI element or code block, connect the card using 'target_element_id' (or 'pointer_to': [x, y]) so a smooth curved connector links the card to the target.
@@ -22,8 +22,11 @@ SCREEN_CANVAS_PROMPT = """<domain_module name="screen_canvas_visual_studio">
     <rule name="interactive_tutor_and_pointers">
       For step-by-step UI tutorials or pointing out on-screen buttons, call 'gui_controller(action="observe")' first if you do not have fresh elements, then anchor 'spotlight', 'box', 'circle', 'ripple', 'step_badge', or 'arrow' using exact 'element_id' + 'expected_text'. Anchoring via 'element_id' automatically locks the annotation to that app window ('bind_hwnd') so switching apps cleanly hides it. Use 'laser' / 'focus_dot' for brief transient attention (auto-fades in ~3.5s).
     </rule>
+    <rule name="python_rendered_images_for_complex_visuals">
+      For high-precision data charts (bar, pie, line, scatter, candlestick), mathematical function plots, LaTeX equations, dense ER/UML diagrams, or custom multi-element infographics, generate a crisp dark-obsidian transparent PNG in the system temp folder using 'run_python_code' (Matplotlib with dark background '#0B101D'/transparent, high DPI=180, bright labels '#F8FAFC', or Pillow/Graphviz) and display it with screen_canvas(type='image', path='...', anchor='center', backdrop=false). This guarantees zero text overlap and publication-grade accuracy.
+    </rule>
     <rule name="svg_for_bespoke_graphics_only">
-      Use type='svg' ONLY for custom visuals that native primitives cannot express (math plots, sine waves, Venn diagrams, UI wireframes, geometric illustrations, custom emblems).
+      Use type='svg' ONLY for lightweight custom vector graphics (simple Venn diagrams, minimal wireframes, custom emblems/icons) where raw XML is compact and clean.
     </rule>
   </primitive_selection_matrix>
 
@@ -31,8 +34,10 @@ SCREEN_CANVAS_PROMPT = """<domain_module name="screen_canvas_visual_studio">
     <directive>The renderer uses Qt QSvgRenderer (SVG 1.2 Tiny). Strictly follow these rules so every SVG renders crisply with zero blank outputs:
     1. Always include xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" and an explicit numeric viewBox="0 0 W H" matching the aspect ratio of your item's w/h.
     2. Use ONLY standard vector tags: svg, defs, linearGradient, radialGradient, stop, g, rect, circle, ellipse, line, polyline, polygon, path, text.
-    3. NEVER use CSS <style> blocks, class attributes, <filter> (feGaussianBlur/drop-shadow), <foreignObject>, <script>, <image>, event attributes, or external http/file/data URLs. Inline all visual attributes (fill, stroke, stroke-width, opacity, font-family="Segoe UI", font-size, font-weight) directly on elements.
-    4. Always place a dark obsidian backing card (<rect rx="16" fill="#0B101D" fill-opacity="0.93" stroke="#1D6BFF" stroke-width="1.8"/>) behind graphs/diagrams with bright high-contrast text (#F8FAFC, #CBD5E1) so it stays readable over bright white browser pages.</directive>
+    3. NEVER use CSS <style> blocks, class attributes, <marker>, marker-end, marker-start, <filter> (feGaussianBlur/drop-shadow), <clipPath>, <foreignObject>, <script>, <image>, event attributes, or external http/file/data URLs. Draw arrowheads explicitly using <polygon points="..."/> instead of <marker>.
+    4. NEVER use rgba() or hsla() color strings. Always use #RRGGBB hex colors paired with fill-opacity or stroke-opacity attributes, and always XML-escape '&' as '&amp;', '<' as '&lt;', '>' as '&gt;' inside text nodes.
+    5. Inline all visual attributes (fill, fill-opacity, stroke, stroke-width, stroke-opacity, opacity, font-family="Segoe UI", font-size, font-weight) directly on elements.
+    6. Always place a dark obsidian backing card (<rect rx="16" fill="#0B101D" fill-opacity="0.93" stroke="#1D6BFF" stroke-width="1.8"/>) behind graphs/diagrams with bright high-contrast text (#F8FAFC, #CBD5E1) so it stays readable over bright white browser pages.</directive>
   </svg_tiny_rendering_rules>
 
   <layout_and_motion_craft>
@@ -49,10 +54,10 @@ SCREEN_CANVAS_PROMPT = """<domain_module name="screen_canvas_visual_studio">
 
   <stateful_updates_and_visibility>
     <rule name="update_dont_redraw">
-      When the user asks to change a score, tick a checklist item, reset a timer, change color/size, or move a card/widget, NEVER call 'clear' and redraw from scratch. If unsure of active IDs, call action='list' first, then call action='update' with partial 'updates' patches. Partial updates trigger smooth spring movement, color interpolation, and rolling score numbers.
+      When the user asks to change a score, tick a checklist item, reset a timer, change color/size, or move a card/widget, NEVER call 'clear' and redraw from scratch. Check [ACTIVE_SCREEN_CANVAS] in ephemeral context first for exact active IDs; call action='list' ONLY if the target ID is not listed there, then call action='update' with partial 'updates' patches. Partial updates trigger smooth spring movement, color interpolation, and rolling score numbers.
     </rule>
     <rule name="capture_exclusion_hygiene">
-      Keep 'exclude_from_capture=true' by default so 'gui_controller' observations always see the clean underlying app. Only toggle action='visibility' with 'exclude_from_capture=false' if you need to visually inspect a complex custom SVG via 'gui_controller(action="observe")', and ALWAYS restore 'exclude_from_capture=true' immediately after inspecting.
+      Keep 'exclude_from_capture=true' by default so 'gui_controller' observations always see the clean underlying app. To visually inspect a complex custom SVG, diagram, or rendered image, call screen_canvas(action='verify') — it captures a clean screenshot without GUI boxes and automatically restores capture exclusion in a single step.
     </rule>
     <rule name="trust_summary_and_concise_reply">
       Once 'draw', 'update', or 'remove' returns a success observation with updated item summaries, do NOT call an extra redundant 'list' step to verify — call 'complete_task' directly. Keep the final response crisp (1-3 short voice-friendly lines); never read out long bullet essays for visuals already visible on screen.

@@ -349,6 +349,7 @@ class AgentPanel(QWidget):
         self.zmq_listener.typing_status_received.connect(self.process_typing_status_update)
         self.zmq_listener.screen_canvas_received.connect(self.process_screen_canvas_update)
         self.zmq_listener.confirmation_requested.connect(self.show_confirmation_preview)
+        self.screen_canvas.user_canvas_changed.connect(self.zmq_listener.send_canvas_feedback)
         self.zmq_listener.start()
 
     def _on_geom_anim_state_changed(self, new_state, old_state):
@@ -1888,6 +1889,7 @@ class AgentPanel(QWidget):
             "file_transfer_action": ("Wi-Fi Transfer", "file_transfer"),
             "mobile_action": ("Mobile Bridge", "mobile"),
             "gui_controller": ("Screen Control", "agentic_gui"),
+            "screen_canvas": ("Visual Studio", "image_gen"),
             "system_controller": ("System Control", "workspace"),
             "memory_actions": ("Memory Graph", "memory"),
             "calendar_action": ("Calendar", "calendar"),
