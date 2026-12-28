@@ -950,6 +950,7 @@ def clear_screen_canvas(group: str = "", immediate: bool = False) -> dict:
 
 
 def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
+    global _SCENE_VISIBLE, _SCENE_EXCLUDE_CAPTURE
     is_fast = (mode == "fast")
     screen_size = _get_primary_screen_size()
 
@@ -1097,7 +1098,6 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
         }
 
     if action == "visibility":
-        global _SCENE_VISIBLE, _SCENE_EXCLUDE_CAPTURE
         payload: Dict[str, Any] = {"action": "visibility"}
         changes = []
         with _STATE_LOCK:
