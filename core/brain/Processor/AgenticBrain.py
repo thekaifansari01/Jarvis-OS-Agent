@@ -81,11 +81,14 @@ _RAW_TOOL_MARKUP_RE = re.compile(
 )
 
 _STALLING_OR_PLANNING_RE = re.compile(
-    r"(?:\b(?:let\s+me\s+(?!know\b)|now\s+let\s+me|i['’]ll\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try|start|navigate|click|type|save)|"
+    r"(?:\b(?:let\s+me\s+(?!know\b)|now\s+let\s+me|going\s+to\s+(?:check|search|open|click|type|run|read|fetch|save|navigate|verify|inspect)|"
+    r"i['’]ll\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try|start|navigate|click|type|save)|"
     r"i\s+will\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try|start|navigate|click|type|save)|"
     r"i\s+need\s+to\s+(?:check|find|run|fetch|search|read|open|call|use|inspect|verify|click|type|save)|"
     r"ek\s+second|ek\s+minute|thoda\s+ruko|check\s+kar\s+raha|dekh\s+raha|"
     r"dhoond\s+raha|nikal\s+raha|khol\s+raha|padh\s+raha|bhej\s+raha|"
+    r"ab\s+(?:main\s+|mein\s+)?.{0,35}(?:karunga|karta\s+hoon|kar\s+deta\s+hoon|kar\s+raha\s+hoon|dekh\s+raha\s+hoon|kholunga|kholta\s+hoon|search\s+karta|check\s+karta)|"
+    r"pehle\s+.{0,35}(?:karunga|karta\s+hoon|dekh\s+leta|dekhta\s+hoon|khol\s+leta|check\s+kar\s+leta)|"
     r"checking\s+now|searching\s+now|fetching\s+now|running\s+the|please\s+wait|one\s+moment|hold\s+on)\b)",
     re.IGNORECASE,
 )
@@ -1394,6 +1397,7 @@ def _run_agentic_loop_core(
 
             parsed_calls: List[Dict[str, Any]] = []
             complete_task_call: Optional[Dict[str, Any]] = None
+            used_turn_ids = set()
 
             for idx, tc in enumerate(raw_tool_calls):
                 if not isinstance(tc, dict):
@@ -1405,6 +1409,9 @@ def _run_agentic_loop_core(
                 if not tc_name:
                     continue
                 tc_id = str(tc.get("id") or f"call_s{step + 1}_{idx}")
+                if tc_id in used_turn_ids:
+                    tc_id = f"{tc_id}_s{step + 1}_{idx}"
+                used_turn_ids.add(tc_id)
                 tc_args = fn.get("arguments")
                 tc_raw = fn.get("raw_arguments")
                 is_zero_arg = tc_name in zero_arg_tools
@@ -1589,10 +1596,19 @@ def _run_agentic_loop_core(
                 ahash = _canonical_args_hash(targs)
 
                 if tn not in ("ask_user", "complete_task"):
-                    prev_failed = next(
-                        (s_num for (s_num, p_tn, p_h, p_err) in reversed(call_history) if p_tn == tn and p_h == ahash and p_err),
-                        None,
-                    )
+                    same_failures = [
+                        i for i, (_, p_tn, p_h, p_err) in enumerate(call_history)
+                        if p_tn == tn and p_h == ahash and p_err
+                    ]
+                    prev_failed = None
+                    if same_failures:
+                        last_fail_idx = same_failures[-1]
+                        intervening_success = any(
+                            not p_err and p_tn != tn
+                            for _, p_tn, _, p_err in call_history[last_fail_idx + 1:]
+                        )
+                        if (not intervening_success) or len(same_failures) >= 2:
+                            prev_failed = call_history[last_fail_idx][0]
                     if prev_failed is not None:
                         guard_msg = (
                             f"Observation: [LOOP_GUARD] Blocked identical retry — '{tn}' with these exact arguments "

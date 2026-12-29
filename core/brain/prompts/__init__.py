@@ -13,6 +13,7 @@ from core.brain.prompts.proactive_prompt import PROACTIVE_HITL_PROMPT
 
 BEHAVIORAL_DOMAINS = {
     "coding",
+    "ui_design",
     "scheduling",
     "communication",
     "lifestyle",
@@ -66,6 +67,12 @@ def infer_domains_from_command(command: str) -> List[str]:
 
     if _CREATOR_REGEX.search(cmd):
         detected.append("creator_identity")
+
+    if re.search(
+        r"\b(html|css|tailwind|next\.?js|dashboard|website|webpage|web\s+page|web\s+app|frontend|landing\s+page|portfolio\s+site|ui\s+design|glassmorphism)\b",
+        cmd,
+    ):
+        detected.append("ui_design")
 
     if re.search(
         r"\b(python|rust|php|javascript|typescript|react|node|java|c\+\+|golang|sql|script|code|coding|function|class|bug|debug|compile|server|api|backend|algorithm|repo)\b",
@@ -130,13 +137,15 @@ def infer_domains_from_command(command: str) -> List[str]:
         detected.append("lifestyle")
 
     if re.search(
-        r"\b(memory|yaad|recall|vault|notes|arxiv|research|paper|summarize\s+video|scrape|article|benchmark|father|mother|brother|sister|mera\s+naam|mere\s+bare)\b",
+        r"\b(memory|yaad|recall|vault|notes|arxiv|research|paper|summarize\s+video|scrape|article|benchmark|father|papa|mother|mummy|brother|sister|behen|birthday|dob)\b|"
+        r"\b(?:mera|meri|mere|my)\s+(?:naam|ba?are|father|papa|mother|mummy|brother|bhai|sister|behen|friend|dost|college|school|number|phone|email|birthday|dob|city|address|laptop|project)\b",
         cmd,
     ):
         detected.append("research_memory")
 
     if re.search(
-        r"\b(terminal|cmd|powershell|pip\s+install|npm\s+install|git\s+clone|mobile|phone|hotspot|termux|flashlight|vibrate|transfer|send\s+to\s+phone|clipboard|image\s+generate|wallpaper|logo|poster)\b",
+        r"\b(terminal|cmd|powershell|pip\s+install|npm\s+install|git\s+clone|mobile|phone|smartphone|hotspot|termux|sms|otp|call\s*logs?|missed\s+calls?|contacts?|notifications?|flashlight|vibrate|transfer|send\s+to\s+phone|clipboard|image\s+generate|wallpaper|logo|poster)\b|"
+        r"\b(?:generate|create|make|edit|banao|bana\s*do)\s+(?:an?\s+|ek\s+)?(?:image|photo|picture|pic|wallpaper|logo|poster)\b",
         cmd,
     ):
         detected.append("system_mobile")
@@ -206,13 +215,13 @@ def build_agentic_system_prompt(
 
     active_domains = normalize_domains(domains, raw_command)
     injected_blocks: List[str] = []
-    seen_Payloads = set()
+    seen_payloads = set()
     loaded_modules = []
 
     for domain in active_domains:
         module_prompt = DOMAIN_PROMPT_REGISTRY.get(domain)
-        if module_prompt and module_prompt not in seen_Payloads:
-            seen_Payloads.add(module_prompt)
+        if module_prompt and module_prompt not in seen_payloads:
+            seen_payloads.add(module_prompt)
             injected_blocks.append(module_prompt.strip())
             loaded_modules.append(domain)
 
@@ -221,7 +230,7 @@ def build_agentic_system_prompt(
         "[PROACTIVE EVENT TRIGGER]" in combined_signal_text
         or "[CONFIRMED PROACTIVE TASK DETAILS]" in combined_signal_text
     ):
-        if PROACTIVE_HITL_PROMPT not in seen_Payloads:
+        if PROACTIVE_HITL_PROMPT not in seen_payloads:
             injected_blocks.append(PROACTIVE_HITL_PROMPT.strip())
             loaded_modules.append("proactive_hitl")
 

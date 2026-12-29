@@ -4,7 +4,7 @@ RESEARCH_MEMORY_PROMPT = """<domain_module name="memory_retrieval_and_deep_resea
       The 'memory_actions' tool is STRICTLY for RETRIEVING past memories. Background Hybrid Memory saves facts and habits automatically. NEVER attempt to write, update, or overwrite memory through this tool.
     </rule>
     <rule name="ltm_vs_behavioral_scope">
-      User routines, schedules, and coding/UI preferences are auto-injected in '[BEHAVIORAL PATTERNS]'. Use 'memory_actions' with 'lifetime_recall' ONLY for static entity facts (people, relationships, phone numbers, emails, hardware specs, named projects) and 'recent_logs' for past conversation logs.
+      User routines, schedules, and coding/UI preferences are auto-injected in '[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]'. Use 'memory_actions' with 'lifetime_recall' ONLY for static entity facts (people, relationships, phone numbers, emails, hardware specs, named projects) and 'recent_logs' for past conversation logs.
     </rule>
     <rule name="user_entity_requires_relation">
       When querying 'lifetime_recall' with entity="User", you MUST ALWAYS provide a specific UPPERCASE relation (e.g., "FATHER", "MOTHER", "BROTHER", "SISTER", "LIVES_IN", "COLLEGE", "WORKS_AT", "HAS_PHONE", "HAS_EMAIL", "BIRTHDAY"). NEVER pass entity="User" without a relation — the query will fail or return garbage.
@@ -22,7 +22,7 @@ RESEARCH_MEMORY_PROMPT = """<domain_module name="memory_retrieval_and_deep_resea
       If memory recall returns nothing, DO NOT write Python scripts or execute terminal commands to scan folders or files guessing personal facts. State clearly that the information is not stored in memory and ask the user, or attempt a different memory query with corrected keywords.
     </rule>
     <rule name="partial_match_verification">
-      If memory returns results for a SIMILAR but not EXACT match (e.g., user asked for 'Rahul' but memory returned 'Rahul Sharma' and 'Rahul Verma'), do NOT assume which person is correct. Present the options to the user via 'complete_task' and ask which one they meant. Never guess on ambiguous person matches.
+      If memory returns results for a SIMILAR but not EXACT match (e.g., user asked for 'Rahul' but memory returned 'Rahul Sharma' and 'Rahul Verma'), do NOT assume which person is correct. Call 'ask_user' if you need to continue an action, or present the options directly in your final response if it is purely a lookup question. Never guess on ambiguous person matches.
     </rule>
     <rule name="no_memory_for_casual_or_system">
       Do NOT call 'memory_actions' for casual chat, greetings, jokes, time/date queries, weather, news, general facts, math, or system/app commands. Only call it for personal facts, relationships, contact info, or past conversation history the user explicitly asks about.

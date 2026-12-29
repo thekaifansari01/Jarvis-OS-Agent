@@ -3739,7 +3739,7 @@ def prewarm_fast_snapshot(target_hwnd=None, capture_frame_sync=False, async_run=
         _worker()
 
 
-def _try_reuse_cached_fast_snap(max_age_s: float):
+def _try_reuse_cached_fast_snap(max_age_s: float, vision_available=None):
     with _FAST_LOCK:
         cand = _FAST_SNAPSHOT
     if cand is None:
@@ -3747,6 +3747,12 @@ def _try_reuse_cached_fast_snap(max_age_s: float):
     age = time.monotonic() - float(cand.get("ts", 0.0))
     if age > max_age_s:
         return None
+    els_count = len(cand.get("elements") or [])
+    if not cand.get("ocr_used"):
+        if els_count < 4:
+            return None
+        if vision_available is False and els_count < 12:
+            return None
     cur_fg = capture_foreground_hwnd()
     snap_hwnd = int(cand.get("hwnd") or 0)
     hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
@@ -3774,12 +3780,12 @@ def get_fast_snapshot(
 
     snap = None
     if not force_refresh and scope == "auto" and ocr_mode == "auto":
-        snap = _try_reuse_cached_fast_snap(max_age_s)
+        snap = _try_reuse_cached_fast_snap(max_age_s, vision_available=vision_available)
 
     if snap is None:
         with _FAST_BUILD_LOCK:
             if not force_refresh and scope == "auto" and ocr_mode == "auto":
-                snap = _try_reuse_cached_fast_snap(max_age_s)
+                snap = _try_reuse_cached_fast_snap(max_age_s, vision_available=vision_available)
             if snap is None:
                 hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
                 effective_hwnd = target_hwnd or capture_foreground_hwnd() or hotkey_hwnd or 0
