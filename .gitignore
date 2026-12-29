@@ -35,6 +35,7 @@ Data/model/vosk-model-small/
 # Dependency installs and compiled application binaries
 node_modules/
 Bin/
+Data/bin/
 .pytest_cache/
 
 # Qt Creator / qmake build artifacts

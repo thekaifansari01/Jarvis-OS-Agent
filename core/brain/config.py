@@ -7,6 +7,9 @@ DATA_DIR = PROJECT_ROOT / "Data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LOGS_DIR = DATA_DIR / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+ICONS_DIR = DATA_DIR / "icons"
+JARVIS_ICON_PNG = ICONS_DIR / "jarvis.png"
+JARVIS_ICON_ICO = ICONS_DIR / "jarvis.ico"
 
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
 
@@ -196,6 +199,7 @@ def validate_config() -> list:
 
 __all__ = [
     "PROJECT_ROOT", "DATA_DIR", "LOGS_DIR",
+    "ICONS_DIR", "JARVIS_ICON_PNG", "JARVIS_ICON_ICO",
     "GEMINI_API_KEY",
     "TOGETHER_API_KEY", "TAVILY_API_KEY",
     "PRIMARY_API_KEY", "PRIMARY_BASE_URL", "PRIMARY_MODEL", "PRIMARY_THINKING_ENABLED",

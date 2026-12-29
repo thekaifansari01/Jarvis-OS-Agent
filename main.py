@@ -76,6 +76,11 @@ _close_hook_thread = None
 _close_hook_thread_id = 0
 _close_hook_lock = threading.Lock()
 _swallow_lbuttonup_until = 0.0
+_console_hicon_small = None
+_console_hicon_big = None
+_prev_hicon_small = None
+_prev_hicon_big = None
+_console_icon_hwnd = None
 
 SW_HIDE = 0
 SW_SHOWNORMAL = 1
@@ -101,6 +106,15 @@ SMTO_ABORTIFHUNG = 0x0002
 DWMWA_CAPTION_BUTTON_BOUNDS = 5
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x00000010
+SM_CXICON = 11
+SM_CYICON = 12
+SM_CXSMICON = 49
+SM_CYSMICON = 50
 
 LRESULT = ctypes.c_ssize_t
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -211,6 +225,19 @@ if platform.system() == "Windows":
         wintypes.UINT,
     ]
     _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.LoadImageW.restype = wintypes.HANDLE
+    _user32.DestroyIcon.argtypes = [wintypes.HANDLE]
+    _user32.DestroyIcon.restype = wintypes.BOOL
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
 
     try:
         _set_thread_dpi_ctx = _user32.SetThreadDpiAwarenessContext
@@ -457,6 +484,155 @@ def get_console_hwnd(allow_probe=False):
     return _console_hwnd
 
 
+def _ensure_jarvis_ico_path():
+    icons_dir = os.path.join(PROJECT_ROOT, "Data", "icons")
+    png_path = os.path.join(icons_dir, "jarvis.png")
+    ico_path = os.path.join(icons_dir, "jarvis.ico")
+
+    if os.path.exists(ico_path):
+        if not os.path.exists(png_path) or os.path.getmtime(ico_path) >= os.path.getmtime(png_path):
+            return ico_path
+
+    if os.path.exists(png_path):
+        try:
+            from PIL import Image
+
+            with Image.open(png_path) as src_img:
+                rgba = src_img.convert("RGBA")
+                size = max(rgba.size)
+                canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                canvas.paste(rgba, ((size - rgba.width) // 2, (size - rgba.height) // 2), rgba)
+                os.makedirs(icons_dir, exist_ok=True)
+                canvas.save(
+                    ico_path,
+                    format="ICO",
+                    sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+                )
+            if os.path.exists(ico_path):
+                return ico_path
+        except Exception:
+            pass
+
+    return ico_path if os.path.exists(ico_path) else None
+
+
+def _is_safe_icon_hwnd(hwnd):
+    if not _user32 or not hwnd or not _user32.IsWindow(hwnd):
+        return False
+    cls = _get_window_class(hwnd)
+    if cls == "ConsoleWindowClass":
+        return True
+    if cls == "CASCADIA_HOSTING_WINDOW_CLASS":
+        if "jarvis" in _get_window_text(hwnd).lower():
+            return True
+        wt_pids = _get_ancestor_wt_pids()
+        if wt_pids and _get_window_pid(hwnd) in wt_pids:
+            return True
+    return False
+
+
+def apply_console_icon(hwnd=None):
+    global _console_hicon_small, _console_hicon_big, _prev_hicon_small, _prev_hicon_big, _console_icon_hwnd
+    if platform.system() != "Windows" or not _user32:
+        return False
+    try:
+        target = hwnd or get_console_hwnd(allow_probe=False)
+        if not _is_safe_icon_hwnd(target):
+            return False
+
+        ico_path = _ensure_jarvis_ico_path()
+        if not ico_path or not os.path.exists(ico_path):
+            return False
+
+        if not _console_hicon_small:
+            cx_sm = _user32.GetSystemMetrics(SM_CXSMICON) or 16
+            cy_sm = _user32.GetSystemMetrics(SM_CYSMICON) or 16
+            _console_hicon_small = _user32.LoadImageW(None, ico_path, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE)
+
+        if not _console_hicon_big:
+            cx_big = _user32.GetSystemMetrics(SM_CXICON) or 32
+            cy_big = _user32.GetSystemMetrics(SM_CYICON) or 32
+            _console_hicon_big = _user32.LoadImageW(None, ico_path, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE)
+
+        if not _console_hicon_small and not _console_hicon_big:
+            return False
+
+        if _console_hicon_small:
+            prev_sm = ctypes.c_size_t(0)
+            _user32.SendMessageTimeoutW(
+                target,
+                WM_SETICON,
+                ICON_SMALL,
+                _console_hicon_small,
+                SMTO_ABORTIFHUNG,
+                100,
+                ctypes.byref(prev_sm),
+            )
+            if _console_icon_hwnd != target:
+                _prev_hicon_small = prev_sm.value
+
+        if _console_hicon_big:
+            prev_big = ctypes.c_size_t(0)
+            _user32.SendMessageTimeoutW(
+                target,
+                WM_SETICON,
+                ICON_BIG,
+                _console_hicon_big,
+                SMTO_ABORTIFHUNG,
+                100,
+                ctypes.byref(prev_big),
+            )
+            if _console_icon_hwnd != target:
+                _prev_hicon_big = prev_big.value
+
+        _console_icon_hwnd = target
+        return True
+    except Exception:
+        return False
+
+
+def cleanup_console_icon():
+    global _console_hicon_small, _console_hicon_big, _prev_hicon_small, _prev_hicon_big, _console_icon_hwnd
+    if platform.system() != "Windows" or not _user32:
+        return
+    try:
+        if _console_icon_hwnd and _user32.IsWindow(_console_icon_hwnd):
+            if _console_hicon_small:
+                res = ctypes.c_size_t(0)
+                _user32.SendMessageTimeoutW(
+                    _console_icon_hwnd,
+                    WM_SETICON,
+                    ICON_SMALL,
+                    _prev_hicon_small or 0,
+                    SMTO_ABORTIFHUNG,
+                    100,
+                    ctypes.byref(res),
+                )
+            if _console_hicon_big:
+                res = ctypes.c_size_t(0)
+                _user32.SendMessageTimeoutW(
+                    _console_icon_hwnd,
+                    WM_SETICON,
+                    ICON_BIG,
+                    _prev_hicon_big or 0,
+                    SMTO_ABORTIFHUNG,
+                    100,
+                    ctypes.byref(res),
+                )
+        if _console_hicon_small:
+            _user32.DestroyIcon(_console_hicon_small)
+        if _console_hicon_big:
+            _user32.DestroyIcon(_console_hicon_big)
+    except Exception:
+        pass
+    finally:
+        _console_hicon_small = None
+        _console_hicon_big = None
+        _prev_hicon_small = None
+        _prev_hicon_big = None
+        _console_icon_hwnd = None
+
+
 def disable_quickedit():
     if platform.system() == "Windows":
         try:
@@ -588,6 +764,7 @@ def restore_console():
                 _user32.AttachThreadInput(cur_tid, target_tid, False)
             if attached_fg:
                 _user32.AttachThreadInput(cur_tid, fg_tid, False)
+        apply_console_icon(hwnd)
     except Exception as exc:
         logger.warning(f"Failed to restore console from system tray: {exc}")
 
@@ -789,6 +966,7 @@ def shutdown_jarvis(reason="Shutdown signal received", exit_code=0):
 
     _stop_close_button_hook()
     restore_console()
+    cleanup_console_icon()
     terminal_ui.show_shutdown(reason)
     logger.info(f"{reason}. Initiating graceful shutdown...")
 
@@ -1036,6 +1214,18 @@ def start_tray_icon():
         return False
 
     def _load_tray_icon_image():
+        png_candidates = [
+            os.path.join(PROJECT_ROOT, "Data", "icons", "jarvis.png"),
+            os.path.join(PROJECT_ROOT, "Data", "icons", "jarvis_icon.png"),
+        ]
+        for png_path in png_candidates:
+            if os.path.exists(png_path):
+                try:
+                    with Image.open(png_path) as png_img:
+                        return png_img.convert("RGBA")
+                except Exception:
+                    pass
+
         svg_candidates = [
             os.path.join(PROJECT_ROOT, "Data", "jarvis.svg"),
             os.path.join(PROJECT_ROOT, "Data", "icons", "jarvis.svg"),
@@ -1058,14 +1248,6 @@ def start_tray_icon():
                             return cached_img.convert("RGBA")
                 except Exception as exc:
                     logger.warning(f"Failed loading SVG tray icon {svg_path}: {exc}")
-
-        png_path = os.path.join(PROJECT_ROOT, "Data", "icons", "jarvis_icon.png")
-        if os.path.exists(png_path):
-            try:
-                with Image.open(png_path) as png_img:
-                    return png_img.convert("RGBA")
-            except Exception:
-                pass
 
         return _build_fallback_tray_image()
 
@@ -1357,7 +1539,8 @@ def main() -> None:
 
     set_terminal_title("Jarvis")
     if platform.system() == "Windows":
-        get_console_hwnd(allow_probe=True)
+        hwnd = get_console_hwnd(allow_probe=True)
+        apply_console_icon(hwnd)
         try:
             import pystray
             from PIL import Image

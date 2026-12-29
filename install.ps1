@@ -1127,7 +1127,7 @@ function Install-Jarvis {
         Write-Step "7/7" "Registering Global 'jarvis' CLI Command..."
         $registryScript = Join-Path $installPath "SetupRegistry.py"
         if (Test-Path $registryScript) {
-            & $venvPython $registryScript
+            & $venvPython $registryScript --non-interactive
             if ($LASTEXITCODE -ne 0) {
                 Write-Warn "SetupRegistry.py returned a non-zero exit code ($LASTEXITCODE)."
             } else {
