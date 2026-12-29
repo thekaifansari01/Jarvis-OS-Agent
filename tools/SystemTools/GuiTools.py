@@ -42,6 +42,8 @@ _RESAMPLE_BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
 
 _ocr_engine = None
 _ocr_lock = threading.Lock()
+_ocr_infer_lock = threading.Lock()
+_FAST_BUILD_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _LAST_ELEMENTS = []
 _LAST_ELEMENTS_HWND = 0
@@ -1236,10 +1238,11 @@ def _detect_text_elements(img, crop_rect=None, upscale=1.0, exclude_rects=None, 
     ex_rects = exclude_rects or []
 
     try:
-        try:
-            result, _ = ocr(arr, use_cls=False)
-        except TypeError:
-            result, _ = ocr(arr)
+        with _ocr_infer_lock:
+            try:
+                result, _ = ocr(arr, use_cls=False)
+            except TypeError:
+                result, _ = ocr(arr)
         if result:
             for item in result:
                 try:
@@ -3522,6 +3525,7 @@ def _build_fast_snapshot_sync(
     scope="auto",
     ocr_mode="auto",
     encode_image=False,
+    vision_available=None,
 ):
     global _FAST_SNAPSHOT, _FAST_ELEMENTS, _FAST_ELEMENTS_HWND
 
@@ -3529,6 +3533,7 @@ def _build_fast_snapshot_sync(
     ocr_req = str(ocr_mode or "auto").strip().lower()
     if ocr_req not in ("auto", "on", "off"):
         ocr_req = "auto"
+    has_vision = bool(encode_image if vision_available is None else vision_available)
 
     screenshot = pre_captured_img if pre_captured_img is not None else _capture_rgb()
     if screenshot is None:
@@ -3538,7 +3543,12 @@ def _build_fast_snapshot_sync(
     fg_info = _get_hwnd_window_info(target_hwnd, screen_size) if target_hwnd else _get_foreground_window_info(screen_size)
     fg_hwnd = int(fg_info.get("hwnd") or 0)
 
-    if scope != "full" and (not fg_hwnd or fg_info.get("is_overlay") or _is_jarvis_or_terminal_window(fg_hwnd)):
+    if scope != "full" and (
+        not fg_hwnd
+        or fg_info.get("is_overlay")
+        or _is_jarvis_or_terminal_window(fg_hwnd)
+        or _is_transient_shell_window(fg_hwnd)
+    ):
         open_windows_hint = get_open_windows_hint(limit=8)
         elapsed_ms = int((time.perf_counter() - t_start) * 1000)
         logger.info(f"⚡ Fast GUI Snapshot (no-app-focused | {elapsed_ms}ms) | open_windows={bool(open_windows_hint)}")
@@ -3606,9 +3616,16 @@ def _build_fast_snapshot_sync(
 
     body_top_y = int(screen_size[1] * 0.14)
     body_uia_count = sum(1 for el in uia_els if _element_center(el)[1] > body_top_y)
-    needs_browser_body_ocr = is_browser and (body_uia_count < 6)
-    needs_sparse_app_ocr = (len(uia_els) < 4) or (body_uia_count < 2 and len(uia_els) < 10)
-    run_ocr = (ocr_req == "on") or (ocr_req == "auto" and (needs_browser_body_ocr or needs_sparse_app_ocr))
+    if ocr_req == "on":
+        run_ocr = True
+    elif ocr_req == "off":
+        run_ocr = False
+    elif has_vision:
+        run_ocr = len(uia_els) < 4
+    else:
+        needs_browser_body_ocr = is_browser and (body_uia_count < 4) and (len(uia_els) < 12)
+        needs_sparse_app_ocr = (len(uia_els) < 4) or (body_uia_count < 2 and len(uia_els) < 8)
+        run_ocr = needs_browser_body_ocr or needs_sparse_app_ocr
 
     text_els = []
     ocr_used = False
@@ -3700,13 +3717,15 @@ def prewarm_fast_snapshot(target_hwnd=None, capture_frame_sync=False, async_run=
     def _worker():
         global _FAST_PREWARM_RUNNING
         try:
-            _build_fast_snapshot_sync(
-                target_hwnd=target_hwnd,
-                pre_captured_img=pre_img,
-                scope="auto",
-                ocr_mode="auto",
-                encode_image=False,
-            )
+            with _FAST_BUILD_LOCK:
+                _build_fast_snapshot_sync(
+                    target_hwnd=target_hwnd,
+                    pre_captured_img=pre_img,
+                    scope="auto",
+                    ocr_mode="off",
+                    encode_image=False,
+                    vision_available=True,
+                )
         except Exception as e:
             logger.debug(f"Fast snapshot prewarm failed: {e}")
         finally:
@@ -3720,6 +3739,27 @@ def prewarm_fast_snapshot(target_hwnd=None, capture_frame_sync=False, async_run=
         _worker()
 
 
+def _try_reuse_cached_fast_snap(max_age_s: float):
+    with _FAST_LOCK:
+        cand = _FAST_SNAPSHOT
+    if cand is None:
+        return None
+    age = time.monotonic() - float(cand.get("ts", 0.0))
+    if age > max_age_s:
+        return None
+    cur_fg = capture_foreground_hwnd()
+    snap_hwnd = int(cand.get("hwnd") or 0)
+    hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
+    same_window = (
+        not cur_fg
+        or cur_fg == snap_hwnd
+        or (hotkey_hwnd and snap_hwnd == hotkey_hwnd)
+    )
+    if same_window and snap_hwnd and not _is_jarvis_or_terminal_window(snap_hwnd) and not _is_transient_shell_window(snap_hwnd):
+        return cand
+    return None
+
+
 def get_fast_snapshot(
     max_age_s: float = 6.0,
     include_image: bool = False,
@@ -3727,42 +3767,35 @@ def get_fast_snapshot(
     scope: str = "auto",
     ocr_mode: str = "auto",
     target_hwnd: int = 0,
+    vision_available=None,
 ):
     if not force_refresh and not _FAST_PREWARM_DONE.is_set():
-        _FAST_PREWARM_DONE.wait(timeout=0.90)
+        _FAST_PREWARM_DONE.wait(timeout=2.20)
 
     snap = None
     if not force_refresh and scope == "auto" and ocr_mode == "auto":
-        with _FAST_LOCK:
-            cand = _FAST_SNAPSHOT
-        if cand is not None:
-            age = time.monotonic() - float(cand.get("ts", 0.0))
-            if age <= max_age_s:
-                cur_fg = capture_foreground_hwnd()
-                snap_hwnd = int(cand.get("hwnd") or 0)
-                hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
-                same_window = (
-                    not cur_fg
-                    or cur_fg == snap_hwnd
-                    or (hotkey_hwnd and snap_hwnd == hotkey_hwnd)
-                )
-                if same_window and snap_hwnd and not _is_jarvis_or_terminal_window(snap_hwnd):
-                    snap = cand
+        snap = _try_reuse_cached_fast_snap(max_age_s)
 
     if snap is None:
-        hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
-        effective_hwnd = target_hwnd or capture_foreground_hwnd() or hotkey_hwnd or 0
-        if effective_hwnd and not capture_foreground_hwnd():
-            with _suppress_fast_guard():
-                if focus_hwnd_direct(effective_hwnd):
-                    time.sleep(0.05)
-        snap = _build_fast_snapshot_sync(
-            target_hwnd=effective_hwnd or None,
-            scope=scope,
-            ocr_mode=ocr_mode,
-            encode_image=include_image,
-        )
-    elif include_image and not snap.get("img_b64") and snap.get("img") is not None:
+        with _FAST_BUILD_LOCK:
+            if not force_refresh and scope == "auto" and ocr_mode == "auto":
+                snap = _try_reuse_cached_fast_snap(max_age_s)
+            if snap is None:
+                hotkey_hwnd = get_last_prewarmed_hwnd(max_age_s=90.0)
+                effective_hwnd = target_hwnd or capture_foreground_hwnd() or hotkey_hwnd or 0
+                if effective_hwnd and not capture_foreground_hwnd():
+                    with _suppress_fast_guard():
+                        if focus_hwnd_direct(effective_hwnd):
+                            time.sleep(0.05)
+                snap = _build_fast_snapshot_sync(
+                    target_hwnd=effective_hwnd or None,
+                    scope=scope,
+                    ocr_mode=ocr_mode,
+                    encode_image=include_image,
+                    vision_available=vision_available,
+                )
+
+    if snap is not None and include_image and not snap.get("img_b64") and snap.get("img") is not None:
         img_b64 = _encode_fast_jpeg(snap["img"], snap.get("elements") or [])
         snap["img_b64"] = img_b64
 

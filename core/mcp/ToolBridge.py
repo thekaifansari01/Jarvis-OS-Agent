@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import json
@@ -271,7 +272,98 @@ def convert_mcp_tools(server_name, tools):
     return declarations
 
 
+_PASSTHROUGH_IMAGE_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+})
+
+
 def format_tool_result(result, server_name):
+    if result is None:
+        return f"Observation: [ERROR] [MCP:{server_name}] Empty result"
+
+    try:
+        content_items = list(getattr(result, "content", None) or [])
+    except Exception:
+        content_items = []
+
+    is_error = bool(
+        getattr(result, "isError", False) or getattr(result, "is_error", False)
+    )
+
+    parts = []
+    images = []
+    for item in content_items:
+        text = getattr(item, "text", None)
+        if text is not None:
+            parts.append(str(text))
+            continue
+
+        resource = getattr(item, "resource", None)
+        if resource is not None:
+            res_text = getattr(resource, "text", None)
+            res_uri = getattr(resource, "uri", "")
+            if res_text is not None:
+                header = f"[Resource: {res_uri}]\n" if res_uri else ""
+                parts.append(f"{header}{res_text}")
+                continue
+
+        mime = str(getattr(item, "mimeType", None) or getattr(item, "mime_type", None) or "").strip().lower()
+        data = getattr(item, "data", None)
+        if data is not None:
+            if mime in _PASSTHROUGH_IMAGE_MIMES and len(images) < 2:
+                b64_data = (
+                    base64.b64encode(data).decode("ascii")
+                    if isinstance(data, (bytes, bytearray))
+                    else str(data).strip()
+                )
+                if b64_data and len(b64_data) <= 10_000_000:
+                    norm_mime = "image/jpeg" if mime == "image/jpg" else mime
+                    images.append({"mime_type": norm_mime, "data": b64_data})
+                    parts.append(f"[image attached inline: {norm_mime}]")
+                    continue
+            data_len = len(data) if isinstance(data, (bytes, bytearray)) else len(str(data))
+            parts.append(f"[media content: {mime or 'unknown'}, {data_len} bytes]")
+            continue
+
+        parts.append(str(item))
+
+    structured = getattr(result, "structuredContent", None)
+    if structured and not parts:
+        try:
+            parts.append(json.dumps(structured, ensure_ascii=False, indent=2))
+        except Exception:
+            parts.append(str(structured))
+
+    body = "\n".join(parts).strip() if parts else "Tool executed successfully (no text output)."
+
+    if not is_error:
+        body_head = body.lstrip().lower()
+        if re.match(r"^#{1,6}\s*error\b", body_head) or body_head.startswith(
+            (
+                "error:",
+                "error ->",
+                "[error]",
+                "[failed]",
+                "<error>",
+                "traceback (most recent call last):",
+            )
+        ):
+            is_error = True
+
+    if is_error:
+        return f"Observation: [ERROR] [MCP:{server_name}] {body}"
+    if images:
+        return {
+            "type": "image_payload",
+            "data": images,
+            "observation": f"Observation: [MCP:{server_name}] {body}",
+        }
+    return f"Observation: [MCP:{server_name}] {body}"
+
     if result is None:
         return f"Observation: [ERROR] [MCP:{server_name}] Empty result"
 

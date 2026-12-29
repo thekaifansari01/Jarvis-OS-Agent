@@ -1858,6 +1858,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     max_age_s=6.0 if FAST_PREWARM_ENABLED else 0.0,
                     include_image=want_init_img,
                     force_refresh=not FAST_PREWARM_ENABLED,
+                    vision_available=(want_init_img or is_visual_qa),
                 )
                 if snap:
                     no_target_app = bool(snap.get("no_target_app", False))

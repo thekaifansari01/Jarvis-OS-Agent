@@ -615,23 +615,33 @@ class MCPManager:
         if has_cfg and not has_decls and not self._init_done_event.is_set():
             self._init_done_event.wait(timeout=8.0)
         with self._lock:
-            return list(self._tool_declarations)
+            return sorted(
+                list(self._tool_declarations),
+                key=lambda d: str(getattr(d, "name", "")),
+            )
 
     def get_prompt_summary(self):
         decls = self.get_tool_declarations()
         if not decls:
             return ""
-        lines = [
-            "<connected_mcp_tools>",
-            "The following external MCP server tools are LIVE and ready. When a user request matches any of these tools or servers, prioritize calling the exact MCP tool directly:",
+        server_counts = {}
+        for d in decls:
+            t_name = str(getattr(d, "name", "") or "")
+            parts = t_name.split("__", 2)
+            srv = parts[1] if len(parts) == 3 and parts[0] == "mcp" else "external"
+            server_counts[srv] = server_counts.get(srv, 0) + 1
+        summary_items = [
+            f"{srv} ({cnt} tools, prefix 'mcp__{srv}__')"
+            for srv, cnt in sorted(server_counts.items())
         ]
-        for d in decls[:60]:
-            t_name = getattr(d, "name", "")
-            t_desc = (getattr(d, "description", "") or "").replace("\n", " ").strip()[:160]
-            if t_name:
-                lines.append(f"  - {t_name}: {t_desc}")
-        lines.append("</connected_mcp_tools>")
-        return "\n".join(lines)
+        return (
+            "<connected_mcp_servers>\n"
+            f"Active external MCP servers: {', '.join(summary_items)}.\n"
+            "Full tool schemas are loaded natively in your tool definitions. "
+            "Treat MCP tools as an isolated external environment separate from the user's visible desktop apps/browser — "
+            "use them for headless data extraction, research, or their dedicated external domain, and do not mix them mid-task with desktop 'gui_controller' on the same workflow.\n"
+            "</connected_mcp_servers>"
+        )
 
     def get_router_hint(self):
         with self._lock:

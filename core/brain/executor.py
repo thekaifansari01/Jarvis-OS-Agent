@@ -1514,3 +1514,139 @@ def execute_tools_parallel(action_dict: Dict[str, any], on_tool_start=None, on_t
         return "Observation: No valid action executed."
 
     return "\n\n".join(observations)
+
+
+def execute_tool_calls_batch(tool_calls: List[Dict[str, Any]], on_tool_start=None, on_tool_done=None) -> List[Dict[str, Any]]:
+    if not tool_calls:
+        return []
+
+    indexed_calls = []
+    for idx, tc in enumerate(tool_calls):
+        if not isinstance(tc, dict):
+            continue
+        call_id = str(tc.get("id") or f"call_{idx}")
+        t_name = str(tc.get("name") or "").strip()
+        t_data = tc.get("arguments")
+        if not isinstance(t_data, dict):
+            t_data = {}
+        indexed_calls.append((idx, call_id, t_name, t_data))
+
+    if not indexed_calls:
+        return []
+
+    results_by_idx: Dict[int, Dict[str, Any]] = {}
+
+    def _run_one(idx: int, call_id: str, t_name: str, t_data: dict) -> Dict[str, Any]:
+        started = time.perf_counter()
+        if callable(on_tool_start):
+            try:
+                on_tool_start(t_name)
+            except Exception:
+                pass
+        try:
+            if _is_mcp_tool(t_name):
+                try:
+                    res = _dispatch_mcp(t_name, t_data)
+                except Exception as e:
+                    res = f"Observation: [ERROR] [MCP] dispatch failed: {e}"
+            else:
+                handler = TOOL_REGISTRY.get(t_name)
+                if handler:
+                    res = handler(t_data)
+                else:
+                    res = f"Observation: [ERROR] Tool '{t_name}' not found in registry."
+        except Exception as e:
+            logger.error(
+                f"❌ Tool execution crashed in {t_name}: {e}\n{traceback.format_exc()}",
+                extra={"ui_shown": True},
+            )
+            res = f"Observation: [ERROR] Tool runtime crash: {e}"
+
+        elapsed = time.perf_counter() - started
+        if callable(on_tool_done):
+            try:
+                on_tool_done(t_name, res, elapsed)
+            except Exception:
+                pass
+
+        images = []
+        if isinstance(res, dict) and res.get("type") == "image_payload":
+            images = list(res.get("data") or [])
+            obs_text = str(res.get("observation") or "Observation: [Media Loaded Inline] -> Images ready for inspection.").strip()
+        else:
+            obs_text = str(res if res is not None else "Observation: Empty result.").strip()
+
+        return {
+            "id": call_id,
+            "name": t_name,
+            "observation": obs_text,
+            "images": images,
+            "raw_result": res,
+            "duration_s": elapsed,
+        }
+
+    non_visual = [item for item in indexed_calls if item[2] not in ("gui_controller", "screen_canvas")]
+    visual = [item for item in indexed_calls if item[2] in ("gui_controller", "screen_canvas")]
+
+    if non_visual:
+        if len(non_visual) == 1:
+            idx, cid, tn, td = non_visual[0]
+            results_by_idx[idx] = _run_one(idx, cid, tn, td)
+        else:
+            with ThreadPoolExecutor(max_workers=min(5, len(non_visual))) as pool:
+                future_map = {
+                    pool.submit(_run_one, idx, cid, tn, td): (idx, cid, tn)
+                    for idx, cid, tn, td in non_visual
+                }
+                for fut in as_completed(future_map):
+                    idx, cid, tn = future_map[fut]
+                    try:
+                        results_by_idx[idx] = fut.result()
+                    except Exception as e:
+                        results_by_idx[idx] = {
+                            "id": cid,
+                            "name": tn,
+                            "observation": f"Observation: [ERROR] Parallel tool error: {e}",
+                            "images": [],
+                            "raw_result": None,
+                            "duration_s": 0.0,
+                        }
+
+    if visual:
+        had_sys_ctrl = any(tn == "system_controller" for _, _, tn, _ in non_visual)
+        slept_for_sys = False
+        abort_reason = None
+
+        for v_pos, (idx, cid, tn, td) in enumerate(visual):
+            if abort_reason is not None:
+                results_by_idx[idx] = {
+                    "id": cid,
+                    "name": tn,
+                    "observation": f"Observation: Skipped '{tn}' because an earlier visual action stopped ({abort_reason}).",
+                    "images": [],
+                    "raw_result": None,
+                    "duration_s": 0.0,
+                }
+                continue
+
+            if tn == "gui_controller":
+                if had_sys_ctrl and not slept_for_sys:
+                    time.sleep(0.85)
+                    slept_for_sys = True
+                sub_data = dict(td)
+                next_is_gui = (v_pos + 1 < len(visual)) and (visual[v_pos + 1][2] == "gui_controller")
+                if next_is_gui and "auto_observe" not in sub_data:
+                    sub_data["auto_observe"] = False
+                res_entry = _run_one(idx, cid, tn, sub_data)
+                results_by_idx[idx] = res_entry
+                head_slice = res_entry["observation"][:220]
+                if "[GUI_ABORTED]" in head_slice or "[USER_CANCELLED]" in head_slice:
+                    abort_reason = "user aborted"
+                elif "[SAFETY_BRAKE]" in head_slice:
+                    abort_reason = "safety brake triggered"
+                elif "Observation: Error" in head_slice:
+                    abort_reason = "GUI error"
+            else:
+                results_by_idx[idx] = _run_one(idx, cid, tn, td)
+
+    return [results_by_idx[idx] for idx, _, _, _ in indexed_calls if idx in results_by_idx]

@@ -1,13 +1,17 @@
+import hashlib
 import json
 import os
 import re
-import time
 import tempfile
-from typing import Dict, Optional
+import time
+import uuid
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 import tiktoken
+
 from core.brain.config import CONFIG, GUI_VISION_MODE
 from core.logger.logger import logger
-from core.brain.executor import execute_single_tool_sync
+from core.brain.executor import execute_tool_calls_batch, consume_confirmation_wait_time
 from core.ui.agent_status import update_agent_status
 from core.brain.Providers import get_primary_provider, get_fallback_provider
 from core.brain.Processor.Prompts import AGENT_SYSTEM_PROMPT, get_native_tools, get_all_tools
@@ -34,6 +38,16 @@ _SECRET_PATTERNS = [
     (re.compile(r'\b(AQ\.[A-Za-z0-9_\-]{20,})'), 12, 4),
     (re.compile(r'\b([A-Fa-f0-9]{40,})'), 8, 4),
 ]
+
+_REPEATABLE_POLL_TOOLS = frozenset({
+    "gui_controller",
+    "screen_canvas",
+    "file_transfer_action",
+})
+
+_SPILL_DIR = os.path.join(tempfile.gettempdir(), "jarvis_agent_obs")
+_MAX_INLINE_OBS_CHARS = 8000
+_MAX_MESSAGES_CHARS = 110000
 
 
 def mask_secrets_in_text(text: str) -> str:
@@ -67,9 +81,9 @@ _RAW_TOOL_MARKUP_RE = re.compile(
 )
 
 _STALLING_OR_PLANNING_RE = re.compile(
-    r"(?:\b(?:let\s+me\s+(?!know\b)|now\s+let\s+me|i['’]ll\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try)|"
-    r"i\s+will\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try)|"
-    r"i\s+need\s+to\s+(?:check|find|run|fetch|search|read|open|call|use|inspect|verify)|"
+    r"(?:\b(?:let\s+me\s+(?!know\b)|now\s+let\s+me|i['’]ll\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try|start|navigate|click|type|save)|"
+    r"i\s+will\s+(?:check|find|run|fetch|search|read|open|look|retrieve|execute|inspect|verify|get|try|start|navigate|click|type|save)|"
+    r"i\s+need\s+to\s+(?:check|find|run|fetch|search|read|open|call|use|inspect|verify|click|type|save)|"
     r"ek\s+second|ek\s+minute|thoda\s+ruko|check\s+kar\s+raha|dekh\s+raha|"
     r"dhoond\s+raha|nikal\s+raha|khol\s+raha|padh\s+raha|bhej\s+raha|"
     r"checking\s+now|searching\s+now|fetching\s+now|running\s+the|please\s+wait|one\s+moment|hold\s+on)\b)",
@@ -83,13 +97,13 @@ def _looks_like_planning_or_stalling(text: str) -> bool:
         return True
     if stripped.startswith(("{", "[", "<")) or _RAW_TOOL_MARKUP_RE.search(stripped):
         return True
-    if len(stripped) < 140:
+    if len(stripped) < 160:
         if stripped.endswith("..."):
             return True
         if _STALLING_OR_PLANNING_RE.search(stripped):
             return True
     else:
-        head = stripped[:160]
+        head = stripped[:180]
         if re.match(r"^(?:i\s+need\s+to|first,\s+i\s+(?:need|will|'ll)|my\s+plan\s+is|step\s+1\s*:)", head, re.IGNORECASE):
             return True
     return False
@@ -111,16 +125,25 @@ def _is_implicit_final_reply(raw_content: str) -> bool:
     return True
 
 
-def _is_persistent_plain_reply(raw_content: str, prev_no_tool_content: str, has_executed_tools: bool) -> bool:
+def _is_natural_final_reply(
+    raw_content: str,
+    prev_no_tool_content: str,
+    has_executed_tools: bool,
+    consecutive_no_tool_steps: int,
+) -> bool:
     stripped = (raw_content or "").strip()
     if not stripped or _looks_like_planning_or_stalling(stripped):
         return False
+    if _is_implicit_final_reply(stripped):
+        return True
     if prev_no_tool_content:
         cur_norm = re.sub(r"\s+", " ", stripped).lower()
         prev_norm = re.sub(r"\s+", " ", prev_no_tool_content).lower()
         if cur_norm == prev_norm and len(stripped) >= 4:
             return True
-    if len(stripped) >= 60 and (has_executed_tools or "\n" in stripped):
+    if has_executed_tools and len(stripped) >= 12:
+        return True
+    if len(stripped) >= 45 or (consecutive_no_tool_steps >= 1 and len(stripped) >= 12):
         return True
     return False
 
@@ -134,79 +157,6 @@ def count_tokens(text: str) -> int:
         except Exception:
             pass
     return len(str(text)) // 4
-
-
-def optimize_observation(text: str, max_chars: int = 10000) -> str:
-    if not text:
-        return "Observation: Empty result."
-    text_str = str(text)
-    if len(text_str) <= max_chars:
-        return text_str
-
-    if _is_failure_prefix(text_str) and len(text_str) <= 5000:
-        return text_str
-
-    if "Vault Search Results" in text_str:
-        lines = text_str.split('\n')
-        metadata_lines = []
-        content_lines = []
-        in_content = False
-        for line in lines:
-            if "CONTENT:" in line:
-                in_content = True
-                metadata_lines.append(line)
-                continue
-            if in_content:
-                content_lines.append(line)
-            else:
-                metadata_lines.append(line)
-
-        metadata_str = "\n".join(metadata_lines)
-        content_str = "\n".join(content_lines)
-
-        if len(metadata_str) + len(content_str) <= max_chars:
-            return text_str
-
-        half = (max_chars - len(metadata_str) - 50) // 2
-        if half > 0:
-            content_truncated = f"{content_str[:half]}\n...[TRUNCATED {len(content_str) - (half*2)} CHARS]...\n{content_str[-half:]}"
-        else:
-            content_truncated = content_str[:100] + "...[TRUNCATED]..."
-
-        return metadata_str + "\n" + content_truncated
-
-    if "=== DAILY SUMMARIES" in text_str:
-        idx = text_str.index("=== DAILY SUMMARIES")
-        raw_part = text_str[:idx].rstrip()
-        summary_part = text_str[idx:]
-
-        summary_budget = min(len(summary_part), max_chars // 2)
-        if len(summary_part) > summary_budget:
-            summary_part = summary_part[:summary_budget] + "\n...[SUMMARIES TRUNCATED]..."
-
-        raw_budget = max_chars - len(summary_part) - 50
-        if raw_budget < 500:
-            raw_budget = 500
-
-        if len(raw_part) > raw_budget:
-            head = raw_budget // 2
-            tail = raw_budget - head - 40
-            raw_part = (
-                raw_part[:head]
-                + f"\n...[TRUNCATED {len(raw_part) - raw_budget} CHARS]...\n"
-                + raw_part[-tail:]
-            )
-
-        return raw_part + "\n\n" + summary_part
-
-    if "=== RECENT MESSAGES" in text_str:
-        half = max_chars // 2
-        return text_str[:half] + "\n...[TRUNCATED]...\n" + text_str[-half:]
-
-    half = max_chars // 2
-    return (
-        f"{text_str[:half]}\n...[TRUNCATED {len(text_str) - max_chars} CHARS]...\n{text_str[-half:]}"
-    )
 
 
 def _is_failure_prefix(text: str) -> bool:
@@ -286,66 +236,90 @@ def _is_failure_prefix(text: str) -> bool:
     return head_lower.startswith(failure_markers)
 
 
-def update_confirmed_facts(
-    facts_ledger: Dict[str, str], action_key: str, action_detail: str, observation: str
-) -> None:
-    obs_str = str(observation).strip()
-    if not obs_str or _is_failure_prefix(obs_str):
-        return
+def _spill_text_to_file(text: str, spill_ctx: Dict[str, Any]) -> Optional[str]:
+    try:
+        os.makedirs(_SPILL_DIR, exist_ok=True)
+        sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(spill_ctx.get("session_id") or "s"))[:12]
+        step_num = int(spill_ctx.get("step") or 0)
+        call_idx = int(spill_ctx.get("idx") or 0)
+        tool_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", str(spill_ctx.get("tool") or "obs"))[:28]
+        fname = f"{sid}_step{step_num}_{tool_slug}_{call_idx}.txt"
+        fpath = os.path.join(_SPILL_DIR, fname)
+        with open(fpath, "w", encoding="utf-8", errors="replace") as fp:
+            fp.write(text)
+        return fpath.replace("\\", "/")
+    except Exception as e:
+        logger.debug(f"Observation spill write skipped: {e}")
+        return None
 
-    if action_key == "execute_terminal_command":
-        facts_ledger[f"Terminal ({action_detail[:30]})"] = (
-            obs_str[:150].replace("\n", " ").strip()
-        )
-    elif action_key == "memory_actions":
-        clean_mem = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
-        facts_ledger[f"Memory ({action_detail[:35]})"] = clean_mem[:350]
-    elif action_key == "search_actions":
-        facts_ledger[f"Search ({action_detail[:30]})"] = (
-            obs_str[:150].replace("\n", " ").strip()
-        )
-    elif action_key == "file_operations":
-        facts_ledger[f"File Op ({action_detail[:30]})"] = (
-            obs_str[:100].replace("\n", " ").strip()
-        )
-    elif action_key == "run_python_code":
-        facts_ledger["Last Python Output"] = obs_str[:150].replace("\n", " ").strip()
-    elif action_key in ("email_action", "whatsapp_action", "telegram_action"):
-        clean_summary = obs_str.replace("Observation:", "").replace("\n", " ").strip()
-        facts_ledger[f"Communication ({action_key} {action_detail[:25]})"] = clean_summary[:300]
-    elif action_key == "mobile_action":
-        clean_mob = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
-        facts_ledger[f"Mobile ({action_detail[:35]})"] = clean_mob[:350]
-    elif action_key == "file_transfer_action":
-        clean_xfer = obs_str.replace("Observation:", "").replace("\n", " ").strip()
-        facts_ledger[f"File Transfer ({action_detail[:30]})"] = clean_xfer[:250]
-    elif action_key == "screen_canvas":
-        try:
-            from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
-            snap = get_canvas_state_snapshot()
-            cnt = int(snap.get("count") or 0)
-            if cnt == 0:
-                facts_ledger["Screen Canvas State"] = (
-                    f"Empty (0 active | visible={snap.get('visible', True)} | "
-                    f"capture_excluded={snap.get('exclude_from_capture', True)})"
-                )
+
+def optimize_observation(
+    text: str,
+    max_chars: int = _MAX_INLINE_OBS_CHARS,
+    spill_ctx: Optional[Dict[str, Any]] = None,
+) -> str:
+    if not text:
+        return "Observation: Empty result."
+    text_str = str(text)
+    if len(text_str) <= max_chars:
+        return text_str
+
+    if _is_failure_prefix(text_str) and len(text_str) <= 5000:
+        return text_str
+
+    total_chars = len(text_str)
+    total_lines = text_str.count("\n") + 1
+    spill_path = _spill_text_to_file(text_str, spill_ctx) if isinstance(spill_ctx, dict) else None
+
+    if "Vault Search Results" in text_str:
+        lines = text_str.split("\n")
+        metadata_lines = []
+        content_lines = []
+        in_content = False
+        for line in lines:
+            if "CONTENT:" in line:
+                in_content = True
+                metadata_lines.append(line)
+                continue
+            if in_content:
+                content_lines.append(line)
             else:
-                summaries = [it.get("summary", it.get("id", "")) for it in (snap.get("items") or [])[:8]]
-                extra = f" (+{cnt - 8} more)" if cnt > 8 else ""
-                facts_ledger["Screen Canvas State"] = (
-                    f"{cnt} active (visible={snap.get('visible', True)}, "
-                    f"capture_excluded={snap.get('exclude_from_capture', True)}): "
-                    f"{', '.join(summaries)}{extra}"
-                )[:360]
-        except Exception:
-            clean_cv = obs_str.replace("Observation:", "").replace("\n", " | ").strip()
-            facts_ledger["Screen Canvas State"] = clean_cv[:320]
-    elif action_key == "ask_user":
-        clean_ans = obs_str.replace("Observation:", "").replace("\n", " ").strip()
-        facts_ledger[f"User Clarified ({action_detail[:35]})"] = clean_ans[:350]
-    elif action_key.startswith("mcp__"):
-        clean_mcp = obs_str.replace("Observation:", "").replace("\n", " ").strip()
-        facts_ledger[f"MCP ({action_key[:40]})"] = clean_mcp[:300]
+                metadata_lines.append(line)
+
+        metadata_str = "\n".join(metadata_lines)
+        content_str = "\n".join(content_lines)
+        if len(metadata_str) + len(content_str) <= max_chars:
+            return text_str
+
+        budget = max(400, max_chars - len(metadata_str) - 260)
+        head_len = int(budget * 0.72)
+        tail_len = max(120, budget - head_len)
+        spill_note = (
+            f"\n...[TRUNCATED {total_chars - head_len - tail_len} CHARS | FULL OUTPUT SAVED AT '{spill_path}' ({total_lines} lines)]...\n"
+            if spill_path
+            else f"\n...[TRUNCATED {len(content_str) - head_len - tail_len} CHARS]...\n"
+        )
+        return metadata_str + "\n" + content_str[:head_len] + spill_note + content_str[-tail_len:]
+
+    head_budget = int((max_chars - 320) * 0.72)
+    tail_budget = max(400, (max_chars - 320) - head_budget)
+    omitted = max(0, total_chars - head_budget - tail_budget)
+
+    if spill_path:
+        footer = (
+            f"\n\n[OUTPUT SPILLED TO FILE: {total_chars} chars, {total_lines} lines -> '{spill_path}'. "
+            f"Do NOT re-run this tool for the same data; inspect or search specific slices via "
+            f"file_operations(action='view', file_path='{spill_path}', start_line=..., end_line=...) or run_python_code.]"
+        )
+    else:
+        footer = ""
+
+    return (
+        f"{text_str[:head_budget]}"
+        f"\n\n...[OMITTED {omitted} MIDDLE CHARS OUT OF {total_chars} TOTAL]...\n\n"
+        f"{text_str[-tail_budget:]}"
+        f"{footer}"
+    )
 
 
 def _extract_error_summary(obs: object, max_len: int = 140) -> str:
@@ -368,59 +342,131 @@ def _extract_error_summary(obs: object, max_len: int = 140) -> str:
 
 
 _GUI_ELEMENTS_BLOCK_RE = re.compile(
-    r"(Detected Elements \(\d+[^\n]*\):|DETECTED ELEMENTS:)\n.*?(?=\n\[[A-Za-z0-9_]+ Result\]:|\s*</Result>)",
+    r"(Detected Elements \(\d+[^\n]*\):|DETECTED ELEMENTS:)\n.*",
     re.DOTALL,
 )
 
 
-def _compress_stale_gui_observations(scratchpad: str) -> str:
-    if not scratchpad or ("Detected Elements (" not in scratchpad and "DETECTED ELEMENTS:" not in scratchpad):
-        return scratchpad
-    return _GUI_ELEMENTS_BLOCK_RE.sub(
-        r"\1 [stale element list collapsed — use only the latest step]",
-        scratchpad,
-    )
+def _collapse_stale_gui_tool_messages(messages: List[Dict[str, Any]]) -> None:
+    for msg in messages:
+        if msg.get("role") == "tool" and msg.get("name") == "gui_controller":
+            content = msg.get("content")
+            if isinstance(content, str) and ("Detected Elements (" in content or "DETECTED ELEMENTS:" in content):
+                msg["content"] = _GUI_ELEMENTS_BLOCK_RE.sub(
+                    r"\1 [previous screen elements collapsed — use latest screen]",
+                    content,
+                )
 
 
-_STEP_BLOCK_RE = re.compile(r'(?m)^<Step number="(\d+)">\n(.*?)\n</Step>', re.DOTALL)
-_RESULT_TAG_RE = re.compile(r"<Result>(.*?)</Result>", re.DOTALL)
-_THOUGHT_TAG_RE = re.compile(r"<Thought>(.*?)</Thought>", re.DOTALL)
+def _collapse_old_visual_messages(messages: List[Dict[str, Any]], up_to_index: Optional[int] = None) -> None:
+    limit = len(messages) if up_to_index is None else min(len(messages), int(up_to_index))
+    for i in range(limit):
+        msg = messages[i]
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        has_img = any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+        if not has_img:
+            continue
+        text_parts = [
+            str(p.get("text") or "").strip()
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        ]
+        merged = "\n".join(p for p in text_parts if p).strip()
+        stub = "[Previous visual observation collapsed — rely on latest screen or tool results]"
+        msg["content"] = f"{merged}\n{stub}".strip() if merged else stub
 
 
-def _compact_old_scratchpad_steps(scratchpad: str, keep_recent: int = 10, max_chars: int = 120000) -> str:
-    if not scratchpad or len(scratchpad) <= max_chars:
-        return scratchpad
-    matches = list(_STEP_BLOCK_RE.finditer(scratchpad))
-    if len(matches) <= keep_recent:
-        return scratchpad
+def _strip_images_for_text_only(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            text_parts = [
+                str(p.get("text") or "").strip()
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            ]
+            merged = "\n".join(p for p in text_parts if p).strip()
+            notice = (
+                "[SYSTEM NOTICE: Active model is text-only (vision disabled). "
+                "No image is attached. Rely on text observations, Detected Elements, states, zones, and keyboard shortcuts.]"
+            )
+            new_msg = dict(msg)
+            new_msg["content"] = f"{merged}\n{notice}".strip() if merged else notice
+            cleaned.append(new_msg)
+        else:
+            cleaned.append(msg)
+    return cleaned
 
-    older_matches = matches[:-keep_recent]
-    parts = []
-    cursor = 0
-    for m in older_matches:
-        parts.append(scratchpad[cursor:m.start()])
-        step_num = m.group(1)
-        body = m.group(2)
 
-        def _trim_thought(tm):
-            t = tm.group(1).strip()
-            if len(t) <= 260:
-                return tm.group(0)
-            return f"<Thought>{t[:240]}... [compacted]</Thought>"
+def _append_user_message(messages: List[Dict[str, Any]], content: Any) -> None:
+    if not messages or messages[-1].get("role") != "user":
+        messages.append({"role": "user", "content": content})
+        return
 
-        def _trim_result(rm):
-            r = rm.group(1).strip()
-            if len(r) <= 360:
-                return rm.group(0)
-            return f"<Result>{r[:320]}... [compacted {len(r)} chars]</Result>"
+    prev = messages[-1].get("content")
+    if isinstance(prev, list) or isinstance(content, list):
+        prev_parts = prev if isinstance(prev, list) else ([{"type": "text", "text": str(prev)}] if prev else [])
+        new_parts = content if isinstance(content, list) else ([{"type": "text", "text": str(content)}] if content else [])
+        messages[-1]["content"] = list(prev_parts) + list(new_parts)
+    else:
+        prev_str = str(prev or "").strip()
+        new_str = str(content or "").strip()
+        messages[-1]["content"] = f"{prev_str}\n\n{new_str}".strip() if prev_str else new_str
 
-        body = _THOUGHT_TAG_RE.sub(_trim_thought, body, count=1)
-        body = _RESULT_TAG_RE.sub(_trim_result, body, count=1)
-        parts.append(f'<Step number="{step_num}">\n{body}\n</Step>')
-        cursor = m.end()
 
-    parts.append(scratchpad[cursor:])
-    return "".join(parts)
+def _estimate_messages_chars(messages: List[Dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        total += len(str(part.get("text") or ""))
+                    elif part.get("type") == "image_url":
+                        total += 1500
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict):
+                    total += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+    return total
+
+
+def _compact_old_tool_messages(
+    messages: List[Dict[str, Any]],
+    max_total_chars: int = _MAX_MESSAGES_CHARS,
+    keep_recent_tools: int = 8,
+) -> None:
+    if _estimate_messages_chars(messages) <= max_total_chars:
+        return
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent_tools:
+        return
+    for idx in tool_indices[:-keep_recent_tools]:
+        content = messages[idx].get("content")
+        if isinstance(content, str) and len(content) > 650:
+            messages[idx]["content"] = (
+                f"{content[:420].rstrip()}\n...[earlier tool output compacted from {len(content)} chars]"
+            )
+        if _estimate_messages_chars(messages) <= max_total_chars:
+            break
+
+
+def _canonical_args_hash(args: Any) -> str:
+    try:
+        serialized = json.dumps(args if isinstance(args, dict) else {}, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        serialized = str(args)
+    return hashlib.md5(serialized.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
 
 _PROVIDER_COOLDOWN_UNTIL: Dict[tuple, float] = {}
@@ -496,7 +542,7 @@ def _describe_agentic_gui_action(value: dict) -> str:
     gui_action = value.get("action", "")
     if gui_action == "observe":
         return "Observing Screen"
-    if gui_action in ["click_by_id", "double_click_by_id", "right_click_by_id"]:
+    if gui_action in ("click_by_id", "double_click_by_id", "right_click_by_id"):
         return f"Clicking #{value.get('element_id', '?')}"
     if gui_action == "type":
         return "Typing Text"
@@ -513,16 +559,288 @@ def _describe_agentic_gui_action(value: dict) -> str:
         return f"Zooming {value.get('region') or 'region'}"
     if gui_action == "drag_and_drop":
         return "Dragging"
-    if gui_action in ["press_key", "hotkey"]:
+    if gui_action in ("press_key", "hotkey"):
         return "Pressing Keys"
-    if gui_action in ["scroll_down", "scroll_up"]:
+    if gui_action in ("scroll_down", "scroll_up"):
         return "Scrolling"
     return f"GUI: {gui_action}"
 
 
+def _describe_tool_call(key: str, value: Any) -> str:
+    if not isinstance(value, dict):
+        return f"Running {key}"
+    if key == "memory_actions":
+        if value.get("recent_logs"):
+            return "Fetching 15-Day Recent Logs"
+        recall_val = value.get("lifetime_recall")
+        if recall_val:
+            if isinstance(recall_val, list):
+                parsed = []
+                for item in recall_val:
+                    if isinstance(item, dict):
+                        ent = item.get("entity", "")
+                        rel = item.get("relation", "")
+                        if ent and rel:
+                            parsed.append(f"{ent} ({rel})")
+                        elif ent:
+                            parsed.append(ent)
+                    elif isinstance(item, str):
+                        parsed.append(item)
+                return f"Recalling LTM: {', '.join(parsed)}"
+            return f"Recalling LTM: {recall_val}"
+        return "Memory lookup"
+    if key == "search_actions":
+        return str(
+            value.get("web", "")
+            or value.get("youtube", "")
+            or value.get("arxiv", "")
+            or value.get("vault", "")
+            or value.get("read_webpage", "")
+            or "Search"
+        )[:64]
+    if key == "execute_terminal_command":
+        return str(value.get("command", ""))[:64]
+    if key == "run_python_code":
+        code = str(value.get("code_string", "")).strip()
+        return code.split("\n")[0][:60] if code else "Running Script"
+    if key == "deep_research":
+        return str(value.get("topic", ""))[:64]
+    if key == "email_action":
+        if value.get("action") == "fetch":
+            s_d = value.get("start_date", "")
+            e_d = value.get("end_date") or s_d
+            return f"Fetching Emails: {s_d} to {e_d}"
+        return f"To: {value.get('to', '')}"
+    if key in ("whatsapp_action", "telegram_action"):
+        return f"To: {value.get('to', '')}"
+    if key == "image_command":
+        return str(value.get("prompt", ""))[:64]
+    if key == "calendar_action":
+        return f"{str(value.get('action', '')).capitalize()} Calendar"
+    if key == "clipboard_action":
+        return f"{str(value.get('action', '')).upper()} Clipboard"
+    if key == "file_operations":
+        act = str(value.get("action") or "File operation")
+        fp = value.get("file_path")
+        return f"{act}: {os.path.basename(str(fp))}" if fp else act
+    if key == "gui_controller":
+        return _describe_agentic_gui_action(value)
+    if key == "screen_canvas":
+        c_act = str(value.get("action") or "draw").strip().lower()
+        if c_act == "draw":
+            c_items = value.get("items") if isinstance(value.get("items"), list) else []
+            return f"Canvas: draw ({len(c_items) or 1} item(s))"
+        if c_act in ("update", "restyle"):
+            c_upds = value.get("updates") if isinstance(value.get("updates"), list) else []
+            return f"Canvas: update ({len(c_upds) or 1})"
+        return f"Canvas: {c_act}"
+    if key == "system_controller":
+        parts = []
+        if value.get("apps_to_open"):
+            parts.append(f"open {', '.join(str(a) for a in value['apps_to_open'][:3])}")
+        if value.get("apps_to_close"):
+            parts.append(f"close {', '.join(str(a) for a in value['apps_to_close'][:3])}")
+        if value.get("urls_to_open"):
+            parts.append(f"url {str(value['urls_to_open'][0])[:36]}")
+        if value.get("youtube_play"):
+            parts.append(f"youtube: {str(value['youtube_play'])[:30]}")
+        if value.get("system_action"):
+            parts.append(str(value["system_action"]))
+        if value.get("volume_action"):
+            parts.append(f"vol {value.get('volume_action')}")
+        if value.get("brightness_action"):
+            parts.append(f"bright {value.get('brightness_action')}")
+        return " · ".join(parts) if parts else "System Control"
+    if key == "mobile_action":
+        mob_act = str(value.get("action") or "").strip()
+        if mob_act == "raw_command" or (not mob_act and value.get("termux_command")):
+            return f"Phone Shell: {str(value.get('termux_command', ''))[:50]}"
+        mob_target = (
+            value.get("query")
+            or value.get("phone_number")
+            or value.get("target")
+            or value.get("url")
+            or value.get("path")
+            or ""
+        )
+        suffix = f" ({str(mob_target)[:35]})" if mob_target else ""
+        return f"Phone: {mob_act or 'action'}{suffix}"
+    if key == "file_transfer_action":
+        if value.get("job_id") and not value.get("file_paths"):
+            prefix = "Cancel Transfer" if value.get("cancel") else "Transfer Status"
+            return f"{prefix}: {value.get('job_id')}"
+        f_count = len(value.get("file_paths") or [])
+        return f"Transfer ({value.get('direction', '')}): {f_count} file(s)"
+    if key == "ask_user":
+        return f"Asking User: {str(value.get('question', ''))[:60]}"
+    if key.startswith("mcp__"):
+        parts = key.split("__", 2)
+        if len(parts) == 3:
+            return f"MCP [{parts[1]}]: {parts[2]}"
+        return f"MCP: {key}"
+    return f"Running {key}"
+
+
+def _sanitize_python_emojis(t_val: dict) -> None:
+    code = str(t_val.get("code_string") or "").strip()
+    if not code:
+        return
+    emoji_map = {
+        "✅": "[OK]", "❌": "[ERR]", "🎉": "[DONE]", "✨": "[STAR]",
+        "🔥": "[FIRE]", "🚀": "[ROCKET]", "✓": "[V]", "✔": "[V]",
+        "✗": "[X]", "✘": "[X]", "\\u2705": "[OK]", "\\u274C": "[ERR]",
+        "\\u2713": "[V]", "\\u2717": "[X]",
+    }
+    for em, repl in emoji_map.items():
+        if em in code:
+            code = code.replace(em, repl)
+    t_val["code_string"] = code
+
+
+def _track_tool_metadata(
+    t_key: str,
+    t_val: dict,
+    obs_text: str,
+    metadata_tracker: dict,
+    memory_instance,
+    ephemeral: dict,
+) -> None:
+    is_user_cancelled = "[USER_CANCELLED]" in obs_text
+    is_user_edited = "[NOTE: User explicitly edited" in obs_text
+    try:
+        if t_key == "system_controller":
+            if t_val.get("apps_to_open"):
+                metadata_tracker["apps_opened"].extend(t_val["apps_to_open"])
+            if t_val.get("apps_to_close"):
+                metadata_tracker["apps_closed"].extend(t_val["apps_to_close"])
+            if t_val.get("urls_to_open"):
+                metadata_tracker["system_events"].append(f"Opened URLs: {', '.join(t_val['urls_to_open'])}")
+            if t_val.get("system_action"):
+                metadata_tracker["system_events"].append(f"System Action: {t_val['system_action']}")
+                if t_val.get("system_action") == "screenshot":
+                    shot_match = re.search(r"ScreenshotPath:\s*(.+?)(?:\.?\s*Screenshot taken|\n|$)", obs_text)
+                    shot_path = shot_match.group(1).strip() if shot_match else t_val.get("screenshot_filename", "")
+                    if shot_path:
+                        if shot_path not in metadata_tracker["files_touched"]:
+                            metadata_tracker["files_touched"].append(shot_path)
+                        if memory_instance and hasattr(memory_instance, "set_last_artifact"):
+                            memory_instance.set_last_artifact("last_screenshot", shot_path)
+                        else:
+                            ephemeral["last_screenshot"] = shot_path
+        elif t_key == "image_command":
+            img_match = re.search(r"at absolute path:\s*(.+?)\.(?:\s|\n|$)", obs_text)
+            img_path = img_match.group(1).strip() if img_match else t_val.get("filename", "")
+            if img_path:
+                if img_path not in metadata_tracker["files_touched"]:
+                    metadata_tracker["files_touched"].append(img_path)
+                if memory_instance and hasattr(memory_instance, "set_last_artifact"):
+                    memory_instance.set_last_artifact("last_generated_image", img_path)
+                else:
+                    ephemeral["last_generated_image"] = img_path
+            metadata_tracker["system_events"].append(
+                f"Image {t_val.get('action', 'generate')}: {img_path or str(t_val.get('prompt', ''))[:40]}"
+            )
+        elif t_key == "file_operations":
+            touched = []
+            if t_val.get("file_path"):
+                touched.append(str(t_val["file_path"]))
+            if isinstance(t_val.get("file_paths"), list):
+                touched.extend(str(p) for p in t_val["file_paths"] if p)
+            if isinstance(t_val.get("files"), list):
+                touched.extend(
+                    str(item.get("file_path"))
+                    for item in t_val["files"]
+                    if isinstance(item, dict) and item.get("file_path")
+                )
+            for p in touched:
+                if p not in metadata_tracker["files_touched"]:
+                    metadata_tracker["files_touched"].append(p)
+            metadata_tracker["system_events"].append(f"File Op ({t_val.get('action', '')})")
+        elif t_key == "file_transfer_action":
+            if isinstance(t_val.get("file_paths"), list):
+                for p in t_val["file_paths"]:
+                    if p and str(p) not in metadata_tracker["files_touched"]:
+                        metadata_tracker["files_touched"].append(str(p))
+            if t_val.get("job_id") and not t_val.get("file_paths"):
+                metadata_tracker["system_events"].append(f"File Transfer Job Check ({t_val.get('job_id')})")
+            else:
+                metadata_tracker["system_events"].append(f"File Transfer ({t_val.get('direction', '')})")
+        elif t_key == "mobile_action":
+            mob_act = str(t_val.get("action") or "raw_command")
+            mob_to = str(t_val.get("phone_number") or t_val.get("query") or "")
+            if is_user_cancelled:
+                evt_desc = f"mobile_action ({mob_act} cancelled by user)" + (f" -> {mob_to}" if mob_to else "")
+            elif is_user_edited:
+                evt_desc = f"mobile_action ({mob_act})" + (f" -> {mob_to}" if mob_to else "") + " [User Edited in UI]"
+            else:
+                evt_desc = f"mobile_action ({mob_act})" + (f" -> {mob_to}" if mob_to else "")
+            metadata_tracker["system_events"].append(evt_desc)
+        elif t_key in ("email_action", "whatsapp_action", "telegram_action"):
+            act_mode = t_val.get("action", "send")
+            target_to = t_val.get("to", "")
+            if is_user_cancelled:
+                evt_desc = f"{t_key} ({act_mode} cancelled by user)" + (f" -> {target_to}" if target_to else "")
+            elif is_user_edited:
+                edit_match = re.search(r"\[NOTE: User explicitly edited.*?\]", obs_text, flags=re.DOTALL)
+                edit_info = f" {edit_match.group(0)}" if edit_match else " [User Edited in UI]"
+                evt_desc = f"{t_key} ({act_mode})" + (f" -> {target_to}" if target_to else "") + edit_info
+            else:
+                evt_desc = f"{t_key} ({act_mode})" + (f" -> {target_to}" if target_to else "")
+            metadata_tracker["system_events"].append(evt_desc)
+            if not is_user_cancelled and t_val.get("file_path") and str(t_val["file_path"]) not in metadata_tracker["files_touched"]:
+                metadata_tracker["files_touched"].append(str(t_val["file_path"]))
+        elif t_key == "execute_terminal_command":
+            metadata_tracker["system_events"].append(f"Terminal Command: {t_val.get('command', '')}")
+        elif t_key == "run_python_code":
+            metadata_tracker["system_events"].append("Executed Python Code Script")
+        else:
+            metadata_tracker["system_events"].append(f"Executed {t_key}")
+    except Exception as meta_err:
+        logger.error(f"⚠️ Error tracking metadata: {meta_err}")
+
+
+def _build_runtime_footer(step_num: int, max_steps: int, panic_step: int) -> str:
+    parts = [f"Step {step_num}/{max_steps}", f"Time: {datetime.now().strftime('%I:%M %p')}"]
+    try:
+        from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
+        snap = get_canvas_state_snapshot()
+        cnt = int(snap.get("count") or 0)
+        if cnt > 0:
+            ids = ", ".join(it.get("summary", it.get("id", "")) for it in (snap.get("items") or [])[:5])
+            extra = f" (+{cnt - 5} more)" if cnt > 5 else ""
+            parts.append(f"Canvas({cnt}): {ids}{extra}")
+    except Exception:
+        pass
+    if step_num >= panic_step:
+        parts.append("WARNING: Step budget nearly exhausted — deliver your final answer now.")
+    return f"\n\n[RUNTIME_STATE] {' | '.join(parts)}"
+
+
+def _execute_memory_action_local(mem_data: dict, memory_instance) -> str:
+    if isinstance(mem_data, dict) and mem_data.get("recent_logs"):
+        if memory_instance:
+            query_value = mem_data.get("recent_logs")
+            logger.info(f"🧠 Agent requested Conversation Memory (query='{query_value}').")
+            history_data = memory_instance.get_chat_history_for_tool(query=query_value)
+            return f"Observation: Retrieved conversation memory:\n\n{history_data}"
+        return "Observation: Error -> Memory system instance is offline."
+
+    if isinstance(mem_data, dict) and mem_data.get("lifetime_recall"):
+        query = mem_data.get("lifetime_recall")
+        logger.info(f"🧠 Agent requesting LTM Recall for: {query}")
+        try:
+            from core.brain.Memory.LifetimeMemory import ltm_engine
+            return ltm_engine.search_lifetime_memory(query)
+        except Exception as e:
+            logger.error(f"❌ LTM Recall tool crashed: {e}", extra={"ui_shown": True})
+            return f"Observation: LTM Recall error -> {e}"
+
+    return "Observation: No valid memory target provided. Use 'recent_logs' or 'lifetime_recall'."
+
+
 def run_agentic_loop(
     raw_command: str, context: str, memory_instance=None, silent: bool = False
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     try:
         from core.main.CommandHandler import set_active_brain, drain_fast_chain_to_feedback
         set_active_brain("agentic")
@@ -567,10 +885,11 @@ def _run_agentic_loop_core(
     memory_instance=None,
     silent: bool = False,
     gui_session_state: Optional[Dict[str, bool]] = None,
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     if gui_session_state is None:
         gui_session_state = {"guard_started": False, "aura_active": False}
-    logger.info("🤖 AGENTIC LOOP INITIATED (Primary: PrimaryProvider | Fallback: FallbackProvider)...")
+
+    logger.info("🤖 AGENTIC LOOP INITIATED (Native Multi-Turn | Primary -> Fallback)...")
     try:
         primary_provider = get_primary_provider()
         fallback_provider = get_fallback_provider()
@@ -603,45 +922,6 @@ def _run_agentic_loop_core(
 
     _sync_gui_vision_mode(current_provider)
 
-    recent_context_xml = (
-        memory_instance.get_agentic_fast_context()
-        if memory_instance
-        else "<Recent_Context>\nNo recent conversation.\n</Recent_Context>"
-    )
-
-    static_snapshot = ""
-    if memory_instance and hasattr(memory_instance, "get_static_ephemeral_context"):
-        try:
-            static_snapshot = memory_instance.get_static_ephemeral_context(
-                current_command=raw_command
-            )
-        except Exception as e:
-            logger.warning(f"Static ephemeral snapshot failed: {e}")
-            static_snapshot = ""
-
-    if static_snapshot:
-        scratchpad = f"""<Mission>
-User Command: "{raw_command}"
-</Mission>
-
-{recent_context_xml}
-
-<System_Snapshot>
-{static_snapshot}
-</System_Snapshot>
-
-<Thought_Trail>
-"""
-    else:
-        scratchpad = f"""<Mission>
-User Command: "{raw_command}"
-</Mission>
-
-{recent_context_xml}
-
-<Thought_Trail>
-"""
-
     _raw_max_steps = CONFIG.get("AGENT_MAX_STEPS", 200)
     try:
         _config_max_steps = int(_raw_max_steps)
@@ -649,29 +929,8 @@ User Command: "{raw_command}"
         logger.warning(f"Invalid AGENT_MAX_STEPS='{_raw_max_steps}', defaulting to 200.")
         _config_max_steps = 200
     max_steps = max(10, min(_config_max_steps, 200))
-    if _config_max_steps > 200:
-        logger.warning(f"AGENT_MAX_STEPS={_config_max_steps} exceeds safe limit. Capping to 200.")
     timeout_seconds = CONFIG.get("AGENT_TIMEOUT", 300)
-    retry_limit = CONFIG.get("AGENT_RETRY_LIMIT", 2)
-    step = 0
-    total_loop_tokens = 0
-    start_time = time.time()
-
-    completed_actions = set()
-    confirmed_facts = {}
-    pending_image_payloads = []
-
-    metadata_tracker = {
-        "apps_opened": [],
-        "apps_closed": [],
-        "files_touched": [],
-        "system_events": [],
-    }
-    all_executed_tools = []
-    had_system_failure = False
-    had_live_override = False
-    had_user_cancel = False
-    had_major_edit = False
+    panic_step = max_steps - 2
 
     if memory_instance and not hasattr(memory_instance, "ephemeral"):
         memory_instance.ephemeral = {}
@@ -698,7 +957,6 @@ User Command: "{raw_command}"
             if _fn_name and not _fn_req and (_fn_name.startswith("mcp__") or not _fn_props):
                 zero_arg_tools.add(_fn_name)
 
-    panic_step = max_steps - 2
     active_domains = ephemeral.get("active_domains") or [
         ephemeral.get("current_domain", "general_none")
     ]
@@ -718,15 +976,91 @@ User Command: "{raw_command}"
     except Exception:
         pass
 
+    recent_context_xml = (
+        memory_instance.get_agentic_fast_context()
+        if memory_instance
+        else "<Recent_Context>\nNo recent conversation.\n</Recent_Context>"
+    )
+
+    env_block = ""
+    if memory_instance and hasattr(memory_instance, "get_ephemeral_context"):
+        try:
+            env_block = memory_instance.get_ephemeral_context(mode="agentic", current_command=raw_command)
+        except TypeError:
+            env_block = memory_instance.get_ephemeral_context(mode="agentic")
+    elif memory_instance and hasattr(memory_instance, "get_static_ephemeral_context"):
+        try:
+            env_block = memory_instance.get_static_ephemeral_context(current_command=raw_command)
+        except Exception:
+            env_block = ""
+
+    initial_parts = [f'<Mission>\nUser Command: "{raw_command}"\n</Mission>']
+    if recent_context_xml:
+        initial_parts.append(recent_context_xml)
+    if context and context.strip():
+        initial_parts.append(f"[HANDOFF & CONTEXT]\n{context.strip()}")
+    if env_block and env_block.strip():
+        initial_parts.append(f"<System_Snapshot>\n{env_block.strip()}\n</System_Snapshot>")
+
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": dynamic_agent_prompt},
+        {"role": "user", "content": "\n\n".join(initial_parts)},
+    ]
+
+    session_id = uuid.uuid4().hex[:8]
+    step = 0
+    total_loop_tokens = 0
+    start_time = time.time()
+    metadata_tracker = {
+        "apps_opened": [],
+        "apps_closed": [],
+        "files_touched": [],
+        "system_events": [],
+    }
+    all_executed_tools: List[str] = []
+    call_history: List[Tuple[int, str, str, bool]] = []
+    consecutive_errors_by_tool: Dict[str, int] = {}
     consecutive_provider_failures = 0
     consecutive_no_tool_steps = 0
     last_no_tool_content = ""
+
+    def _finalize_answer(final_text: str, steps_taken: int) -> Dict[str, Any]:
+        safe_final = mask_secrets_in_text(final_text or "Task completed sir.")
+        if not silent:
+            update_agent_status(
+                step=0,
+                total_steps=max_steps,
+                thought="Task completed",
+                action="",
+                action_detail="",
+                tokens=total_loop_tokens,
+            )
+            launch_popup()
+            update_typing_status("completed", safe_final)
+        terminal_ui.show_response(
+            safe_final,
+            brain="AGENTIC",
+            steps=steps_taken,
+            tokens=total_loop_tokens,
+            elapsed_s=time.time() - start_time,
+            tags=response_tags,
+        )
+        send_telegram_update(final_response=safe_final)
+        clear_telegram_context()
+        return make_result(
+            safe_final,
+            is_agentic=True,
+            agent_executed=True,
+            metadata=metadata_tracker,
+        )
 
     while step < max_steps:
         elapsed = time.time() - start_time
         if elapsed > timeout_seconds:
             logger.warning(f"⏰ Agent loop timeout after {elapsed:.1f} seconds", extra={"ui_shown": True})
-            timeout_msg = mask_secrets_in_text("Task was taking too long and timed out. Please try again or provide a simpler command.")
+            timeout_msg = mask_secrets_in_text(
+                "Task was taking too long and timed out. Please try again or provide a simpler command."
+            )
             terminal_ui.show_notice("Agentic", f"Task timed out after {elapsed:.0f}s", level="error")
             if not silent:
                 update_agent_status(
@@ -763,84 +1097,15 @@ User Command: "{raw_command}"
             f"🔄 Agent Loop Step {step + 1}/{max_steps} (Provider: {current_provider.__class__.__name__})"
         )
 
-        live_feedback = ""
-        override_block = "[⚡ LIVE OVERRIDES]\nNone"
-
         if memory_instance and hasattr(memory_instance, "get_and_clear_feedback"):
             live_feedback = memory_instance.get_and_clear_feedback()
-
-        if live_feedback:
-            had_live_override = True
-            logger.warning(f"🚨 User injected live feedback: {live_feedback}", extra={"ui_shown": True})
-            terminal_ui.show_notice("Live Override", live_feedback[:120], level="info")
-            override_block = (
-                f"[⚡ LIVE OVERRIDES]\n🛑 CRITICAL USER UPDATE: {live_feedback}"
-            )
-            scratchpad += f"\n[⚡ SYSTEM EVENT: User provided live feedback -> '{live_feedback}'. Adapting strategy.]\n"
-
-        panic_warning = (
-            f"⚠️ WARNING: You are running out of steps! Execute final action NOW."
-            if step + 1 >= max_steps - 1
-            else ""
-        )
-        completed_list = (
-            "\n".join([f"- {act}" for act in completed_actions])
-            if completed_actions
-            else "None yet."
-        )
-
-        facts_list = (
-            "\n".join([f"- {k}: {v}" for k, v in confirmed_facts.items()])
-            if confirmed_facts
-            else "No confirmed facts pinned yet."
-        )
-
-        if memory_instance and hasattr(memory_instance, "get_dynamic_ephemeral_context"):
-            ephemeral_prompt = memory_instance.get_dynamic_ephemeral_context(
-                current_command=raw_command
-            )
-        elif memory_instance and hasattr(memory_instance, "get_ephemeral_context"):
-            try:
-                ephemeral_prompt = memory_instance.get_ephemeral_context(
-                    mode="agentic", current_command=raw_command
+            if live_feedback:
+                logger.warning(f"🚨 User injected live feedback: {live_feedback}", extra={"ui_shown": True})
+                terminal_ui.show_notice("Live Override", live_feedback[:120], level="info")
+                _append_user_message(
+                    messages,
+                    f"[⚡ LIVE OVERRIDE]\nUser live update: {live_feedback}\nAdapt your next step immediately.",
                 )
-            except TypeError:
-                ephemeral_prompt = memory_instance.get_ephemeral_context(mode="agentic")
-        else:
-            ephemeral_prompt = ""
-            if ephemeral.get("connected_devices"):
-                ephemeral_prompt += f"\n[EPHEMERAL: Active Connected Phones = {', '.join(ephemeral['connected_devices'])}]"
-            if ephemeral.get("last_generated_image"):
-                ephemeral_prompt += f"\n[EPHEMERAL: Last generated image = {ephemeral['last_generated_image']}]"
-            if ephemeral.get("last_screenshot"):
-                ephemeral_prompt += f"\n[EPHEMERAL: Last screenshot taken = {ephemeral['last_screenshot']}]"
-
-        prompt = f"""[BUDGET TRACKER]
-Current Step: {step + 1} out of {max_steps}. {panic_warning}
-
-<Confirmed_Facts>
-{facts_list}
-</Confirmed_Facts>
-
-[COMPLETED ACTIONS (DO NOT REPEAT)]
-{completed_list}
-
-[MEMORY & CONTEXT]
-{context}
-
-{ephemeral_prompt}
-
-{override_block}
-
-[SCRATCHPAD]
-{scratchpad}
-
-=========================================
-[🛑 CURRENT STATE & DIRECTIVE]
-Based on the <Mission>, <Confirmed_Facts>, [LIVE OVERRIDES], and the <Thought_Trail> above, determine your absolute next step natively.
-The <System_Snapshot> inside the scratchpad is the FROZEN system state captured at Step 1 (identity, paths, preferences). The [NETWORK] and [RUNTIME] blocks above show the LIVE current values — always prefer those for time, WiFi, IP, phone connections, and pending confirmations.
-If the <Mission> is fully complete, call 'complete_task'.
-"""
 
         try:
             if not silent:
@@ -853,35 +1118,24 @@ If the <Mission> is fully complete, call 'complete_task'.
                     tokens=total_loop_tokens,
                 )
 
-            ai_response = {}
-            step_raw_content = ""
-            step_images = list(pending_image_payloads)
+            response = None
             max_api_retries = 10
             provider_switched = (current_provider is fallback_provider)
+
             for attempt in range(max_api_retries):
                 vision_allowed = _sync_gui_vision_mode(current_provider)
-                use_images = bool(step_images and vision_allowed)
-                try:
-                    if use_images:
-                        user_content = [{"type": "text", "text": prompt}] + step_images
-                        messages = [
-                            {"role": "system", "content": dynamic_agent_prompt},
-                            {"role": "user", "content": user_content}
-                        ]
-                    else:
-                        effective_prompt = prompt
-                        if step_images and not vision_allowed:
-                            effective_prompt = (
-                                prompt
-                                + "\n[SYSTEM NOTICE: Active model is text-only (vision disabled). "
-                                "No image is attached. Rely on the text Detected Elements list, "
-                                "states, zones, and keyboard shortcuts.]"
-                            )
-                        messages = [
-                            {"role": "system", "content": dynamic_agent_prompt},
-                            {"role": "user", "content": effective_prompt}
-                        ]
+                has_any_image = any(
+                    isinstance(m.get("content"), list)
+                    and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+                    for m in messages
+                )
+                req_messages = (
+                    _strip_images_for_text_only(messages)
+                    if (has_any_image and not vision_allowed)
+                    else messages
+                )
 
+                try:
                     if hasattr(current_provider, "generate_stream"):
                         raw_thought_text = ""
                         content_text = ""
@@ -892,13 +1146,14 @@ If the <Mission> is fully complete, call 'complete_task'.
                         thought_tokens = 0
                         content_tokens = 0
                         tool_delta_tokens = 0
-                        streaming_tool_names = []
+                        streaming_tool_names: List[str] = []
                         ui_dirty = False
-                        tool_calls = []
+                        tool_calls: List[Dict[str, Any]] = []
                         last_finish_reason = ""
                         last_ui_update = 0.0
+
                         for chunk in current_provider.generate_stream(
-                            messages=messages,
+                            messages=req_messages,
                             tools=native_tools,
                             temperature=0.1,
                             max_tokens=16384,
@@ -978,11 +1233,9 @@ If the <Mission> is fully complete, call 'complete_task'.
                         tool_tokens = (
                             count_tokens(tool_delta_text)
                             if tool_delta_text
-                            else (count_tokens(json.dumps(tool_calls)) if tool_calls else 0)
+                            else (count_tokens(json.dumps(tool_calls, default=str)) if tool_calls else 0)
                         )
-                        output_tokens = thought_tokens + content_tokens + tool_tokens
-                        total_loop_tokens += output_tokens
-
+                        total_loop_tokens += thought_tokens + content_tokens + tool_tokens
                         thought_text = raw_thought_text.strip() or content_text.strip() or "Analyzing context..."
 
                         if not silent and ui_dirty:
@@ -1010,7 +1263,7 @@ If the <Mission> is fully complete, call 'complete_task'.
                         }
                     else:
                         response = current_provider.generate(
-                            messages=messages,
+                            messages=req_messages,
                             tools=native_tools,
                             temperature=0.1,
                             max_tokens=16384,
@@ -1019,130 +1272,11 @@ If the <Mission> is fully complete, call 'complete_task'.
                         if response.get("error"):
                             raise Exception(response["error"])
 
-                        output_tokens = (
+                        total_loop_tokens += (
                             count_tokens(response.get("reasoning_content", ""))
                             + count_tokens(response.get("content", ""))
-                            + count_tokens(json.dumps(response.get("tool_calls", [])))
+                            + count_tokens(json.dumps(response.get("tool_calls", []), default=str))
                         )
-                        total_loop_tokens += output_tokens
-
-                    thought_text = response.get("reasoning_content") or response.get("content", "")
-                    if thought_text is None:
-                        thought_text = ""
-                    thought_text = thought_text.strip() or "Analyzing context..."
-
-                    tool_calls = response.get("tool_calls", [])
-                    ordered_tool_calls = []
-                    if tool_calls:
-                        for tc in tool_calls:
-                            func_name = tc["function"]["name"]
-                            func_args = tc["function"]["arguments"]
-                            if func_name == "complete_task":
-                                ai_response["is_task_complete"] = True
-                                ai_response["response"] = (
-                                    func_args.get("response", "Task completed sir.")
-                                    if isinstance(func_args, dict)
-                                    else "Task completed sir."
-                                )
-                            else:
-                                ai_response[func_name] = func_args
-                                ordered_tool_calls.append((func_name, func_args))
-                    if ordered_tool_calls:
-                        ai_response["_ordered_tool_calls"] = ordered_tool_calls
-
-                    ai_response["thought"] = thought_text
-
-                    raw_content = response.get("content", "") or ""
-                    step_raw_content = raw_content
-                    raw_finish_reason = str(response.get("finish_reason", "") or "").lower()
-                    raw_tool_calls = response.get("tool_calls", []) or []
-                    
-                    truncation_reasons = []
-                    
-                    if raw_finish_reason in ("length", "max_tokens", "token_limit"):
-                        truncation_reasons.append(f"finish_reason={raw_finish_reason}")
-                    
-                    for tc in raw_tool_calls:
-                        if not isinstance(tc, dict):
-                            continue
-                        func_block = tc.get("function")
-                        if not isinstance(func_block, dict):
-                            continue
-                        tc_name = func_block.get("name", "?")
-                        tc_args = func_block.get("arguments", "")
-                        is_zero_arg = tc_name in zero_arg_tools
-                        if isinstance(tc_args, dict):
-                            if not tc_args and not is_zero_arg:
-                                truncation_reasons.append(
-                                    f"tool_call '{tc_name}' has EMPTY dict args — server returned unparsed args"
-                                )
-                            continue
-                        if tc_args is None and is_zero_arg:
-                            ai_response[tc_name] = {}
-                            continue
-                        if not isinstance(tc_args, str):
-                            truncation_reasons.append(
-                                f"tool_call '{tc_name}' args non-string type={type(tc_args).__name__}"
-                            )
-                            continue
-                        stripped_args = tc_args.strip()
-                        if stripped_args in ("", "{}", "null", "None"):
-                            if is_zero_arg:
-                                ai_response[tc_name] = {}
-                                continue
-                            truncation_reasons.append(
-                                f"tool_call '{tc_name}' has EMPTY/void args (len={len(tc_args)}) — likely truncated upstream"
-                            )
-                            continue
-                        if not stripped_args.endswith("}"):
-                            truncation_reasons.append(
-                                f"tool_call '{tc_name}' args not closed (len={len(tc_args)})"
-                            )
-                        try:
-                            json.loads(tc_args)
-                        except json.JSONDecodeError as jde:
-                            truncation_reasons.append(
-                                f"tool_call '{tc_name}' JSON invalid: {jde}"
-                            )
-                    
-                    if ordered_tool_calls:
-                        normalized_ordered = []
-                        for o_name, o_args in ordered_tool_calls:
-                            if not isinstance(o_args, dict) and o_name in zero_arg_tools:
-                                normalized_ordered.append((o_name, {}))
-                            else:
-                                normalized_ordered.append((o_name, o_args))
-                        ai_response["_ordered_tool_calls"] = normalized_ordered
-
-                    if raw_content.strip():
-                        lower_raw = raw_content.lower()
-                        text_markers = [
-                            "unterminated string",
-                            "json decode failed",
-                            "json decode error",
-                            "failed to parse tool arguments",
-                            "output was truncated",
-                            "max_tokens",
-                        ]
-                        for marker in text_markers:
-                            if marker in lower_raw:
-                                truncation_reasons.append(f"text_marker='{marker}'")
-                                break
-                    
-                    if truncation_reasons:
-                        ai_response["_truncation_detected"] = True
-                        ai_response["_truncation_reasons"] = truncation_reasons
-                        ai_response.pop("is_task_complete", None)
-                        ai_response.pop("response", None)
-                        for k in list(ai_response.keys()):
-                            if k not in ("thought", "_truncation_detected", "_truncation_reasons"):
-                                ai_response.pop(k, None)
-                        logger.warning(
-                            f"🚨 TRUNCATION DETECTED | reasons={truncation_reasons} | "
-                            f"content_chars={len(raw_content)} | tool_calls={len(raw_tool_calls)}"
-                        )
-
-                    pending_image_payloads = []
                     break
 
                 except Exception as api_err:
@@ -1150,7 +1284,8 @@ If the <Mission> is fully complete, call 'complete_task'.
                     error_lower = error_msg.lower()
 
                     is_vision_err = (
-                        use_images
+                        has_any_image
+                        and vision_allowed
                         and GUI_VISION_MODE == "auto"
                         and hasattr(current_provider, "is_vision_unsupported_error")
                         and current_provider.is_vision_unsupported_error(error_msg)
@@ -1172,7 +1307,6 @@ If the <Mission> is fully complete, call 'complete_task'.
                         continue
 
                     is_billing_error = _is_billing_error_text(error_msg)
-
                     is_quota_error = (
                         not is_billing_error
                         and (
@@ -1182,7 +1316,6 @@ If the <Mission> is fully complete, call 'complete_task'.
                             or "rate limit" in error_lower
                         )
                     )
-
                     is_permanent_failure = (
                         is_billing_error
                         or "getaddrinfo failed" in error_lower
@@ -1221,84 +1354,137 @@ If the <Mission> is fully complete, call 'complete_task'.
                             f"Provider {failed_provider.__class__.__name__} hit {switch_reason}. Switching to fallback...",
                             extra={"ui_shown": True},
                         )
-                        try:
-                            current_provider = fallback_provider
-                            provider_switched = True
-                            _sync_gui_vision_mode(current_provider)
-                            logger.info(
-                                f"Switched to fallback provider: {current_provider.__class__.__name__}"
-                            )
-                            terminal_ui.show_notice(
-                                "Provider",
-                                f"Switched to {current_provider.__class__.__name__} ({switch_reason})",
-                                level="warning",
-                            )
-                            continue
-                        except Exception as switch_err:
-                            logger.error(f"Failed to switch to fallback: {switch_err}")
-                            raise api_err
-
-                    elif should_abort:
-                        logger.error(
-                            f"All providers failed with fatal errors. Last: {api_err}"
+                        current_provider = fallback_provider
+                        provider_switched = True
+                        _sync_gui_vision_mode(current_provider)
+                        logger.info(f"Switched to fallback provider: {current_provider.__class__.__name__}")
+                        terminal_ui.show_notice(
+                            "Provider",
+                            f"Switched to {current_provider.__class__.__name__} ({switch_reason})",
+                            level="warning",
                         )
+                        continue
+                    elif should_abort:
+                        logger.error(f"All providers failed with fatal errors. Last: {api_err}")
                         raise api_err
-
                     elif attempt < max_api_retries - 1:
                         logger.warning(
                             f"API Generation failed (Attempt {attempt + 1}/{max_api_retries}): {api_err}. Retrying in 2 seconds..."
                         )
                         time.sleep(2)
                     else:
-                        logger.error(
-                            f"API failed completely after {max_api_retries} attempts."
-                        )
+                        logger.error(f"API failed completely after {max_api_retries} attempts.")
                         raise api_err
 
             consecutive_provider_failures = 0
+            _collapse_old_visual_messages(messages)
 
-            masked_thought = mask_secrets_in_text(ai_response.get("thought", "Thinking..."))
+            thought_text = (response.get("reasoning_content") or response.get("content") or "").strip() or "Analyzing context..."
+            raw_content = str(response.get("content") or "")
+            raw_finish_reason = str(response.get("finish_reason") or "").lower()
+            raw_tool_calls = response.get("tool_calls") or []
+
+            masked_thought = mask_secrets_in_text(thought_text)
             logger.info(f"🧠 Agent Thought: {masked_thought}")
             terminal_ui.show_thought(masked_thought, step=step + 1, total_steps=max_steps)
 
-            if ai_response.get("_truncation_detected"):
-                reasons_list = ai_response.get("_truncation_reasons", ["unknown"])
-                reasons_str = "\n".join([f"  - {r}" for r in reasons_list])
-                truncation_observation = (
-                    "Observation: [CRITICAL - OUTPUT TRUNCATION DETECTED]\n"
-                    "The LLM server physically stopped your output before it finished. This is a "
-                    "SERVER-SIDE truncation, NOT a syntax error, NOT a missing parameter, NOT a logic error.\n\n"
-                    f"EXACT SERVER-SIDE SIGNALS (ground truth, no interpretation):\n{reasons_str}\n\n"
-                    "CONSEQUENCES:\n"
-                    "- Any partial JSON tool arguments were discarded (no tool ran).\n"
-                    "- Any 'Unknown file action None' or 'Invalid JSON' error you saw was a SYMPTOM of "
-                    "this truncation, not a separate bug.\n"
-                    "- Triple-quoted strings (''' or \"\"\") inside generated code were left UNCLOSED.\n\n"
-                    "MANDATORY NEXT ACTION:\n"
-                    "1. NEVER retry the same large tool call. It will truncate again.\n"
-                    "2. Reduce TOTAL tool call size to < 2500 characters this turn.\n"
-                    "3. For multi-file projects: ONE file per step, max 50 lines each, minimal skeleton only.\n"
-                    "4. NEVER use triple-quoted strings for HTML/CSS/JS content. Use file_operations 'create' "
-                    "with short single-file content.\n"
-                    "5. If ONE file alone exceeds 2500 chars, split it across multiple steps using "
-                    "'replace_block' to append pieces.\n"
+            truncation_reasons: List[str] = []
+            if raw_finish_reason in ("length", "max_tokens", "token_limit"):
+                truncation_reasons.append(f"finish_reason={raw_finish_reason}")
+
+            parsed_calls: List[Dict[str, Any]] = []
+            complete_task_call: Optional[Dict[str, Any]] = None
+
+            for idx, tc in enumerate(raw_tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                tc_name = str(fn.get("name") or "").strip()
+                if not tc_name:
+                    continue
+                tc_id = str(tc.get("id") or f"call_s{step + 1}_{idx}")
+                tc_args = fn.get("arguments")
+                tc_raw = fn.get("raw_arguments")
+                is_zero_arg = tc_name in zero_arg_tools
+
+                if isinstance(tc_args, dict):
+                    if not tc_args and not is_zero_arg:
+                        truncation_reasons.append(
+                            f"tool_call '{tc_name}' has EMPTY dict args — server returned unparsed args"
+                        )
+                        continue
+                    norm_args = tc_args
+                elif tc_args is None and is_zero_arg:
+                    norm_args = {}
+                elif isinstance(tc_args, str):
+                    stripped_args = tc_args.strip()
+                    if stripped_args in ("", "{}", "null", "None"):
+                        if is_zero_arg:
+                            norm_args = {}
+                        else:
+                            truncation_reasons.append(
+                                f"tool_call '{tc_name}' has EMPTY/void args (len={len(tc_args)})"
+                            )
+                            continue
+                    else:
+                        try:
+                            loaded = json.loads(tc_args)
+                            if isinstance(loaded, dict):
+                                norm_args = loaded
+                            else:
+                                truncation_reasons.append(f"tool_call '{tc_name}' args JSON is not an object")
+                                continue
+                        except json.JSONDecodeError as jde:
+                            truncation_reasons.append(f"tool_call '{tc_name}' JSON invalid: {jde}")
+                            continue
+                else:
+                    truncation_reasons.append(f"tool_call '{tc_name}' args invalid type={type(tc_args).__name__}")
+                    continue
+
+                entry = {
+                    "id": tc_id,
+                    "name": tc_name,
+                    "arguments": norm_args,
+                    "raw_arguments": tc_raw if isinstance(tc_raw, str) and tc_raw.strip() else json.dumps(norm_args, ensure_ascii=False),
+                }
+                if tc_name == "complete_task":
+                    complete_task_call = entry
+                else:
+                    parsed_calls.append(entry)
+
+            if raw_content.strip() and not parsed_calls and complete_task_call is None:
+                lower_raw = raw_content.lower()
+                for marker in (
+                    "unterminated string",
+                    "json decode failed",
+                    "json decode error",
+                    "failed to parse tool arguments",
+                    "output was truncated",
+                ):
+                    if marker in lower_raw:
+                        truncation_reasons.append(f"text_marker='{marker}'")
+                        break
+
+            if truncation_reasons:
+                reasons_str = "\n".join(f"  - {r}" for r in truncation_reasons)
+                trunc_notice = (
+                    "[CRITICAL - OUTPUT TRUNCATION DETECTED]\n"
+                    f"Server truncated your previous tool call:\n{reasons_str}\n"
+                    "No tool executed. Reduce total tool call size below 2500 characters "
+                    "(create ONE file per step or append via replace_block) and retry."
                 )
-                scratchpad += f"""
-<Step number="{step+1}">
-  <Thought>{mask_secrets_in_text(ai_response.get('thought', 'Output truncated by server.'))}</Thought>
-  <Executed_Tool>NONE (LLM output was truncated before tool call completed)</Executed_Tool>
-  <Result>{truncation_observation}</Result>
-</Step>
-"""
+                _append_user_message(messages, trunc_notice)
                 logger.warning(
-                    "🚨 Truncation observation injected. Forcing agent to reduce output size on next attempt.",
+                    f"🚨 TRUNCATION DETECTED | reasons={truncation_reasons}",
                     extra={"ui_shown": True},
                 )
                 if not silent:
                     update_agent_status(
                         step=step + 1,
                         total_steps=max_steps,
-                        thought=mask_secrets_in_text(ai_response.get("thought", "")),
+                        thought=masked_thought,
                         action="THINKING",
                         action_detail="",
                         observation="Provider truncated output — retrying smaller payload",
@@ -1306,217 +1492,86 @@ If the <Mission> is fully complete, call 'complete_task'.
                     )
                 terminal_ui.show_notice("Agentic", "Provider truncated output — retrying smaller payload", level="warning")
                 step += 1
-                time.sleep(1.0)
+                time.sleep(0.8)
                 continue
 
-            ignore_keys = [
-                "thought",
-                "is_task_complete",
-                "response",
-                "_truncation_detected",
-                "_truncation_reasons",
-                "_ordered_tool_calls",
-            ]
-            executed_tools = []
-            action_details_list = []
-            tool_details_map = {}
+            if complete_task_call is not None and not parsed_calls:
+                logger.info("✅ Agent declared task complete!")
+                final_reply = str(complete_task_call["arguments"].get("response") or "Task completed sir.")
+                return _finalize_answer(final_reply, step + 1)
 
-            if ai_response:
-                for key, value in ai_response.items():
-                    if key not in ignore_keys:
-                        executed_tools.append(key)
-                        current_detail = f"Running {key}"
-                        
-                        if key == "memory_actions" and isinstance(value, dict):
-                            if value.get("recent_logs"):
-                                current_detail = "Fetching 15-Day Recent Logs"
-                            elif value.get("lifetime_recall"):
-                                recall_val = value.get("lifetime_recall")
-                                if isinstance(recall_val, list):
-                                    parsed_entities = []
-                                    for item in recall_val:
-                                        if isinstance(item, dict):
-                                            entity = item.get('entity', '')
-                                            relation = item.get('relation', '')
-                                            if entity and relation:
-                                                parsed_entities.append(f"{entity} ({relation})")
-                                            elif entity:
-                                                parsed_entities.append(entity)
-                                        elif isinstance(item, str):
-                                            parsed_entities.append(item)
-                                    current_detail = f"Recalling LTM: {', '.join(parsed_entities)}"
-                                else:
-                                    current_detail = f"Recalling LTM: {recall_val}"
-                        elif key == "search_actions" and isinstance(value, dict):
-                            current_detail = (value.get("web", "") or value.get("youtube", "") or value.get("arxiv", "") or value.get("vault", "") or value.get("read_webpage", ""))
-                        elif key == "execute_terminal_command" and isinstance(value, dict):
-                            current_detail = value.get("command", "")
-                        elif key == "run_python_code" and isinstance(value, dict):
-                            code = value.get("code_string", "").strip()
-                            if code:
-                                emoji_map = {"✅": "[OK]", "❌": "[ERR]", "🎉": "[DONE]", "✨": "[STAR]", "🔥": "[FIRE]", "🚀": "[ROCKET]", "✓": "[V]", "✔": "[V]", "✗": "[X]", "✘": "[X]", "\\u2705": "[OK]", "\\u274C": "[ERR]", "\\u2713": "[V]", "\\u2717": "[X]"}
-                                for emoji, text in emoji_map.items(): code = code.replace(emoji, text)
-                                ai_response["run_python_code"]["code_string"] = code
-                            current_detail = code.split("\n")[0][:60] if code else "Running Script"
-                        elif key == "deep_research" and isinstance(value, dict):
-                            current_detail = value.get("topic", "")
-                        elif key == "email_action" and isinstance(value, dict):
-                            if value.get('action') == 'fetch':
-                                fetch_start = value.get('start_date', '')
-                                fetch_end = value.get('end_date') or fetch_start
-                                current_detail = f"Fetching Emails: {fetch_start} to {fetch_end}"
-                            else:
-                                current_detail = f"To: {value.get('to', '')}"
-                        elif key == "whatsapp_action" and isinstance(value, dict):
-                            current_detail = f"To: {value.get('to', '')}"
-                        elif key == "telegram_action" and isinstance(value, dict):
-                            current_detail = f"To: {value.get('to', '')}"
-                        elif key == "image_command" and isinstance(value, dict):
-                            current_detail = value.get("prompt", "")
-                        elif key == "calendar_action" and isinstance(value, dict):
-                            current_detail = f"{value.get('action', '').capitalize()} Calendar"
-                        elif key == "clipboard_action" and isinstance(value, dict):
-                            current_detail = f"{value.get('action', '').upper()} Clipboard"
-                        elif key == "vision" and isinstance(value, dict):
-                            current_detail = value.get("query", "Inspecting media")
-                        elif key == "file_operations" and isinstance(value, dict):
-                            current_detail = value.get("action", "File operation")
-                        elif key == "gui_controller" and isinstance(value, dict):
-                            ordered_gui_vals = [
-                                o_args
-                                for o_name, o_args in (ai_response.get("_ordered_tool_calls") or [])
-                                if o_name == "gui_controller" and isinstance(o_args, dict)
-                            ]
-                            if len(ordered_gui_vals) > 1:
-                                current_detail = " -> ".join(
-                                    _describe_agentic_gui_action(gv) for gv in ordered_gui_vals[:4]
-                                )
-                            else:
-                                current_detail = _describe_agentic_gui_action(value)
-                        elif key == "screen_canvas" and isinstance(value, dict):
-                            ordered_cv_vals = [
-                                o_args
-                                for o_name, o_args in (ai_response.get("_ordered_tool_calls") or [])
-                                if o_name == "screen_canvas" and isinstance(o_args, dict)
-                            ]
-                            if len(ordered_cv_vals) > 1:
-                                cv_parts = []
-                                for cv_v in ordered_cv_vals[:4]:
-                                    cv_a = str(cv_v.get("action") or "draw").strip().lower()
-                                    cv_parts.append(cv_a)
-                                current_detail = f"Canvas: {' -> '.join(cv_parts)}"
-                            else:
-                                c_act = str(value.get("action") or "draw").strip().lower()
-                                if c_act == "draw":
-                                    c_items = value.get("items") if isinstance(value.get("items"), list) else []
-                                    current_detail = f"Canvas: draw ({len(c_items) or 1} item(s))"
-                                elif c_act in ("update", "restyle"):
-                                    c_upds = value.get("updates") if isinstance(value.get("updates"), list) else []
-                                    current_detail = f"Canvas: update ({len(c_upds) or 1})"
-                                else:
-                                    current_detail = f"Canvas: {c_act}"
-                        elif key == "mobile_action" and isinstance(value, dict):
-                            mob_act = str(value.get("action") or "").strip()
-                            if mob_act == "raw_command" or (not mob_act and value.get("termux_command")):
-                                current_detail = f"Phone Shell: {str(value.get('termux_command', ''))[:50]}"
-                            else:
-                                mob_target = (
-                                    value.get("query")
-                                    or value.get("phone_number")
-                                    or value.get("target")
-                                    or value.get("url")
-                                    or value.get("path")
-                                    or ""
-                                )
-                                suffix = f" ({str(mob_target)[:35]})" if mob_target else ""
-                                current_detail = f"Phone: {mob_act or 'action'}{suffix}"
-                        elif key == "file_transfer_action" and isinstance(value, dict):
-                            if value.get("job_id") and not value.get("file_paths"):
-                                prefix = "Cancel Transfer" if value.get("cancel") else "Transfer Status"
-                                current_detail = f"{prefix}: {value.get('job_id')}"
-                            else:
-                                f_count = len(value.get("file_paths") or [])
-                                current_detail = f"Transfer ({value.get('direction', '')}): {f_count} file(s)"
-                        elif key == "ask_user" and isinstance(value, dict):
-                            current_detail = f"Asking User: {value.get('question', '')[:60]}"
-                        elif key.startswith("mcp__"):
-                            parts = key.split("__", 2)
-                            if len(parts) == 3:
-                                current_detail = f"MCP [{parts[1]}]: {parts[2]}"
-                            else:
-                                current_detail = f"MCP: {key}"
-                        
-                        tool_details_map[key] = current_detail
-                        action_details_list.append(current_detail)
-
-            if not executed_tools and not ai_response.get("is_task_complete") and step_raw_content.strip():
-                if _is_implicit_final_reply(step_raw_content):
-                    ai_response["is_task_complete"] = True
-                    ai_response["response"] = step_raw_content.strip()
-                    logger.info("ℹ️ Implicit final response detected (emotion-tagged content); completing task.")
-                elif consecutive_no_tool_steps >= 1 and _is_persistent_plain_reply(
-                    step_raw_content, last_no_tool_content, bool(all_executed_tools)
+            if not parsed_calls and complete_task_call is None:
+                if _is_natural_final_reply(
+                    raw_content,
+                    last_no_tool_content,
+                    bool(all_executed_tools),
+                    consecutive_no_tool_steps,
                 ):
-                    ai_response["is_task_complete"] = True
-                    ai_response["response"] = step_raw_content.strip()
-                    logger.info("ℹ️ Implicit final response detected (persistent plain-text reply); completing task.")
+                    logger.info("✅ Natural final response detected (no tool calls); completing task.")
+                    return _finalize_answer(raw_content.strip(), step + 1)
 
-            action_key = " | ".join(executed_tools) if executed_tools else ""
-            action_detail = " | ".join(action_details_list) if action_details_list else ""
+                consecutive_no_tool_steps += 1
+                last_no_tool_content = raw_content.strip()
+                logger.info(f"Step {step + 1}: No tool call issued (consecutive={consecutive_no_tool_steps}).")
+                terminal_ui.show_verbose("Agentic", f"Step {step + 1}/{max_steps}: reasoning only (no tool call)")
+
+                if raw_content.strip():
+                    messages.append({"role": "assistant", "content": raw_content.strip()})
+
+                if consecutive_no_tool_steps >= 2:
+                    nudge = (
+                        "[NO ACTION TAKEN] You spent consecutive steps without invoking a tool or delivering a final answer. "
+                        "Either call the required tool right now, or deliver your complete final response directly to the user."
+                    )
+                else:
+                    nudge = (
+                        "If you need more data or an action, invoke the required tool now; "
+                        "otherwise deliver your final user-facing answer directly."
+                    )
+                _append_user_message(messages, nudge)
+                step += 1
+                time.sleep(0.3)
+                continue
+
+            consecutive_no_tool_steps = 0
+            last_no_tool_content = ""
+
+            for c in parsed_calls:
+                if c["name"] == "run_python_code":
+                    _sanitize_python_emojis(c["arguments"])
+
+            unique_tool_names: List[str] = []
+            details_list: List[str] = []
+            tool_details_map: Dict[str, str] = {}
+            for c in parsed_calls:
+                tn = c["name"]
+                det = _describe_tool_call(tn, c["arguments"])
+                if tn not in unique_tool_names:
+                    unique_tool_names.append(tn)
+                    tool_details_map[tn] = det
+                else:
+                    tool_details_map[tn] = f"{tool_details_map[tn]} -> {det}"[:120]
+                details_list.append(det)
+
+            action_key = " | ".join(unique_tool_names)
+            action_detail = " | ".join(details_list[:4])
 
             if not silent:
                 update_agent_status(
                     step=step + 1,
                     total_steps=max_steps,
-                    thought=mask_secrets_in_text(ai_response.get("thought", "")),
+                    thought=masked_thought,
                     action=action_key,
                     action_detail=mask_secrets_in_text(action_detail),
                     tokens=total_loop_tokens,
                 )
             send_telegram_update(
                 step=f"{step + 1}/{max_steps}",
-                thought=mask_secrets_in_text(ai_response.get("thought", "")),
-                action=mask_secrets_in_text(f"{action_key} ({action_detail})") if action_key else "Thinking..."
+                thought=masked_thought,
+                action=mask_secrets_in_text(f"{action_key} ({action_detail})"),
             )
 
-            if ai_response.get("is_task_complete"):
-                logger.info("✅ Agent declared task complete!")
-                ai_response.pop("_ordered_tool_calls", None)
-                final_text = ai_response.pop("response", "Task completed sir.")
-                final_text = mask_secrets_in_text(final_text)
-
-                if not silent:
-                    update_agent_status(
-                        step=0,
-                        total_steps=max_steps,
-                        thought="Task completed",
-                        action="",
-                        action_detail="",
-                        tokens=total_loop_tokens,
-                    )
-                    launch_popup()
-                    update_typing_status("completed", final_text)
-
-                terminal_ui.show_response(
-                    final_text,
-                    brain="AGENTIC",
-                    steps=step + 1,
-                    tokens=total_loop_tokens,
-                    elapsed_s=time.time() - start_time,
-                    tags=response_tags,
-                )
-                send_telegram_update(final_response=final_text)
-                clear_telegram_context()
-
-                return make_result(
-                    final_text,
-                    is_agentic=True,
-                    agent_executed=True,
-                    metadata=metadata_tracker,
-                    **ai_response,
-                )
-
-            if executed_tools and "gui_controller" not in executed_tools and gui_session_state.get("aura_active"):
+            if "gui_controller" not in unique_tool_names and gui_session_state.get("aura_active"):
                 try:
                     from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
                     sync_gui_aura_for_foreground(active=False, owner="agentic")
@@ -1524,551 +1579,429 @@ If the <Mission> is fully complete, call 'complete_task'.
                     pass
                 gui_session_state["aura_active"] = False
 
-            observation = None
-            step_failed = False
-            for attempt in range(retry_limit):
-                per_tool_reported = False
-                mem_duration = None
-                try:
-                    if not executed_tools:
-                        consecutive_no_tool_steps += 1
-                        last_no_tool_content = step_raw_content.strip()
-                        logger.info(f"Step {step+1}: No tool call issued. Agent is reasoning. (consecutive={consecutive_no_tool_steps})")
-                        terminal_ui.show_verbose(
-                            "Agentic",
-                            f"Step {step + 1}/{max_steps}: reasoning only (no tool call)",
+            results_by_id: Dict[str, Dict[str, Any]] = {}
+            batch_to_run: List[Dict[str, Any]] = []
+
+            for c in parsed_calls:
+                cid = c["id"]
+                tn = c["name"]
+                targs = c["arguments"]
+                ahash = _canonical_args_hash(targs)
+
+                if tn not in ("ask_user", "complete_task"):
+                    prev_failed = next(
+                        (s_num for (s_num, p_tn, p_h, p_err) in reversed(call_history) if p_tn == tn and p_h == ahash and p_err),
+                        None,
+                    )
+                    if prev_failed is not None:
+                        guard_msg = (
+                            f"Observation: [LOOP_GUARD] Blocked identical retry — '{tn}' with these exact arguments "
+                            f"already failed at Step {prev_failed}. Change the arguments/selector or pivot to an alternative approach."
                         )
-                        if consecutive_no_tool_steps >= 2:
-                            observation = (
-                                "Observation: [CRITICAL — NO ACTION TAKEN]\n"
-                                f"You have spent {consecutive_no_tool_steps} consecutive steps thinking without calling any tool. "
-                                "Plain text is NOT visible to the user.\n\n"
-                                "MANDATORY NEXT ACTION:\n"
-                                "1. If you have your answer or a partial answer — call 'complete_task' IMMEDIATELY with your best response.\n"
-                                "2. If you truly need more data — call exactly ONE tool (e.g., 'search_actions' or 'file_operations') this step.\n"
-                                "3. Do NOT write plain text replies or think out loud anymore. Act now."
-                            )
-                        else:
-                            observation = (
-                                "Observation: No tool call was issued. Plain text is NOT shown to the user. "
-                                "If you need more data or an action, call the required tool now; "
-                                "if your final answer is ready, call 'complete_task' immediately with your response."
-                            )
-                        break
-                    mem_obs = None
-                    if "memory_actions" in executed_tools:
-                        t_mem_start = time.perf_counter()
+                        results_by_id[cid] = {
+                            "id": cid,
+                            "name": tn,
+                            "observation": guard_msg,
+                            "images": [],
+                            "guarded": True,
+                        }
                         terminal_ui.show_tool_event(
-                            "memory_actions",
-                            mask_secrets_in_text(tool_details_map.get("memory_actions", "")),
-                            status="running",
-                            step=step + 1,
-                            total_steps=max_steps,
-                        )
-                        mem_data = ai_response.get("memory_actions", {})
-
-                        if isinstance(mem_data, dict) and mem_data.get("recent_logs"):
-                            if memory_instance:
-                                query_value = mem_data.get("recent_logs")
-                                logger.info(
-                                    f"🧠 Agent requested Conversation Memory (query='{query_value}')."
-                                )
-                                history_data = memory_instance.get_chat_history_for_tool(
-                                    query=query_value
-                                )
-                                mem_obs = (
-                                    f"Observation: Retrieved conversation memory:\n\n{history_data}"
-                                )
-                            else:
-                                mem_obs = "Observation: Error -> Memory system instance is offline."
-
-                        elif isinstance(mem_data, dict) and mem_data.get("lifetime_recall"):
-                            query = mem_data.get("lifetime_recall")
-                            logger.info(
-                                f"🧠 Agent requesting LTM Recall for: {query}"
-                            )
-                            try:
-                                from core.brain.Memory.LifetimeMemory import (
-                                    ltm_engine,
-                                )
-
-                                mem_obs = (
-                                    ltm_engine.search_lifetime_memory(query)
-                                )
-                            except Exception as e:
-                                logger.error(
-                                    f"❌ LTM Recall tool crashed: {e}",
-                                    extra={"ui_shown": True},
-                                )
-                                mem_obs = (
-                                    f"Observation: LTM Recall error -> {e}"
-                                )
-                        else:
-                            mem_obs = "Observation: No valid memory target provided. Use 'recent_logs' or 'lifetime_recall'."
-                        mem_duration = time.perf_counter() - t_mem_start
-                        mem_failed = _is_failure_prefix(str(mem_obs or ""))
-                        terminal_ui.show_tool_event(
-                            "memory_actions",
-                            mask_secrets_in_text(tool_details_map.get("memory_actions", "")),
-                            status="error" if mem_failed else "ok",
-                            step=step + 1,
-                            total_steps=max_steps,
-                            duration_s=mem_duration,
-                            error_detail=_extract_error_summary(mem_obs) if mem_failed else "",
-                        )
-                        per_tool_reported = True
-
-                    non_memory_tools = [t for t in executed_tools if t != "memory_actions"]
-                    other_obs = None
-
-                    if "ask_user" in non_memory_tools and silent:
-                        other_obs = (
-                            "Observation: [SILENT/REMOTE MODE ACTIVE] Desktop input popup cannot be shown while running in background/remote mode. "
-                            "Call 'complete_task' to ask the user your question directly."
-                        )
-                        terminal_ui.show_tool_event(
-                            "ask_user",
-                            "remote mode — asking directly in reply",
+                            tn,
+                            f"blocked duplicate retry ({mask_secrets_in_text(_describe_tool_call(tn, targs))})",
                             status="cancelled",
                             step=step + 1,
                             total_steps=max_steps,
                         )
-                        per_tool_reported = True
-                    elif non_memory_tools:
-                        from core.brain.executor import execute_tools_parallel, consume_confirmation_wait_time
+                        continue
 
-                        exec_payload = ai_response
-                        if "memory_actions" in executed_tools:
-                            exec_payload = {k: v for k, v in ai_response.items() if k != "memory_actions"}
-                            if isinstance(exec_payload.get("_ordered_tool_calls"), list):
-                                exec_payload["_ordered_tool_calls"] = [
-                                    (o_n, o_a) for o_n, o_a in exec_payload["_ordered_tool_calls"]
-                                    if o_n != "memory_actions"
-                                ]
-
-                        def _on_tool_start(t_name):
-                            if t_name == "ask_user":
-                                return
+                    if tn not in _REPEATABLE_POLL_TOOLS:
+                        prev_success_steps = [
+                            s_num for (s_num, p_tn, p_h, p_err) in call_history
+                            if p_tn == tn and p_h == ahash and not p_err
+                        ]
+                        last_was_same = bool(
+                            call_history
+                            and call_history[-1][1] == tn
+                            and call_history[-1][2] == ahash
+                            and not call_history[-1][3]
+                        )
+                        if last_was_same or len(prev_success_steps) >= 2:
+                            guard_msg = (
+                                f"Observation: [LOOP_GUARD] Skipped duplicate call — you already ran '{tn}' "
+                                f"with identical arguments at Step {prev_success_steps[-1]} and it succeeded. "
+                                f"Use the existing result, change parameters, or deliver the final answer."
+                            )
+                            results_by_id[cid] = {
+                                "id": cid,
+                                "name": tn,
+                                "observation": guard_msg,
+                                "images": [],
+                                "guarded": True,
+                            }
                             terminal_ui.show_tool_event(
-                                t_name,
-                                mask_secrets_in_text(tool_details_map.get(t_name, "")),
-                                status="running",
+                                tn,
+                                f"skipped duplicate ({mask_secrets_in_text(_describe_tool_call(tn, targs))})",
+                                status="cancelled",
                                 step=step + 1,
                                 total_steps=max_steps,
                             )
+                            continue
 
-                        def _on_tool_done(t_name, t_res, t_dur):
-                            if isinstance(t_res, dict) and t_res.get("type") == "image_payload":
-                                terminal_ui.show_tool_event(
-                                    t_name,
-                                    mask_secrets_in_text(tool_details_map.get(t_name, "")),
-                                    status="ok",
-                                    step=step + 1,
-                                    total_steps=max_steps,
-                                    duration_s=t_dur,
-                                )
-                                return
-                            res_str = str(t_res or "")
-                            if "[USER_CANCELLED]" in res_str or "[SAFETY_BRAKE]" in res_str:
-                                if t_name != "ask_user":
-                                    terminal_ui.show_tool_event(
-                                        t_name,
-                                        mask_secrets_in_text(tool_details_map.get(t_name, "")),
-                                        status="cancelled",
-                                        step=step + 1,
-                                        total_steps=max_steps,
-                                        duration_s=t_dur,
-                                    )
-                                return
-                            failed = _is_failure_prefix(res_str)
-                            if t_name == "ask_user" and not failed:
-                                return
+                if tn == "memory_actions":
+                    t_mem_start = time.perf_counter()
+                    det = _describe_tool_call(tn, targs)
+                    terminal_ui.show_tool_event(
+                        tn,
+                        mask_secrets_in_text(det),
+                        status="running",
+                        step=step + 1,
+                        total_steps=max_steps,
+                    )
+                    mem_obs = _execute_memory_action_local(targs, memory_instance)
+                    mem_dur = time.perf_counter() - t_mem_start
+                    mem_failed = _is_failure_prefix(mem_obs)
+                    terminal_ui.show_tool_event(
+                        tn,
+                        mask_secrets_in_text(det),
+                        status="error" if mem_failed else "ok",
+                        step=step + 1,
+                        total_steps=max_steps,
+                        duration_s=mem_dur,
+                        error_detail=_extract_error_summary(mem_obs) if mem_failed else "",
+                    )
+                    results_by_id[cid] = {
+                        "id": cid,
+                        "name": tn,
+                        "observation": mem_obs,
+                        "images": [],
+                        "duration_s": mem_dur,
+                    }
+                elif tn == "ask_user" and silent:
+                    silent_obs = (
+                        "Observation: [SILENT/REMOTE MODE ACTIVE] Desktop input popup cannot be shown while running "
+                        "in background/remote mode. Ask the user your question directly in your final reply."
+                    )
+                    terminal_ui.show_tool_event(
+                        "ask_user",
+                        "remote mode — asking directly in reply",
+                        status="cancelled",
+                        step=step + 1,
+                        total_steps=max_steps,
+                    )
+                    results_by_id[cid] = {
+                        "id": cid,
+                        "name": tn,
+                        "observation": silent_obs,
+                        "images": [],
+                    }
+                else:
+                    batch_to_run.append(c)
+
+            if batch_to_run:
+                def _on_tool_start(t_name: str) -> None:
+                    if t_name == "ask_user":
+                        return
+                    terminal_ui.show_tool_event(
+                        t_name,
+                        mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                        status="running",
+                        step=step + 1,
+                        total_steps=max_steps,
+                    )
+
+                def _on_tool_done(t_name: str, t_res: Any, t_dur: float) -> None:
+                    if isinstance(t_res, dict) and t_res.get("type") == "image_payload":
+                        terminal_ui.show_tool_event(
+                            t_name,
+                            mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                            status="ok",
+                            step=step + 1,
+                            total_steps=max_steps,
+                            duration_s=t_dur,
+                        )
+                        return
+                    res_str = str(t_res or "")
+                    if "[USER_CANCELLED]" in res_str or "[SAFETY_BRAKE]" in res_str:
+                        if t_name != "ask_user":
                             terminal_ui.show_tool_event(
                                 t_name,
                                 mask_secrets_in_text(tool_details_map.get(t_name, "")),
-                                status="error" if failed else "ok",
+                                status="cancelled",
                                 step=step + 1,
                                 total_steps=max_steps,
                                 duration_s=t_dur,
-                                error_detail=_extract_error_summary(res_str) if failed else "",
                             )
-
-                        has_gui_tool = "gui_controller" in non_memory_tools
-                        if has_gui_tool:
-                            from tools.SystemTools.GuiTools import (
-                                start_gui_abort_guard,
-                                stop_gui_abort_guard,
-                                sync_gui_aura_for_foreground,
-                            )
-                            gui_val = exec_payload.get("gui_controller")
-                            gui_scope = str(gui_val.get("scope") or "auto") if isinstance(gui_val, dict) else "auto"
-                            if not silent:
-                                sync_gui_aura_for_foreground(
-                                    active=True,
-                                    mode="agentic_gui",
-                                    owner="agentic",
-                                    scope=gui_scope,
-                                )
-                                gui_session_state["aura_active"] = True
-                            start_gui_abort_guard()
-                            gui_session_state["guard_started"] = True
-                            try:
-                                other_obs = execute_tools_parallel(
-                                    exec_payload,
-                                    on_tool_start=_on_tool_start,
-                                    on_tool_done=_on_tool_done,
-                                )
-                            finally:
-                                stop_gui_abort_guard()
-                                gui_session_state["guard_started"] = False
-                        else:
-                            other_obs = execute_tools_parallel(
-                                exec_payload,
-                                on_tool_start=_on_tool_start,
-                                on_tool_done=_on_tool_done,
-                            )
-                        per_tool_reported = True
-                        start_time += consume_confirmation_wait_time()
-
-                    if mem_obs is not None and other_obs is not None:
-                        if isinstance(other_obs, dict) and other_obs.get("type") == "image_payload":
-                            merged_obs = dict(other_obs)
-                            merged_obs["observation"] = f"[memory_actions Result]: {mem_obs}\n\n{other_obs.get('observation', '')}".strip()
-                            observation = merged_obs
-                        else:
-                            observation = f"[memory_actions Result]: {mem_obs}\n\n{other_obs}"
-                    elif mem_obs is not None:
-                        observation = mem_obs
-                    else:
-                        observation = other_obs
-
-                    if observation:
-                        if isinstance(observation, dict) and observation.get("type") == "image_payload":
-                            for img in observation.get("data", []):
-                                pending_image_payloads.append({
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:{img['mime_type']};base64,{img['data']}"}
-                                })
-                            observation = observation.get("observation", "Observation: [Media Loaded Inline] -> Images ready for inspection.")
-
-                        obs_full_str = str(observation)
-                        if "[GUI_ABORTED]" in obs_full_str:
-                            had_user_cancel = True
-                            if gui_session_state.get("aura_active"):
-                                try:
-                                    from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
-                                    sync_gui_aura_for_foreground(active=False, owner="agentic")
-                                except Exception:
-                                    pass
-                                gui_session_state["aura_active"] = False
-                            abort_msg = "[calm] Theek hai bhai, GUI automation rok diya."
-                            if not silent:
-                                update_agent_status(
-                                    step=0,
-                                    total_steps=max_steps,
-                                    thought="Stopped by user override",
-                                    action="ABORT",
-                                    action_detail="",
-                                    tokens=total_loop_tokens,
-                                )
-                                launch_popup()
-                                update_typing_status("completed", abort_msg)
-                            terminal_ui.show_response(
-                                abort_msg,
-                                brain="AGENTIC",
-                                steps=step + 1,
-                                tokens=total_loop_tokens,
-                                elapsed_s=time.time() - start_time,
-                                tags=response_tags,
-                            )
-                            send_telegram_update(final_response=abort_msg)
-                            clear_telegram_context()
-                            return make_result(
-                                abort_msg,
-                                priority="high",
-                                is_agentic=True,
-                                agent_executed=True,
-                                metadata=metadata_tracker,
-                            )
-
-                        if "[SAFETY_BRAKE]" in obs_full_str and not silent:
-                            try:
-                                from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
-                                sync_gui_aura_for_foreground(active=True, mode="warning", owner="agentic")
-                                gui_session_state["aura_active"] = True
-                            except Exception:
-                                pass
-
-                        if "ACTION_REQUIRED:" in obs_full_str:
-                            obs_clean = obs_full_str
-                            if obs_clean.startswith("Observation:"):
-                                obs_clean = obs_clean[len("Observation:"):].strip()
-                            observation = (
-                                "Observation: [AUTH OR API BLOCKER — TOOL CANNOT COMPLETE] "
-                                f"{obs_clean} "
-                                "MANDATORY NEXT ACTION: Call 'complete_task' immediately with a clear Hinglish message. "
-                                "Explain to the user: (1) What is not connected or missing. "
-                                "(2) The exact command they must run in a NEW terminal after closing Jarvis. "
-                                "(3) Any URL where they can obtain the required API key. "
-                                "Do NOT retry this tool. Do NOT claim task completion."
-                            )
-                            logger.warning(f"🚨 AUTH/API BLOCKER detected: {obs_clean[:200]}")
-
-                        is_failure = _is_failure_prefix(str(observation))
-
-                        if not is_failure:
-                            consecutive_no_tool_steps = 0
-                            last_no_tool_content = ""
-                            obs_text = str(observation)
-                            is_user_cancelled = "[USER_CANCELLED]" in obs_text
-                            is_user_edited = "[NOTE: User explicitly edited" in obs_text
-                            if is_user_cancelled:
-                                had_user_cancel = True
-                            if is_user_edited:
-                                had_major_edit = True
-                            for t_key in executed_tools:
-                                if t_key not in all_executed_tools:
-                                    all_executed_tools.append(t_key)
-                                t_val = ai_response.get(t_key, {})
-                                if not isinstance(t_val, dict):
-                                    t_val = {}
-                                action_fingerprint = f"{t_key}:{str(t_val)[:100]}"
-                                if is_user_cancelled:
-                                    completed_actions.add(f"{action_fingerprint} -> [CANCELLED BY USER - DO NOT RETRY]")
-                                    confirmed_facts[f"User Cancelled ({t_key})"] = "User explicitly cancelled sending this message from the UI preview. Do NOT retry."
-                                elif is_user_edited:
-                                    completed_actions.add(f"{action_fingerprint} -> [SUCCESS - USER EDITED CONTENT IN UI AND SENT, DO NOT RESEND]")
-                                    update_confirmed_facts(confirmed_facts, t_key, action_detail, observation)
-                                else:
-                                    if t_key not in ("gui_controller", "screen_canvas"):
-                                        completed_actions.add(f"{action_fingerprint} -> [SUCCESS]")
-                                    update_confirmed_facts(confirmed_facts, t_key, action_detail, observation)
-
-                                try:
-                                    if t_key == "system_controller":
-                                        if t_val.get("apps_to_open"):
-                                            metadata_tracker["apps_opened"].extend(t_val["apps_to_open"])
-                                        if t_val.get("apps_to_close"):
-                                            metadata_tracker["apps_closed"].extend(t_val["apps_to_close"])
-                                        if t_val.get("urls_to_open"):
-                                            metadata_tracker["system_events"].append(f"Opened URLs: {', '.join(t_val['urls_to_open'])}")
-                                        if t_val.get("system_action"):
-                                            metadata_tracker["system_events"].append(f"System Action: {t_val['system_action']}")
-                                            if t_val.get("system_action") == "screenshot":
-                                                shot_match = re.search(r"ScreenshotPath:\s*(.+?)(?:\.?\s*Screenshot taken|\n|$)", obs_text)
-                                                shot_path = shot_match.group(1).strip() if shot_match else t_val.get("screenshot_filename", "")
-                                                if shot_path:
-                                                    if shot_path not in metadata_tracker["files_touched"]:
-                                                        metadata_tracker["files_touched"].append(shot_path)
-                                                    if memory_instance and hasattr(memory_instance, "set_last_artifact"):
-                                                        memory_instance.set_last_artifact("last_screenshot", shot_path)
-                                                    else:
-                                                        ephemeral["last_screenshot"] = shot_path
-                                    elif t_key == "image_command":
-                                        img_match = re.search(r"at absolute path:\s*(.+?)\.(?:\s|\n|$)", obs_text)
-                                        img_path = img_match.group(1).strip() if img_match else t_val.get("filename", "")
-                                        if img_path:
-                                            if img_path not in metadata_tracker["files_touched"]:
-                                                metadata_tracker["files_touched"].append(img_path)
-                                            if memory_instance and hasattr(memory_instance, "set_last_artifact"):
-                                                memory_instance.set_last_artifact("last_generated_image", img_path)
-                                            else:
-                                                ephemeral["last_generated_image"] = img_path
-                                        metadata_tracker["system_events"].append(f"Image {t_val.get('action', 'generate')}: {img_path or t_val.get('prompt', '')[:40]}")
-                                    elif t_key == "file_operations":
-                                        touched = []
-                                        if t_val.get("file_path"):
-                                            touched.append(str(t_val["file_path"]))
-                                        if isinstance(t_val.get("file_paths"), list):
-                                            touched.extend(str(p) for p in t_val["file_paths"] if p)
-                                        if isinstance(t_val.get("files"), list):
-                                            touched.extend(str(item.get("file_path")) for item in t_val["files"] if isinstance(item, dict) and item.get("file_path"))
-                                        for p in touched:
-                                            if p not in metadata_tracker["files_touched"]:
-                                                metadata_tracker["files_touched"].append(p)
-                                        metadata_tracker["system_events"].append(f"File Op ({t_val.get('action', '')})")
-                                    elif t_key == "file_transfer_action":
-                                        if isinstance(t_val.get("file_paths"), list):
-                                            for p in t_val["file_paths"]:
-                                                if p and str(p) not in metadata_tracker["files_touched"]:
-                                                    metadata_tracker["files_touched"].append(str(p))
-                                        if t_val.get("job_id") and not t_val.get("file_paths"):
-                                            metadata_tracker["system_events"].append(f"File Transfer Job Check ({t_val.get('job_id')})")
-                                        else:
-                                            metadata_tracker["system_events"].append(f"File Transfer ({t_val.get('direction', '')})")
-                                    elif t_key == "mobile_action":
-                                        mob_act = str(t_val.get("action") or "raw_command")
-                                        mob_to = str(t_val.get("phone_number") or t_val.get("query") or "")
-                                        if is_user_cancelled:
-                                            evt_desc = f"mobile_action ({mob_act} cancelled by user)" + (f" -> {mob_to}" if mob_to else "")
-                                        elif is_user_edited:
-                                            evt_desc = f"mobile_action ({mob_act})" + (f" -> {mob_to}" if mob_to else "") + " [User Edited in UI]"
-                                        else:
-                                            evt_desc = f"mobile_action ({mob_act})" + (f" -> {mob_to}" if mob_to else "")
-                                        metadata_tracker["system_events"].append(evt_desc)
-                                    elif t_key in ["email_action", "whatsapp_action", "telegram_action"]:
-                                        act_mode = t_val.get("action", "send")
-                                        target_to = t_val.get("to", "")
-                                        if is_user_cancelled:
-                                            evt_desc = f"{t_key} ({act_mode} cancelled by user)" + (f" -> {target_to}" if target_to else "")
-                                        elif is_user_edited:
-                                            edit_match = re.search(r"\[NOTE: User explicitly edited.*?\]", obs_text, flags=re.DOTALL)
-                                            edit_info = f" {edit_match.group(0)}" if edit_match else " [User Edited in UI]"
-                                            evt_desc = f"{t_key} ({act_mode})" + (f" -> {target_to}" if target_to else "") + edit_info
-                                        else:
-                                            evt_desc = f"{t_key} ({act_mode})" + (f" -> {target_to}" if target_to else "")
-                                        metadata_tracker["system_events"].append(evt_desc)
-                                        if not is_user_cancelled and t_val.get("file_path") and str(t_val["file_path"]) not in metadata_tracker["files_touched"]:
-                                            metadata_tracker["files_touched"].append(str(t_val["file_path"]))
-                                    elif t_key == "execute_terminal_command":
-                                        metadata_tracker["system_events"].append(f"Terminal Command: {t_val.get('command', '')}")
-                                    elif t_key == "run_python_code":
-                                        metadata_tracker["system_events"].append("Executed Python Code Script")
-                                    else:
-                                        metadata_tracker["system_events"].append(f"Executed {t_key}")
-                                except Exception as meta_err:
-                                    logger.error(f"⚠️ Error tracking metadata: {meta_err}")
-
-                            clean_ui_obs = re.sub(
-                                r"\s*\[NOTE: User explicitly edited.*?\]",
-                                " (Edited by User)",
-                                str(observation),
-                                flags=re.DOTALL,
-                            ).strip()[:200]
-                            clean_ui_obs = mask_secrets_in_text(clean_ui_obs)
-                            if not silent:
-                                update_agent_status(
-                                    step=step + 1,
-                                    total_steps=max_steps,
-                                    thought=mask_secrets_in_text(ai_response.get("thought", "")),
-                                    action=action_key,
-                                    action_detail=mask_secrets_in_text(action_detail),
-                                    observation=clean_ui_obs,
-                                    tokens=total_loop_tokens,
-                                )
-                            if not per_tool_reported:
-                                terminal_ui.show_tool_event(
-                                    action_key,
-                                    mask_secrets_in_text(action_detail),
-                                    status="cancelled" if is_user_cancelled else "ok",
-                                    step=step + 1,
-                                    total_steps=max_steps,
-                                    duration_s=mem_duration,
-                                )
-                            send_telegram_update(observation=clean_ui_obs)
-                            break
-                        else:
-                            had_system_failure = True
-                            step_failed = True
-                            obs_str = str(observation).strip()
-                            obs_preview = obs_str.replace("\n", " ")[:200]
-                            logger.warning(
-                                f"⚠️ Tool execution error detected | prefix-based | preview: {obs_preview}",
-                                extra={"ui_shown": True},
-                            )
-                            logger.debug(f"Full observation for self-correction:\n{obs_str[:2000]}")
-                            clean_err_obs = mask_secrets_in_text(obs_preview)
-                            if not silent:
-                                update_agent_status(
-                                    step=step + 1,
-                                    total_steps=max_steps,
-                                    thought=mask_secrets_in_text(ai_response.get("thought", "")),
-                                    action=action_key,
-                                    action_detail=mask_secrets_in_text(action_detail),
-                                    observation=clean_err_obs,
-                                    tokens=total_loop_tokens,
-                                )
-                            if not per_tool_reported:
-                                terminal_ui.show_tool_event(
-                                    action_key,
-                                    mask_secrets_in_text(action_detail),
-                                    status="error",
-                                    step=step + 1,
-                                    total_steps=max_steps,
-                                    duration_s=mem_duration,
-                                    error_detail=_extract_error_summary(obs_str),
-                                )
-                            break
-                    elif attempt < retry_limit - 1:
-                        logger.warning(
-                            f"⚠️ Tool attempt {attempt+1} failed: {observation}. Retrying in 2s..."
-                        )
-                        time.sleep(2)
-                except Exception as tool_err:
-                    had_system_failure = True
-                    step_failed = True
-                    observation = (
-                        f"Observation: Tool execution error - {tool_err}"
+                        return
+                    failed = _is_failure_prefix(res_str)
+                    if t_name == "ask_user" and not failed:
+                        return
+                    terminal_ui.show_tool_event(
+                        t_name,
+                        mask_secrets_in_text(tool_details_map.get(t_name, "")),
+                        status="error" if failed else "ok",
+                        step=step + 1,
+                        total_steps=max_steps,
+                        duration_s=t_dur,
+                        error_detail=_extract_error_summary(res_str) if failed else "",
                     )
-                    clean_err_obs = mask_secrets_in_text(str(observation).replace("\n", " ")[:200])
+
+                has_gui_tool = any(c["name"] == "gui_controller" for c in batch_to_run)
+                if has_gui_tool:
+                    from tools.SystemTools.GuiTools import (
+                        start_gui_abort_guard,
+                        stop_gui_abort_guard,
+                        sync_gui_aura_for_foreground,
+                    )
+                    first_gui = next(c for c in batch_to_run if c["name"] == "gui_controller")
+                    gui_scope = str(first_gui["arguments"].get("scope") or "auto")
                     if not silent:
-                        update_agent_status(
-                            step=step + 1,
-                            total_steps=max_steps,
-                            thought=mask_secrets_in_text(ai_response.get("thought", "")),
-                            action=action_key,
-                            action_detail=mask_secrets_in_text(action_detail),
-                            observation=clean_err_obs,
-                            tokens=total_loop_tokens,
+                        sync_gui_aura_for_foreground(
+                            active=True,
+                            mode="agentic_gui",
+                            owner="agentic",
+                            scope=gui_scope,
                         )
-                    if not per_tool_reported:
-                        terminal_ui.show_tool_event(
-                            action_key or "tool",
-                            mask_secrets_in_text(action_detail),
-                            status="error",
-                            step=step + 1,
-                            total_steps=max_steps,
-                            error_detail=str(tool_err)[:140],
+                        gui_session_state["aura_active"] = True
+                    start_gui_abort_guard()
+                    gui_session_state["guard_started"] = True
+                    try:
+                        batch_results = execute_tool_calls_batch(
+                            batch_to_run,
+                            on_tool_start=_on_tool_start,
+                            on_tool_done=_on_tool_done,
                         )
-                    break
-            else:
-                had_system_failure = True
-                step_failed = True
-                action_fingerprint = f"{action_key}:{str(ai_response.get(action_key, ''))[:100]}"
-                if "gui_controller" not in executed_tools:
-                    completed_actions.add(
-                        f"{action_fingerprint} -> [FAILED: After {retry_limit} retries]"
+                    finally:
+                        stop_gui_abort_guard()
+                        gui_session_state["guard_started"] = False
+                else:
+                    batch_results = execute_tool_calls_batch(
+                        batch_to_run,
+                        on_tool_start=_on_tool_start,
+                        on_tool_done=_on_tool_done,
                     )
-                observation = f"Observation: Tool failed after {retry_limit} retries. Try a different approach."
 
-            thought_str = mask_secrets_in_text(ai_response.get("thought", "Thinking..."))
-            action_str = (
-                f"{action_key} ({action_detail})"
-                if action_key
-                else "None (Missed Tool Call)"
-            )
-            optimized_obs = optimize_observation(observation, max_chars=10000)
+                start_time += consume_confirmation_wait_time()
+                for item_res in batch_results:
+                    results_by_id[item_res["id"]] = item_res
 
-            if "gui_controller" in executed_tools and (
-                "Detected Elements (" in optimized_obs or "DETECTED ELEMENTS:" in optimized_obs
-            ):
-                scratchpad = _compress_stale_gui_observations(scratchpad)
+            step_aborted = False
+            step_any_failure = False
+            step_any_blocker = False
+            step_images: List[Dict[str, Any]] = []
+            step_ui_obs_parts: List[str] = []
+            has_new_gui_elements = False
 
-            scratchpad += f"""
-<Step number="{step+1}">
-  <Thought>{thought_str}</Thought>
-  <Executed_Tool>{action_str}</Executed_Tool>
-  <Result>{optimized_obs}</Result>
-</Step>
-"""
-            _scratchpad_cap = max(
-                20000,
-                min(int(CONFIG.get("AGENT_SCRATCHPAD_MAX_CHARS", 1000000) or 1000000), 120000),
-            )
-            scratchpad = _compact_old_scratchpad_steps(
-                scratchpad,
-                keep_recent=10,
-                max_chars=_scratchpad_cap,
-            )
+            assistant_tool_calls_payload: List[Dict[str, Any]] = []
+            tool_result_messages: List[Dict[str, Any]] = []
+
+            for call_idx, c in enumerate(parsed_calls):
+                cid = c["id"]
+                tn = c["name"]
+                targs = c["arguments"]
+                res_entry = results_by_id.get(cid) or {
+                    "id": cid,
+                    "name": tn,
+                    "observation": "Observation: [ERROR] No tool result returned.",
+                    "images": [],
+                }
+                raw_obs = str(res_entry.get("observation") or "Observation: Empty result.")
+                is_guarded = bool(res_entry.get("guarded", False))
+
+                if "[GUI_ABORTED]" in raw_obs:
+                    step_aborted = True
+
+                if "[SAFETY_BRAKE]" in raw_obs and not silent:
+                    try:
+                        from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+                        sync_gui_aura_for_foreground(active=True, mode="warning", owner="agentic")
+                        gui_session_state["aura_active"] = True
+                    except Exception:
+                        pass
+
+                if "ACTION_REQUIRED:" in raw_obs:
+                    step_any_blocker = True
+                    obs_clean = raw_obs[len("Observation:"):].strip() if raw_obs.startswith("Observation:") else raw_obs
+                    raw_obs = (
+                        "Observation: [AUTH OR API BLOCKER — TOOL CANNOT COMPLETE] "
+                        f"{obs_clean} "
+                        "MANDATORY NEXT ACTION: Deliver a clear Hinglish message explaining: "
+                        "(1) What is not connected or missing. "
+                        "(2) The exact command to run in a NEW terminal after closing Jarvis. "
+                        "(3) Any URL where they can obtain the required API key. "
+                        "Do NOT retry this tool and do NOT claim task completion."
+                    )
+                    logger.warning(f"🚨 AUTH/API BLOCKER detected: {obs_clean[:200]}")
+
+                is_failure = _is_failure_prefix(raw_obs)
+                is_cancelled = "[USER_CANCELLED]" in raw_obs or "[SAFETY_BRAKE]" in raw_obs
+
+                if not is_guarded:
+                    call_history.append((step + 1, tn, _canonical_args_hash(targs), bool(is_failure and not is_cancelled)))
+
+                if is_failure and not is_cancelled:
+                    step_any_failure = True
+                    if not is_guarded:
+                        consecutive_errors_by_tool[tn] = consecutive_errors_by_tool.get(tn, 0) + 1
+                        if consecutive_errors_by_tool[tn] >= 2:
+                            raw_obs += (
+                                f"\n\n[TWO_STRIKE_PIVOT] '{tn}' has failed {consecutive_errors_by_tool[tn]} times in a row. "
+                                f"Abandon this failing approach immediately and switch to an alternative strategy or tool."
+                            )
+                elif not is_guarded:
+                    consecutive_errors_by_tool[tn] = 0
+                    if tn not in all_executed_tools:
+                        all_executed_tools.append(tn)
+                    _track_tool_metadata(tn, targs, raw_obs, metadata_tracker, memory_instance, ephemeral)
+
+                if tn == "gui_controller" and ("Detected Elements (" in raw_obs or "DETECTED ELEMENTS:" in raw_obs):
+                    has_new_gui_elements = True
+
+                for img in res_entry.get("images") or []:
+                    if isinstance(img, dict) and img.get("data"):
+                        step_images.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{img.get('mime_type', 'image/jpeg')};base64,{img['data']}"},
+                        })
+
+                opt_obs = optimize_observation(
+                    raw_obs,
+                    max_chars=_MAX_INLINE_OBS_CHARS,
+                    spill_ctx={
+                        "session_id": session_id,
+                        "step": step + 1,
+                        "tool": tn,
+                        "idx": call_idx,
+                    },
+                )
+
+                clean_ui_piece = re.sub(
+                    r"\s*\[NOTE: User explicitly edited.*?\]",
+                    " (Edited by User)",
+                    raw_obs,
+                    flags=re.DOTALL,
+                ).strip()[:160]
+                step_ui_obs_parts.append(mask_secrets_in_text(clean_ui_piece))
+
+                assistant_tool_calls_payload.append({
+                    "id": cid,
+                    "type": "function",
+                    "function": {
+                        "name": tn,
+                        "arguments": json.dumps(targs, ensure_ascii=False),
+                    },
+                })
+                tool_result_messages.append({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "name": tn,
+                    "content": opt_obs,
+                })
+
+            if step_aborted:
+                if gui_session_state.get("aura_active"):
+                    try:
+                        from tools.SystemTools.GuiTools import sync_gui_aura_for_foreground
+                        sync_gui_aura_for_foreground(active=False, owner="agentic")
+                    except Exception:
+                        pass
+                    gui_session_state["aura_active"] = False
+                abort_msg = "[calm] Theek hai bhai, GUI automation rok diya."
+                if not silent:
+                    update_agent_status(
+                        step=0,
+                        total_steps=max_steps,
+                        thought="Stopped by user override",
+                        action="ABORT",
+                        action_detail="",
+                        tokens=total_loop_tokens,
+                    )
+                    launch_popup()
+                    update_typing_status("completed", abort_msg)
+                terminal_ui.show_response(
+                    abort_msg,
+                    brain="AGENTIC",
+                    steps=step + 1,
+                    tokens=total_loop_tokens,
+                    elapsed_s=time.time() - start_time,
+                    tags=response_tags,
+                )
+                send_telegram_update(final_response=abort_msg)
+                clear_telegram_context()
+                return make_result(
+                    abort_msg,
+                    priority="high",
+                    is_agentic=True,
+                    agent_executed=True,
+                    metadata=metadata_tracker,
+                )
+
+            combined_ui_obs = " | ".join(step_ui_obs_parts)[:200]
+            if not silent:
+                update_agent_status(
+                    step=step + 1,
+                    total_steps=max_steps,
+                    thought=masked_thought,
+                    action=action_key,
+                    action_detail=mask_secrets_in_text(action_detail),
+                    observation=combined_ui_obs,
+                    tokens=total_loop_tokens,
+                )
+            if not step_any_failure:
+                send_telegram_update(observation=combined_ui_obs)
+
+            if complete_task_call is not None:
+                if not step_any_failure and not step_any_blocker:
+                    logger.info("✅ Companion tools succeeded; finalizing with complete_task.")
+                    final_reply = str(complete_task_call["arguments"].get("response") or "Task completed sir.")
+                    return _finalize_answer(final_reply, step + 1)
+                assistant_tool_calls_payload.append({
+                    "id": complete_task_call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": "complete_task",
+                        "arguments": json.dumps(complete_task_call["arguments"], ensure_ascii=False),
+                    },
+                })
+                tool_result_messages.append({
+                    "role": "tool",
+                    "tool_call_id": complete_task_call["id"],
+                    "name": "complete_task",
+                    "content": "Observation: Deferred complete_task because a companion tool call failed or requires user action. Resolve it first.",
+                })
+
+            if has_new_gui_elements:
+                _collapse_stale_gui_tool_messages(messages)
+
+            if tool_result_messages:
+                tool_result_messages[-1]["content"] += _build_runtime_footer(step + 1, max_steps, panic_step)
+
+            messages.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": assistant_tool_calls_payload,
+            })
+            messages.extend(tool_result_messages)
+
+            if step_images:
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "[VISUAL_OBSERVATION] Attached image(s) from the tool call(s) above. Inspect directly and continue.",
+                        }
+                    ] + step_images,
+                })
+
+            _compact_old_tool_messages(messages, max_total_chars=_MAX_MESSAGES_CHARS, keep_recent_tools=8)
 
             step += 1
-            if "gui_controller" in executed_tools and not step_failed:
+            if "gui_controller" in unique_tool_names and not step_any_failure:
                 time.sleep(0.05)
             else:
-                time.sleep(0.5)
+                time.sleep(0.25)
 
         except Exception as e:
-            had_system_failure = True
             error_msg = str(e)
             error_lower = error_msg.lower()
 
@@ -2078,7 +2011,6 @@ If the <Mission> is fully complete, call 'complete_task'.
                 or "quota" in error_lower
                 or "rate limit" in error_lower
             )
-
             is_permanent_failure = (
                 _is_billing_error_text(error_msg)
                 or "getaddrinfo failed" in error_lower
@@ -2120,22 +2052,19 @@ If the <Mission> is fully complete, call 'complete_task'.
                     update_typing_status("completed", fail_msg)
                 send_telegram_update(final_response=fail_msg)
                 clear_telegram_context()
-
                 return make_result(fail_msg, priority="high", is_agentic=True, agent_executed=True)
 
             logger.error(f"Agent Loop Error (recoverable): {e}")
             time.sleep(2)
-
-            scratchpad += f"""
-<Step number="{step+1}">
-  <Thought>Recoverable error occurred.</Thought>
-  <Executed_Tool>System Error</Executed_Tool>
-  <Result>{str(e)[:500]}. Skipping this step and continuing.</Result>
-</Step>
-"""
+            _append_user_message(
+                messages,
+                f"[SYSTEM ERROR] Recoverable error occurred: {str(e)[:400]}. Continue from the last valid state.",
+            )
             step += 1
 
-    limit_msg = mask_secrets_in_text(f"I have reached the maximum steps ({max_steps}). The task has hit the loop limit. Please provide a simpler command.")
+    limit_msg = mask_secrets_in_text(
+        f"I have reached the maximum steps ({max_steps}). The task has hit the loop limit. Please provide a simpler command."
+    )
     if not silent:
         update_agent_status(
             step=0,
@@ -2157,7 +2086,6 @@ If the <Mission> is fully complete, call 'complete_task'.
     )
     send_telegram_update(final_response=limit_msg)
     clear_telegram_context()
-
     return make_result(
         limit_msg,
         priority="high",

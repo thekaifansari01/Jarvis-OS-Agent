@@ -61,7 +61,20 @@ class ContextMemory:
     )
 
     _SELF_PRONOUN_PATTERN = re.compile(
-        r"\b(mai|main|mein|hum|mujhe|mera|meri|mere|hu|hun|i|my|me)\b",
+        r"\b(mai|main|hum|mujhe|mera|meri|mere|hu|hun|hoon|i|my|me)\b",
+        re.IGNORECASE,
+    )
+
+    _MEIN_SELF_PATTERN = re.compile(
+        r"(?:^|[.!?,]\s*|\b(?:aur|and|lekin|but|ki|that)\s+)mein\b|"
+        r"\bmein\s+(?:hu|hun|hoon|ek|a|rehta|rehti|padhta|padhti|kaam|karta|karti|kar\s+raha|kar\s+rahi|bana\s+raha|bana\s+rahi|se\s+hu|se\s+hun|se\s+hoon)\b",
+        re.IGNORECASE,
+    )
+
+    _NON_FACT_SELF_PHRASES = re.compile(
+        r"\b(?:mera|meri|mere|my)\s+(?:(?:is|ye|yeh|current|active|open|visible)\s+)?"
+        r"(?:screen|desktop|window|tab|tabs|browser|page|site|website|button|box|bar|input|cursor|mouse|canvas|overlay)\b|"
+        r"\b(?:mujhe|mujhko)\s+(?:batao|bata|btado|bata\s*do|bata\s+dena|dikhao|dikha|dikha\s*do|sunao|padho|de\s*do)\b",
         re.IGNORECASE,
     )
 
@@ -165,7 +178,11 @@ class ContextMemory:
         if self._EXPLICIT_PERMANENT_PATTERN.search(cleaned):
             return False
 
-        has_self_ref = bool(self._SELF_PRONOUN_PATTERN.search(cleaned))
+        cleaned_fact_view = self._NON_FACT_SELF_PHRASES.sub(" ", cleaned)
+        has_self_ref = bool(
+            self._SELF_PRONOUN_PATTERN.search(cleaned_fact_view)
+            or self._MEIN_SELF_PATTERN.search(cleaned_fact_view)
+        )
 
         if re.match(
             r"^(hi|hello|hey|namaste|sup|whatsup|what'?s\s+up|hola|salam|good\s+(morning|evening|afternoon|night))[\s!?.,]*$",
@@ -182,6 +199,8 @@ class ContextMemory:
         command_verb_pattern = re.compile(
             r"\b(open|kholo|khol|close|band|play|chalao|bajao|send|bhej\w*|write|likho|likh|"
             r"run|execute|search|find|check|screenshot|volume|brightness|lock|sleep|mute|unmute|"
+            r"banao|bnao|bana|dikhao|dikha|lagao|laga|draw|circle|arrow|highlight|spotlight|"
+            r"verify|pause|resume|reset|hatao|hata|clear|save|"
             r"click|type|enter|scroll|press|hotkey|focus|switch|tab|tabs|kro|karo|kardo|maar|daba|dabao|again|dobara|dubara)\b",
             re.IGNORECASE,
         )
@@ -192,7 +211,7 @@ class ContextMemory:
         )
 
         if command_verb_pattern.search(cleaned):
-            if self._is_force_include(message) or explicit_self_pattern.search(cleaned):
+            if self._is_force_include(message) or explicit_self_pattern.search(cleaned_fact_view):
                 return False
             return True
 
@@ -1577,22 +1596,28 @@ Return STRICT JSON:
 }}"""
 
             last_error = None
+            use_json_mode = True
 
             for attempt in range(3):
                 try:
-                    response = self.ltm_client.chat.completions.create(
-                        model=LTM_EXTRACTION_MODEL,
-                        messages=[
+                    req_kwargs = {
+                        "model": LTM_EXTRACTION_MODEL,
+                        "messages": [
                             {"role": "system", "content": "You are a precise hybrid memory extraction engine. Output strictly valid JSON."},
                             {"role": "user", "content": prompt},
                         ],
-                        temperature=0.0,
-                        max_tokens=800,
-                        response_format={"type": "json_object"},
-                    )
-                    raw_text = response.choices[0].message.content.strip()
+                        "temperature": 0.0,
+                        "max_tokens": 800,
+                    }
+                    if use_json_mode:
+                        req_kwargs["response_format"] = {"type": "json_object"}
+                    response = self.ltm_client.chat.completions.create(**req_kwargs)
+                    raw_text = (response.choices[0].message.content or "").strip()
                     logger.info(f"Extraction raw LLM output (first 600 chars): {raw_text[:600]}")
-                    clean_text = re.sub(r"^```json\n|```$", "", raw_text, flags=re.MULTILINE).strip()
+                    clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
+                    json_match = re.search(r"(\{.*\})", clean_text, re.DOTALL)
+                    if json_match:
+                        clean_text = json_match.group(1).strip()
                     data = json.loads(clean_text)
 
                     is_task = data.get("is_current_task_instruction") is True
@@ -1686,6 +1711,14 @@ Return STRICT JSON:
 
                 except Exception as e:
                     last_error = e
+                    err_low = str(e).lower()
+                    if use_json_mode and (
+                        "failed to generate json" in err_low
+                        or "failed to validate json" in err_low
+                        or "json_validate_failed" in err_low
+                        or "response_format" in err_low
+                    ):
+                        use_json_mode = False
                     logger.error(f"Hybrid Memory API error (attempt {attempt + 1}/3): {e}")
                     if attempt < 2:
                         time.sleep(1)

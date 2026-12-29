@@ -47,6 +47,8 @@ DOMAIN_PROMPT_REGISTRY = {
 
 _CREATOR_REGEX = re.compile(
     r"\b(who\s+(?:made|created|built|developed|designed)\s+you|"
+    r"who\s+are\s+you|about\s+yourself|introduce\s+yourself|"
+    r"apne\s+ba?are\s+mein|tum\s+kaun\s+ho|tu\s+kaun\s+hai|"
     r"your\s+(?:creator|developer|maker|founder|architect|owner)|"
     r"kisne\s+(?:banaya|bnaya|develop\s+kiya|code\s+kiya)|"
     r"kon\s+banaya|kaun\s+banaya|tumhara\s+creator|tera\s+creator|"
@@ -97,7 +99,7 @@ def infer_domains_from_command(command: str) -> List[str]:
 
     has_real_gui_signal = bool(
         re.search(
-            r"\b(click|double\s*click|right\s*click|scroll|drag|gui|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key))\b",
+            r"\b(click|double\s*click|right\s*click|scroll|drag|gui|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key)|note\s*pad|ms\s*paint|word\s*pad)\b",
             cmd,
         )
         or (not is_canvas_cmd and re.search(r"\b(on\s+screen|screen\s+p(?:ar|e))\b", cmd))

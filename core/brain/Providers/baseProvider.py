@@ -341,44 +341,53 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         if not tools_list:
             return []
 
-        sig_names: List[str] = []
+        builtin_funcs: List[Any] = []
+        mcp_funcs: List[Any] = []
         for tool_wrapper in tools_list:
             if hasattr(tool_wrapper, "function_declarations") and tool_wrapper.function_declarations:
                 for func in tool_wrapper.function_declarations:
-                    sig_names.append(str(getattr(func, "name", "")))
-        sig = tuple(sig_names)
+                    fname = str(getattr(func, "name", "") or "")
+                    if not fname:
+                        continue
+                    if fname.startswith("mcp__"):
+                        mcp_funcs.append(func)
+                    else:
+                        builtin_funcs.append(func)
+
+        builtin_funcs.sort(key=lambda f: str(getattr(f, "name", "")))
+        mcp_funcs.sort(key=lambda f: str(getattr(f, "name", "")))
+        ordered_funcs = builtin_funcs + mcp_funcs
+        sig = tuple(str(getattr(f, "name", "")) for f in ordered_funcs)
 
         if self._converted_tools_cache is not None and self._converted_tools_sig == sig:
             return self._converted_tools_cache
 
         openai_tools: List[Dict[str, Any]] = []
         try:
-            for tool_wrapper in tools_list:
-                if hasattr(tool_wrapper, "function_declarations") and tool_wrapper.function_declarations:
-                    for func in tool_wrapper.function_declarations:
-                        params = getattr(func, "parameters", None)
-                        if params is not None:
-                            openai_params = self._convert_schema(params)
-                            openai_params.setdefault("type", "object")
-                            openai_params.setdefault("properties", {})
-                            openai_params.setdefault("required", [])
-                        else:
-                            openai_params = {
-                                "type": "object",
-                                "properties": {},
-                                "required": [],
-                            }
+            for func in ordered_funcs:
+                params = getattr(func, "parameters", None)
+                if params is not None:
+                    openai_params = self._convert_schema(params)
+                    openai_params.setdefault("type", "object")
+                    openai_params.setdefault("properties", {})
+                    openai_params.setdefault("required", [])
+                else:
+                    openai_params = {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    }
 
-                        openai_tools.append(
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": func.name,
-                                    "description": func.description or "",
-                                    "parameters": openai_params,
-                                },
-                            }
-                        )
+                openai_tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": func.name,
+                            "description": func.description or "",
+                            "parameters": openai_params,
+                        },
+                    }
+                )
 
             self._converted_tools_cache = openai_tools
             self._converted_tools_sig = sig
@@ -561,7 +570,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
 
     def _format_complete_tool_calls(self, raw_tool_calls: List[Any]) -> List[Dict[str, Any]]:
         formatted: List[Dict[str, Any]] = []
-        for tc in raw_tool_calls or []:
+        for idx, tc in enumerate(raw_tool_calls or []):
             if not isinstance(tc, dict):
                 continue
             fn = tc.get("function")
@@ -570,12 +579,22 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             name = fn.get("name") or ""
             if not name:
                 continue
+            raw_args = fn.get("arguments", "")
+            raw_str = (
+                json.dumps(raw_args, ensure_ascii=False)
+                if isinstance(raw_args, dict)
+                else str(raw_args if raw_args is not None else "")
+            )
+            tc_id = str(tc.get("id") or f"call_{idx}_{int(time.time() * 1000) % 100000}")
             formatted.append(
                 {
+                    "id": tc_id,
+                    "type": "function",
                     "function": {
                         "name": name,
-                        "arguments": self._safe_parse_arguments(fn.get("arguments", "")),
-                    }
+                        "arguments": self._safe_parse_arguments(raw_args),
+                        "raw_arguments": raw_str,
+                    },
                 }
             )
         return formatted
@@ -930,14 +949,18 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                     tc_data = accumulated_tool_calls[idx]
                     if not tc_data["name"]:
                         continue
+                    tc_id = str(tc_data.get("id") or f"call_{idx}_{int(time.time() * 1000) % 100000}")
                     formatted_tool_calls.append(
                         {
+                            "id": tc_id,
+                            "type": "function",
                             "function": {
                                 "name": tc_data["name"],
                                 "arguments": self._safe_parse_arguments(
                                     tc_data["arguments"]
                                 ),
-                            }
+                                "raw_arguments": tc_data["arguments"],
+                            },
                         }
                     )
                 yield {
