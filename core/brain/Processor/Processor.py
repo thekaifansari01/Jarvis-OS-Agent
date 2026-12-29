@@ -265,7 +265,10 @@ class GenericSemanticRouter:
         except Exception as e:
             logger.warning(f"Router API failed ({e}). Attempting Fast Brain (Tier 2) fallback...")
             try:
-                if FAST_BRAIN_API_KEY:
+                from core.brain.Processor.FastBrain import is_provider_in_cooldown, mark_provider_cooldown
+                if FAST_BRAIN_API_KEY and is_provider_in_cooldown(FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL):
+                    logger.info("Skipping Tier 2 Router (Fast Brain provider in cooldown) -> Local Regex Fallback.")
+                elif FAST_BRAIN_API_KEY:
                     fallback_session = requests.Session()
                     fallback_session.headers.update({
                         "Authorization": f"Bearer {FAST_BRAIN_API_KEY}",
@@ -296,6 +299,8 @@ class GenericSemanticRouter:
                         )
                         return parsed_fb
                     else:
+                        if response_fb.status_code == 402 or "daily token limit" in (response_fb.text or "").lower():
+                            mark_provider_cooldown(FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL, 600.0)
                         logger.warning(f"Tier 2 Router API non-200 status ({response_fb.status_code}): {response_fb.text[:100]}")
             except Exception as e2:
                 logger.warning(f"Tier 2 Router API failed ({e2}). Switching to Local Regex Fallback (Tier 3).")

@@ -47,6 +47,7 @@ _VISION_UNSUPPORTED_KEYS = set()
 _VISION_TOOLS_UNSUPPORTED_KEYS = set()
 _PROVIDER_COOLDOWN_UNTIL: Dict[Tuple[str, str], float] = {}
 _PROVIDER_COOLDOWN_SECONDS = 60.0
+_BILLING_COOLDOWN_SECONDS = 600.0
 _LIVE_VISION_UNTIL = 0.0
 _LIVE_VISION_AURA_TIMER = None
 
@@ -484,6 +485,35 @@ def _mark_provider_cooldown(endpoint: str, model: str, seconds: float = _PROVIDE
     key = _provider_key(endpoint, model)
     with _STATE_LOCK:
         _PROVIDER_COOLDOWN_UNTIL[key] = time.monotonic() + float(seconds)
+
+
+def mark_provider_cooldown(endpoint: str, model: str, seconds: float = _PROVIDER_COOLDOWN_SECONDS) -> None:
+    _mark_provider_cooldown(endpoint, model, seconds)
+
+
+def is_provider_in_cooldown(endpoint: str, model: str) -> bool:
+    key = _provider_key(endpoint, model)
+    with _STATE_LOCK:
+        until = _PROVIDER_COOLDOWN_UNTIL.get(key, 0.0)
+    return time.monotonic() < until
+
+
+def _is_billing_error(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    return any(
+        m in low
+        for m in (
+            "402",
+            "payment required",
+            "daily token limit",
+            "trial_expired",
+            "trial has expired",
+            "insufficient_quota",
+            "insufficient_balance",
+            "credit balance",
+            "billing",
+        )
+    )
 
 
 def _get_ordered_providers() -> List[Tuple[Any, str, str, str]]:
@@ -1194,13 +1224,15 @@ def _invoke_fast_llm(
                         continue
                     raise
 
-                if _is_failover_error(err_str) and (spec_idx + 1 < total_specs):
-                    _mark_provider_cooldown(endpoint, model, _PROVIDER_COOLDOWN_SECONDS)
-                    next_model = ordered_specs[spec_idx + 1][2]
-                    logger.warning(
-                        f"⚡ Fast Brain '{label}' ({model}) hit {err_str[:90]} — instant failover to {next_model}."
-                    )
-                    break
+                if _is_failover_error(err_str):
+                    cd_sec = _BILLING_COOLDOWN_SECONDS if _is_billing_error(err_str) else _PROVIDER_COOLDOWN_SECONDS
+                    _mark_provider_cooldown(endpoint, model, cd_sec)
+                    if spec_idx + 1 < total_specs:
+                        next_model = ordered_specs[spec_idx + 1][2]
+                        logger.warning(
+                            f"⚡ Fast Brain '{label}' ({model}) hit {err_str[:90]} (cooldown {int(cd_sec)}s) — instant failover to {next_model}."
+                        )
+                        break
 
                 raise
 

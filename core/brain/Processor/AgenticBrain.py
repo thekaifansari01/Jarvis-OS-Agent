@@ -71,6 +71,7 @@ _FINAL_EMOTION_TAGS = frozenset({
     "reassuring", "enthusiastic", "concerned", "witty", "direct",
     "analytical", "sharp", "polite", "professional", "relieved",
     "grateful", "encouraging", "gentle", "firm", "alert",
+    "satisfied", "pleased", "informative", "upbeat", "bright",
 })
 
 _EMOTION_PREFIX_RE = re.compile(r"^\s*\[([a-zA-Z_-]{2,24})\]\s*(.+)", re.DOTALL)
@@ -135,18 +136,26 @@ def _is_natural_final_reply(
     consecutive_no_tool_steps: int,
 ) -> bool:
     stripped = (raw_content or "").strip()
-    if not stripped or _looks_like_planning_or_stalling(stripped):
+    if not stripped:
         return False
     if _is_implicit_final_reply(stripped):
         return True
+    body_for_check = stripped
+    tag_match = _EMOTION_PREFIX_RE.match(stripped)
+    if tag_match:
+        tag = tag_match.group(1).strip().lower()
+        if tag in _FINAL_EMOTION_TAGS:
+            body_for_check = tag_match.group(2).strip()
+    if not body_for_check or _looks_like_planning_or_stalling(body_for_check):
+        return False
     if prev_no_tool_content:
         cur_norm = re.sub(r"\s+", " ", stripped).lower()
         prev_norm = re.sub(r"\s+", " ", prev_no_tool_content).lower()
-        if cur_norm == prev_norm and len(stripped) >= 4:
+        if cur_norm == prev_norm and len(body_for_check) >= 4:
             return True
-    if has_executed_tools and len(stripped) >= 12:
+    if has_executed_tools and len(body_for_check) >= 12:
         return True
-    if len(stripped) >= 45 or (consecutive_no_tool_steps >= 1 and len(stripped) >= 12):
+    if len(body_for_check) >= 45 or (consecutive_no_tool_steps >= 1 and len(body_for_check) >= 12):
         return True
     return False
 
@@ -239,6 +248,43 @@ def _is_failure_prefix(text: str) -> bool:
     return head_lower.startswith(failure_markers)
 
 
+_MCP_RESULT_SECTION_RE = re.compile(r"###\s*Result\s*\n(.*?)(?=\n###\s|\Z)", re.DOTALL | re.IGNORECASE)
+_TRIVIAL_EMPTY_VALUES = frozenset({"", "[]", "{}", "null", "none", "undefined", "false", '""', "''"})
+_LOW_YIELD_PHRASES = (
+    "no results found",
+    "found nothing",
+    "found no matching",
+    "no data found",
+    "no matching",
+    "empty result",
+    "0 results",
+    "returned empty",
+)
+
+
+def _is_low_yield_observation(obs_text: str) -> bool:
+    payload = str(obs_text or "").strip()
+    if not payload:
+        return True
+    if payload.startswith("Observation:"):
+        payload = payload[len("Observation:"):].strip()
+    payload = re.sub(r"^\[MCP(?::[^\]]+)?\]\s*", "", payload, flags=re.IGNORECASE).strip()
+    if not payload:
+        return True
+
+    res_match = _MCP_RESULT_SECTION_RE.search(payload)
+    core = res_match.group(1).strip() if res_match else payload
+    core = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", core, flags=re.MULTILINE).strip()
+    core_norm = re.sub(r"\s+", "", core).lower()
+    if core_norm in _TRIVIAL_EMPTY_VALUES:
+        return True
+    if len(core) <= 220:
+        low = core.lower()
+        if any(phrase in low for phrase in _LOW_YIELD_PHRASES):
+            return True
+    return False
+
+
 def _spill_text_to_file(text: str, spill_ctx: Dict[str, Any]) -> Optional[str]:
     try:
         os.makedirs(_SPILL_DIR, exist_ok=True)
@@ -273,6 +319,8 @@ def optimize_observation(
     total_chars = len(text_str)
     total_lines = text_str.count("\n") + 1
     spill_path = _spill_text_to_file(text_str, spill_ctx) if isinstance(spill_ctx, dict) else None
+    if spill_path and isinstance(spill_ctx, dict):
+        spill_ctx["spill_path"] = spill_path
 
     if "Vault Search Results" in text_str:
         lines = text_str.split("\n")
@@ -309,11 +357,17 @@ def optimize_observation(
     omitted = max(0, total_chars - head_budget - tail_budget)
 
     if spill_path:
-        footer = (
-            f"\n\n[OUTPUT SPILLED TO FILE: {total_chars} chars, {total_lines} lines -> '{spill_path}'. "
-            f"Do NOT re-run this tool for the same data; inspect or search specific slices via "
-            f"file_operations(action='view', file_path='{spill_path}', start_line=..., end_line=...) or run_python_code.]"
-        )
+        if total_lines > 400 or total_chars > 20000:
+            footer = (
+                f"\n\n[OUTPUT SPILLED TO FILE: {total_chars} chars, {total_lines} lines -> '{spill_path}'. "
+                f"Do NOT re-run this tool and do NOT paginate this huge file with file_operations(view). "
+                f"Extract the exact matching items/prices/links in ONE step using run_python_code to read and filter '{spill_path}'.]"
+            )
+        else:
+            footer = (
+                f"\n\n[OUTPUT SPILLED TO FILE: {total_chars} chars, {total_lines} lines -> '{spill_path}'. "
+                f"Do NOT re-run this tool for the same data; read or filter '{spill_path}' via run_python_code or file_operations(action='view').]"
+            )
     else:
         footer = ""
 
@@ -1023,6 +1077,10 @@ def _run_agentic_loop_core(
     all_executed_tools: List[str] = []
     call_history: List[Tuple[int, str, str, bool]] = []
     consecutive_errors_by_tool: Dict[str, int] = {}
+    consecutive_low_yield_by_tool: Dict[str, int] = {}
+    same_tool_streak_name = ""
+    same_tool_streak_count = 0
+    last_spilled_file = ""
     consecutive_provider_failures = 0
     consecutive_no_tool_steps = 0
     last_no_tool_content = ""
@@ -1155,81 +1213,99 @@ def _run_agentic_loop_core(
                         last_finish_reason = ""
                         last_ui_update = 0.0
 
-                        for chunk in current_provider.generate_stream(
+                        rem_budget_s = max(20.0, float(timeout_seconds) - (time.time() - start_time))
+                        turn_wall_timeout = min(120.0, rem_budget_s)
+                        stream_gen = current_provider.generate_stream(
                             messages=req_messages,
                             tools=native_tools,
                             temperature=0.1,
                             max_tokens=16384,
-                        ):
-                            if chunk.get("error"):
-                                raise Exception(chunk["error"])
+                            wall_timeout=turn_wall_timeout,
+                        )
+                        try:
+                            for chunk in stream_gen:
+                                if is_shutdown():
+                                    break
+                                if (time.time() - start_time) > timeout_seconds:
+                                    raise TimeoutError("Agent loop timeout exceeded during stream")
+                                if chunk.get("error"):
+                                    raise Exception(chunk["error"])
 
-                            fr = chunk.get("finish_reason", "")
-                            if fr:
-                                last_finish_reason = str(fr)
+                                fr = chunk.get("finish_reason", "")
+                                if fr:
+                                    last_finish_reason = str(fr)
 
-                            rc = chunk.get("reasoning_content", "")
-                            if rc:
-                                raw_thought_text += rc
-                                rc_pending += rc
-                                ui_dirty = True
+                                rc = chunk.get("reasoning_content", "")
+                                if rc:
+                                    raw_thought_text += rc
+                                    rc_pending += rc
+                                    ui_dirty = True
 
-                            ct = chunk.get("content", "")
-                            if ct:
-                                content_text += ct
-                                ct_pending += ct
-                                ui_dirty = True
+                                ct = chunk.get("content", "")
+                                if ct:
+                                    content_text += ct
+                                    ct_pending += ct
+                                    ui_dirty = True
 
-                            tcd = chunk.get("tool_call_delta", "")
-                            if tcd:
-                                tool_delta_text += tcd
-                                tcd_pending += tcd
-                                ui_dirty = True
+                                tcd = chunk.get("tool_call_delta", "")
+                                if tcd:
+                                    tool_delta_text += tcd
+                                    tcd_pending += tcd
+                                    ui_dirty = True
 
-                            active_tools = chunk.get("active_tools")
-                            if active_tools:
-                                streaming_tool_names = active_tools
-                                ui_dirty = True
+                                active_tools = chunk.get("active_tools")
+                                if active_tools:
+                                    streaming_tool_names = active_tools
+                                    ui_dirty = True
 
-                            if ui_dirty and not silent:
-                                now = time.monotonic()
-                                if (now - last_ui_update) >= 0.08:
-                                    if rc_pending:
-                                        thought_tokens += count_tokens(rc_pending)
-                                        rc_pending = ""
-                                    if ct_pending:
-                                        content_tokens += count_tokens(ct_pending)
-                                        ct_pending = ""
-                                    if tcd_pending:
-                                        tool_delta_tokens += count_tokens(tcd_pending)
-                                        tcd_pending = ""
-                                    live_tokens = (
-                                        total_loop_tokens
-                                        + thought_tokens
-                                        + content_tokens
-                                        + tool_delta_tokens
-                                    )
-                                    live_thought = raw_thought_text.strip() or content_text.strip()
-                                    if live_thought:
-                                        display_thought = mask_secrets_in_text(live_thought)
-                                    elif streaming_tool_names:
-                                        display_thought = f"Preparing tool: {', '.join(streaming_tool_names)}..."
-                                    else:
-                                        display_thought = "Thinking..."
-                                    update_agent_status(
-                                        step=step + 1,
-                                        total_steps=max_steps,
-                                        thought=display_thought,
-                                        action="THINKING",
-                                        action_detail=", ".join(streaming_tool_names) if streaming_tool_names else "",
-                                        tokens=live_tokens,
-                                    )
-                                    last_ui_update = now
-                                    ui_dirty = False
+                                if ui_dirty and not silent:
+                                    now = time.monotonic()
+                                    if (now - last_ui_update) >= 0.08:
+                                        if rc_pending:
+                                            thought_tokens += count_tokens(rc_pending)
+                                            rc_pending = ""
+                                        if ct_pending:
+                                            content_tokens += count_tokens(ct_pending)
+                                            ct_pending = ""
+                                        if tcd_pending:
+                                            tool_delta_tokens += count_tokens(tcd_pending)
+                                            tcd_pending = ""
+                                        live_tokens = (
+                                            total_loop_tokens
+                                            + thought_tokens
+                                            + content_tokens
+                                            + tool_delta_tokens
+                                        )
+                                        live_thought = raw_thought_text.strip() or content_text.strip()
+                                        if live_thought:
+                                            display_thought = mask_secrets_in_text(live_thought)
+                                        elif streaming_tool_names:
+                                            display_thought = f"Preparing tool: {', '.join(streaming_tool_names)}..."
+                                        else:
+                                            display_thought = "Thinking..."
+                                        update_agent_status(
+                                            step=step + 1,
+                                            total_steps=max_steps,
+                                            thought=display_thought,
+                                            action="THINKING",
+                                            action_detail=", ".join(streaming_tool_names) if streaming_tool_names else "",
+                                            tokens=live_tokens,
+                                        )
+                                        last_ui_update = now
+                                        ui_dirty = False
 
-                            tc = chunk.get("tool_calls", [])
-                            if tc:
-                                tool_calls = tc
+                                tc = chunk.get("tool_calls", [])
+                                if tc:
+                                    tool_calls = tc
+                        finally:
+                            try:
+                                stream_gen.close()
+                            except Exception:
+                                pass
+
+                        if is_shutdown():
+                            response = None
+                            break
 
                         thought_tokens = count_tokens(raw_thought_text)
                         content_tokens = count_tokens(content_text)
@@ -1283,6 +1359,9 @@ def _run_agentic_loop_core(
                     break
 
                 except Exception as api_err:
+                    if is_shutdown() or (time.time() - start_time) > timeout_seconds:
+                        response = None
+                        break
                     error_msg = str(api_err)
                     error_lower = error_msg.lower()
 
@@ -1378,6 +1457,9 @@ def _run_agentic_loop_core(
                     else:
                         logger.error(f"API failed completely after {max_api_retries} attempts.")
                         raise api_err
+
+            if response is None:
+                continue
 
             consecutive_provider_failures = 0
             _collapse_old_visual_messages(messages)
@@ -1596,6 +1678,32 @@ def _run_agentic_loop_core(
                 ahash = _canonical_args_hash(targs)
 
                 if tn not in ("ask_user", "complete_task"):
+                    if tn not in _REPEATABLE_POLL_TOOLS and consecutive_low_yield_by_tool.get(tn, 0) >= 4:
+                        spill_hint = (
+                            f" Full output is already saved at '{last_spilled_file}' — parse it in one step with run_python_code."
+                            if last_spilled_file
+                            else ""
+                        )
+                        guard_msg = (
+                            f"Observation: [LOOP_GUARD] Blocked '{tn}' after {consecutive_low_yield_by_tool[tn]} consecutive empty/low-yield results. "
+                            f"Stop iterating on '{tn}'. Switch tool/strategy or deliver your verified answer now.{spill_hint}"
+                        )
+                        results_by_id[cid] = {
+                            "id": cid,
+                            "name": tn,
+                            "observation": guard_msg,
+                            "images": [],
+                            "guarded": True,
+                        }
+                        terminal_ui.show_tool_event(
+                            tn,
+                            f"blocked low-yield loop ({mask_secrets_in_text(_describe_tool_call(tn, targs))})",
+                            status="cancelled",
+                            step=step + 1,
+                            total_steps=max_steps,
+                        )
+                        continue
+
                     same_failures = [
                         i for i, (_, p_tn, p_h, p_err) in enumerate(call_history)
                         if p_tn == tn and p_h == ahash and p_err
@@ -1854,6 +1962,8 @@ def _run_agentic_loop_core(
                 if not is_guarded:
                     call_history.append((step + 1, tn, _canonical_args_hash(targs), bool(is_failure and not is_cancelled)))
 
+                is_low_yield = (not is_guarded) and (not is_failure) and (not is_cancelled) and (not (res_entry.get("images") or [])) and _is_low_yield_observation(raw_obs)
+
                 if is_failure and not is_cancelled:
                     step_any_failure = True
                     if not is_guarded:
@@ -1869,6 +1979,46 @@ def _run_agentic_loop_core(
                         all_executed_tools.append(tn)
                     _track_tool_metadata(tn, targs, raw_obs, metadata_tracker, memory_instance, ephemeral)
 
+                    if is_low_yield and tn not in _REPEATABLE_POLL_TOOLS:
+                        consecutive_low_yield_by_tool[tn] = consecutive_low_yield_by_tool.get(tn, 0) + 1
+                        if consecutive_low_yield_by_tool[tn] >= 2:
+                            spill_hint = (
+                                f" Full page/output is already saved at '{last_spilled_file}' — parse and filter it in ONE step using run_python_code."
+                                if last_spilled_file
+                                else ""
+                            )
+                            raw_obs += (
+                                f"\n\n[LOW_YIELD_PIVOT] '{tn}' returned empty/no-match results {consecutive_low_yield_by_tool[tn]} times in a row. "
+                                f"Stop guessing selector/query variations on '{tn}'. Switch strategy or deliver the verified results you already have.{spill_hint}"
+                            )
+                    else:
+                        if tn in consecutive_low_yield_by_tool:
+                            consecutive_low_yield_by_tool[tn] = 0
+                        if any(k in tn for k in ("navigate", "click", "type", "gui_controller", "execute_terminal_command")):
+                            consecutive_low_yield_by_tool.clear()
+
+                if not is_guarded:
+                    if tn == same_tool_streak_name:
+                        same_tool_streak_count += 1
+                    else:
+                        same_tool_streak_name = tn
+                        same_tool_streak_count = 1
+                    if (
+                        same_tool_streak_count >= 4
+                        and tn not in ("gui_controller", "file_operations", "screen_canvas")
+                        and "[LOW_YIELD_PIVOT]" not in raw_obs
+                        and "[TWO_STRIKE_PIVOT]" not in raw_obs
+                    ):
+                        spill_hint = (
+                            f" Extract directly from saved file '{last_spilled_file}' using run_python_code."
+                            if last_spilled_file
+                            else ""
+                        )
+                        raw_obs += (
+                            f"\n\n[THRASH_GUARD] You have invoked '{tn}' {same_tool_streak_count} consecutive times without finishing. "
+                            f"Pivot to a more direct tool/method or return your verified answer now.{spill_hint}"
+                        )
+
                 if tn == "gui_controller" and ("Detected Elements (" in raw_obs or "DETECTED ELEMENTS:" in raw_obs):
                     has_new_gui_elements = True
 
@@ -1879,16 +2029,33 @@ def _run_agentic_loop_core(
                             "image_url": {"url": f"data:{img.get('mime_type', 'image/jpeg')};base64,{img['data']}"},
                         })
 
+                dur_ms = int(round(float(res_entry.get("duration_s") or 0.0) * 1000.0))
+                status_lbl = (
+                    "GUARDED" if is_guarded else (
+                        "ERROR" if (is_failure and not is_cancelled) else (
+                            "CANCELLED" if is_cancelled else ("LOW_YIELD" if is_low_yield else "OK")
+                        )
+                    )
+                )
+                args_preview = mask_secrets_in_text(json.dumps(targs, ensure_ascii=False, default=str))[:180]
+                obs_preview = mask_secrets_in_text(raw_obs.replace("\n", " "))[:160]
+                logger.info(
+                    f"🔧 Tool [{tn}] status={status_lbl} | dur={dur_ms}ms | obs_chars={len(raw_obs)} | args={args_preview} | obs={obs_preview}"
+                )
+
+                spill_ctx = {
+                    "session_id": session_id,
+                    "step": step + 1,
+                    "tool": tn,
+                    "idx": call_idx,
+                }
                 opt_obs = optimize_observation(
                     raw_obs,
                     max_chars=_MAX_INLINE_OBS_CHARS,
-                    spill_ctx={
-                        "session_id": session_id,
-                        "step": step + 1,
-                        "tool": tn,
-                        "idx": call_idx,
-                    },
+                    spill_ctx=spill_ctx,
                 )
+                if spill_ctx.get("spill_path"):
+                    last_spilled_file = str(spill_ctx["spill_path"])
 
                 clean_ui_piece = re.sub(
                     r"\s*\[NOTE: User explicitly edited.*?\]",

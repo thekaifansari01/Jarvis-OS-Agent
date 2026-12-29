@@ -534,18 +534,21 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         headers: Dict[str, str],
         base_payload: Dict[str, Any],
         stream: bool,
+        req_timeout: Any = None,
     ) -> requests.Response:
         thinking_extras = self._build_thinking_extras()
         payload = dict(base_payload)
         if thinking_extras:
             payload.update(thinking_extras)
 
+        effective_timeout = req_timeout if req_timeout is not None else ((15.0, 60.0) if stream else (15.0, 120.0))
+
         response = self._session.post(
             self._endpoint(),
             headers=headers,
             json=payload,
             stream=stream,
-            timeout=300,
+            timeout=effective_timeout,
         )
 
         if response.status_code in (400, 422) and thinking_extras:
@@ -557,7 +560,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 headers=headers,
                 json=base_payload,
                 stream=stream,
-                timeout=300,
+                timeout=effective_timeout,
             )
             if retry_response.status_code == 200:
                 self._plain_payload_cache.add((self.base_url, self.model))
@@ -697,9 +700,11 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         tool_choice: str = "auto",
         temperature: float = 0.7,
         max_tokens: int = 8192,
+        wall_timeout: float = 120.0,
         **kwargs,
     ) -> Generator[Dict[str, Any], None, None]:
         response = None
+        stream_start = time.monotonic()
         try:
             openai_tools = self._convert_tools_to_openai(tools) if tools else []
             headers = {
@@ -720,6 +725,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 headers=headers,
                 base_payload=base_payload,
                 stream=True,
+                req_timeout=(15.0, min(60.0, max(20.0, float(wall_timeout or 120.0)))),
             )
 
             if response.status_code != 200:
@@ -781,6 +787,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             debug_chunks_logged = 0
 
             for raw_bytes in response.iter_lines(chunk_size=128):
+                if wall_timeout and (time.monotonic() - stream_start) > float(wall_timeout):
+                    raise TimeoutError(f"Stream wall-clock timeout exceeded ({int(wall_timeout)}s)")
                 if not raw_bytes:
                     continue
                 line = raw_bytes.decode("utf-8", errors="replace").strip()
