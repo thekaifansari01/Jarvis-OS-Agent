@@ -4,80 +4,95 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
+
 ROOT_DIR = str(Path(__file__).resolve().parents[1])
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-import numpy as np
-import pytest
 import core.brain.Memory.BehavioralEngine as beh_mod
 import core.brain.Memory.LifetimeMemory as ltm_mod
+import core.brain.Memory.MemoryStore as store_mod
+import core.brain.Processor.FastBrain as fast_mod
 from core.brain.Memory.BehavioralEngine import BehavioralPatternEngine
 from core.brain.Memory.LifetimeMemory import LifetimeMemoryEngine
 from core.brain.Memory.Memory import ContextMemory
+from core.brain.Memory.MemoryStore import UnifiedMemoryStore
 from core.brain.Processor.AgenticBrain import _execute_memory_action_local
-from core.brain.Processor.FastBrain import build_fast_brain_context
-from core.brain.Processor.Processor import _classify_local_route_confident
-from core.brain.prompts import infer_domains_from_command
+from core.brain.Processor.FastBrain import build_fast_brain_context, fetch_from_groq
+from core.brain.Processor.Processor import (
+    GenericSemanticRouter,
+    _classify_local_route_confident,
+    _infer_local_intent_type,
+)
 
 
-class _FakeCompletions:
-    def __init__(self, payload_dict, captured_prompts):
-        self._payload = payload_dict
-        self._captured = captured_prompts
+class _FakeSequentialCompletions:
+    def __init__(self, responses, call_log):
+        self._responses = list(responses)
+        self._call_log = call_log
 
     def create(self, **kwargs):
-        messages = kwargs.get("messages") or []
-        if messages:
-            self._captured.append(messages[-1].get("content", ""))
-        content = json.dumps(self._payload)
+        self._call_log.append(kwargs)
+        if not self._responses:
+            payload = {"memories": []}
+        else:
+            payload = self._responses.pop(0)
+        if isinstance(payload, Exception):
+            raise payload
+        content = payload if isinstance(payload, str) else json.dumps(payload)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
         )
 
 
-class _FakeOpenAIClient:
-    def __init__(self, payload_dict):
-        self.captured_prompts = []
+class _FakeSequentialClient:
+    def __init__(self, responses):
+        self.call_log = []
         self.chat = SimpleNamespace(
-            completions=_FakeCompletions(payload_dict, self.captured_prompts)
+            completions=_FakeSequentialCompletions(responses, self.call_log)
         )
 
 
 @pytest.fixture(scope="session")
 def shared_embedder():
-    return ltm_mod.ltm_engine.embedder
+    return store_mod.memory_store.embedder
 
 
 @pytest.fixture
-def isolated_engines(tmp_path, shared_embedder, monkeypatch):
+def isolated_env(tmp_path, shared_embedder, monkeypatch):
     embed_counter = {"count": 0}
 
-    ltm = LifetimeMemoryEngine(
-        db_path=tmp_path / "lifetime_graph.json",
+    store = UnifiedMemoryStore(
+        store_path=tmp_path / "memories.jsonl",
         embedder=shared_embedder,
-        start_cleanup=False,
     )
+    orig_embed = store.embed
 
     def _counting_embed(texts, is_query=False):
         embed_counter["count"] += 1
-        return ltm.embed(texts, is_query=is_query)
+        return orig_embed(texts, is_query=is_query)
 
-    beh = BehavioralPatternEngine(
-        memory_dir=tmp_path,
-        embed_fn=_counting_embed,
-    )
+    monkeypatch.setattr(store, "embed", _counting_embed)
 
+    ltm = LifetimeMemoryEngine(store=store)
+    beh = BehavioralPatternEngine(store=store)
+
+    monkeypatch.setattr(store_mod, "memory_store", store)
     monkeypatch.setattr(ltm_mod, "ltm_engine", ltm)
     monkeypatch.setattr(beh_mod, "behavioral_pattern_engine", beh)
 
     mem = ContextMemory(memory_path=tmp_path)
     mem.ltm_client = None
     mem.summary_client = None
-    mem._get_wifi_ssid = lambda: "TestWiFi"
-    mem._get_local_ip = lambda: "127.0.0.1"
+    mem._net_info_cache["ssid"] = "TestWiFi"
+    mem._net_info_expiry["ssid"] = time.time() + 600
+    mem._net_info_cache["ip"] = "127.0.0.1"
+    mem._net_info_expiry["ip"] = time.time() + 600
 
     return SimpleNamespace(
+        store=store,
         ltm=ltm,
         beh=beh,
         mem=mem,
@@ -86,641 +101,443 @@ def isolated_engines(tmp_path, shared_embedder, monkeypatch):
     )
 
 
-def test_ltm_exact_and_case_duplicate_prevention(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "DEVELOPS", "GhostVault")
-    ltm.record_triplet("User", "DEVELOPS", "Ghostvault")
-    ltm.record_triplet("User", "DEVELOPS", "ghostvault")
+def test_store_add_dedupe_reinforce_and_persistence(isolated_env, shared_embedder):
+    store = isolated_env.store
 
-    ghost_nodes = [n for n in ltm.graph.nodes() if n.lower() == "ghostvault"]
-    assert ghost_nodes == ["GhostVault"]
-    edge_data = ltm.graph.edges["User", "GhostVault", "DEVELOPS"]
-    assert edge_data["count"] == 3
+    rec1 = store.add_memory(
+        text="User's name is Kaif Ansari.",
+        kind="fact",
+        tier="core",
+        entities=["User", "Kaif Ansari"],
+        confidence=0.95,
+    )
+    rec2 = store.add_memory(
+        text="User's name is Kaif Ansari.",
+        kind="fact",
+        tier="core",
+        entities=["User", "Kaif Ansari"],
+        confidence=0.96,
+    )
+    assert rec1["id"] == rec2["id"]
+    assert rec2["evidence_count"] == 2
 
-
-def test_ltm_partial_name_containment_and_ambiguity(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("Sahil Ali", "HAS_PHONE", "9876543210")
-    ltm.record_triplet("User", "DEVELOPS", "Jarvis OS Agent")
-    ltm.record_triplet("Rahul Sharma", "HAS_PHONE", "9000000001")
-    ltm.record_triplet("Rahul Verma", "HAS_PHONE", "9000000002")
-
-    sahil_res = ltm.search_lifetime_memory([{"entity": "Sahil"}])
-    assert "Sahil Ali" in sahil_res
-    assert "9876543210" in sahil_res
-
-    jarvis_res = ltm.search_lifetime_memory([{"entity": "Jarvis"}])
-    assert "Jarvis OS Agent" in jarvis_res
-
-    rahul_res = ltm.search_lifetime_memory([{"entity": "Rahul"}])
-    assert "Rahul Sharma" in rahul_res
-    assert "Rahul Verma" in rahul_res
-
-
-def test_ltm_fuzzy_stt_typo_resolution(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    ltm.record_triplet("Sahil Ali", "LIVES_IN", "Kandhla")
-
-    city_res = ltm.search_lifetime_memory([{"entity": "Muzafarnagar"}])
-    assert "Muzaffarnagar" in city_res
-
-    town_res = ltm.search_lifetime_memory([{"entity": "Kandla"}])
-    assert "Kandhla" in town_res
-
-
-def test_ltm_singular_vs_multivalue_and_explicit_replace(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "LIVES_IN", "Shamli", is_singular=True)
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar", is_singular=True)
-
-    city_res = ltm.search_lifetime_memory([{"entity": "User", "relation": "LIVES_IN"}])
-    assert "Muzaffarnagar" in city_res
-    assert "Shamli" not in city_res
-
-    ltm.record_triplet("User", "HAS_EMAIL", "primary@example.com", is_singular=True)
-    ltm.record_triplet("User", "HAS_EMAIL", "work@example.com", is_singular=True)
-    email_res = ltm.search_lifetime_memory([{"entity": "User", "relation": "HAS_EMAIL"}])
-    assert "primary@example.com" in email_res
-    assert "work@example.com" in email_res
-
-    ltm.record_triplet("User", "HAS_EMAIL", "newonly@example.com", replace_existing=True)
-    replaced_res = ltm.search_lifetime_memory([{"entity": "User", "relation": "HAS_EMAIL"}])
-    assert "newonly@example.com" in replaced_res
-    assert "primary@example.com" not in replaced_res
-    assert "work@example.com" not in replaced_res
-
-
-def test_ltm_full_user_profile_recall(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    ltm.record_triplet("User", "DEGREE", "BCA")
-    ltm.record_triplet("User", "DEVELOPS", "Jarvis OS Agent")
-
-    res_empty_rel = ltm.search_lifetime_memory([{"entity": "User"}])
-    res_all_rel = ltm.search_lifetime_memory([{"entity": "User", "relation": "ALL"}])
-
-    for res in (res_empty_rel, res_all_rel):
-        assert "Kaif Ansari" in res
-        assert "Muzaffarnagar" in res
-        assert "BCA" in res
-        assert "Jarvis OS Agent" in res
-
-
-def test_ltm_core_identity_cache_and_invalidation(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "LIVES_IN", "Kandhla")
-
-    first_block = ltm.get_core_identity_block(limit=5)
-    assert "Kaif Ansari" in first_block
-    assert "Kandhla" in first_block
-    assert ltm._core_identity_cache is not None
-
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    assert ltm._core_identity_cache is None
-
-    updated_block = ltm.get_core_identity_block(limit=5)
-    assert "Muzaffarnagar" in updated_block
-    assert "Kandhla" not in updated_block
-
-
-def test_ltm_zero_embed_query_entity_and_weather_trigger(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    ltm.record_triplet("Sahil Ali", "HAS_PHONE", "9876543210")
-
-    weather_facts = ltm.get_query_relevant_facts("Aaj ka mausam kaisa hai")
-    assert any("Muzaffarnagar" in f for f in weather_facts)
-
-    sahil_facts = ltm.get_query_relevant_facts("Sahil ko WhatsApp bhej do")
-    assert any("Sahil Ali" in f and "9876543210" in f for f in sahil_facts)
-
-
-def test_ltm_semantic_spam_and_rag_minibatch_compatibility(isolated_engines):
-    ltm = isolated_engines.ltm
-    vec = ltm._get_embedding("50% off mega clearance sale")
-    assert isinstance(vec, np.ndarray)
-    assert vec.shape == (384,)
-    assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-3
-
-    chunks = [f"document paragraph number {i} for indexing" for i in range(12)]
-    embs = ltm.embed(chunks, is_query=False)
-    assert isinstance(embs, list)
-    assert len(embs) == 12
-    assert isinstance(embs[0], list)
-    assert len(embs[0]) == 384
-
-
-def test_ltm_persistence_roundtrip(isolated_engines, shared_embedder):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("Sahil Ali", "HAS_EMAIL", "sahil@example.com")
-
-    reloaded = LifetimeMemoryEngine(
-        db_path=isolated_engines.tmp_path / "lifetime_graph.json",
+    reloaded = UnifiedMemoryStore(
+        store_path=isolated_env.tmp_path / "memories.jsonl",
         embedder=shared_embedder,
-        start_cleanup=False,
     )
-    res = reloaded.search_lifetime_memory([{"entity": "Sahil"}])
-    assert "sahil@example.com" in res
-    assert "Kaif Ansari" in reloaded.get_core_identity_block()
+    active = reloaded.get_active_records()
+    assert len(active) == 1
+    assert active[0]["text"] == "User's name is Kaif Ansari."
+    assert active[0]["evidence_count"] == 2
 
 
-def test_behavioral_activation_candidate_and_reinforcement(isolated_engines):
-    beh = isolated_engines.beh
+def test_store_replace_is_immutable_and_soft_archives(isolated_env):
+    store = isolated_env.store
 
-    strong = beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "ui_design",
-        "topic": "ui_theme",
-        "raw_statement": "Mujhe dark mode pasand hai",
-        "meaning": "User prefers dark mode UI",
-        "trigger_contexts": "web dashboards, websites, apps",
-        "confidence": 0.84,
-    })
-    assert strong["status"] == "active_new"
-    assert strong["active"] is True
-    assert strong["id"].startswith("bp_")
-
-    weak = beh._upsert_pattern({
-        "type": "preference",
-        "scope": "contextual",
-        "domain": "scheduling",
-        "topic": "break_style",
-        "raw_statement": "Short breaks feel okay",
-        "meaning": "User may prefer short breaks during study",
-        "trigger_contexts": "study schedules, timetables",
-        "confidence": 0.70,
-    })
-    assert weak["status"] == "candidate_new"
-    assert weak["active"] is False
-
-    promoted = beh._upsert_pattern({
-        "type": "preference",
-        "scope": "contextual",
-        "domain": "scheduling",
-        "topic": "break_style",
-        "raw_statement": "Short breaks help me focus",
-        "meaning": "User prefers short breaks during study sessions",
-        "trigger_contexts": "study schedules, timetables",
-        "confidence": 0.74,
-    })
-    assert promoted["status"] == "reinforced"
-    assert promoted["active"] is True
-
-
-def test_behavioral_explicit_permanent_and_rejection_gate(isolated_engines):
-    beh = isolated_engines.beh
-
-    explicit_res = beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "communication",
-        "topic": "reply_length",
-        "raw_statement": "Hamesha short replies dena",
-        "meaning": "User wants concise short replies",
-        "trigger_contexts": "general answers, explanations",
-        "confidence": 0.62,
-        "is_explicit_permanent": True,
-    })
-    assert explicit_res["status"] == "active_new"
-    assert explicit_res["active"] is True
-
-    rejected = beh._upsert_pattern({
-        "type": "preference",
-        "scope": "contextual",
-        "domain": "lifestyle",
-        "topic": "drink_choice",
-        "raw_statement": "Maybe tea sometimes",
-        "meaning": "User sometimes drinks tea",
-        "trigger_contexts": "diet advice",
-        "confidence": 0.45,
-    })
-    assert rejected["status"] == "rejected"
-
-
-def test_behavioral_mem0_reinforce_and_supersede(isolated_engines):
-    beh = isolated_engines.beh
-
-    created = beh._upsert_pattern({
-        "action": "ADD",
-        "type": "preference",
-        "scope": "global",
-        "domain": "ui_design",
-        "topic": "ui_theme",
-        "raw_statement": "Mujhe dark mode pasand hai",
-        "meaning": "User prefers dark mode UI",
-        "trigger_contexts": "web apps, dashboards",
-        "confidence": 0.88,
-    })
-    pid = created["id"]
-
-    reinforced = beh._upsert_pattern({
-        "action": "REINFORCE",
-        "target_id": pid,
-        "type": "preference",
-        "scope": "global",
-        "domain": "ui_design",
-        "topic": "ui_theme",
-        "raw_statement": "Hamesha dark theme use karo",
-        "meaning": "User strongly prefers dark mode UI",
-        "trigger_contexts": "web apps, dashboards",
-        "confidence": 0.90,
-    })
-    assert reinforced["status"] == "reinforced"
-    assert reinforced["id"] == pid
-
-    superseded = beh._upsert_pattern({
-        "action": "SUPERSEDE",
-        "target_id": pid,
-        "type": "preference",
-        "scope": "global",
-        "domain": "ui_design",
-        "topic": "ui_theme",
-        "raw_statement": "Ab se light mode rakhna",
-        "meaning": "User switched preference to light mode UI",
-        "trigger_contexts": "web apps, dashboards",
-        "confidence": 0.92,
-    })
-    assert superseded["status"] == "superseded"
-    assert superseded["id"] == pid
-    assert len(beh.patterns) == 1
-    assert "light mode" in beh.patterns[0]["meaning"].lower()
-
-
-def test_behavioral_auto_contradiction_without_target_id(isolated_engines):
-    beh = isolated_engines.beh
-
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "Code mein inline comments mat daalna",
-        "meaning": "User wants production code without inline comments",
-        "trigger_contexts": "writing code, scripts",
-        "confidence": 0.90,
-    })
-    res = beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "Always include detailed comments in code",
-        "meaning": "User prefers detailed comments included in code",
-        "trigger_contexts": "writing code, scripts",
-        "confidence": 0.90,
-    })
-    assert res["status"] == "superseded"
-    assert len(beh.patterns) == 1
-    assert "included" in beh.patterns[0]["meaning"].lower()
-
-
-def test_behavioral_hinglish_hybrid_retrieval(isolated_engines):
-    beh = isolated_engines.beh
-
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "contextual",
-        "domain": "ui_design",
-        "topic": "frontend_stack",
-        "raw_statement": "Website ke liye hamesha vanilla js aur tailwind use karna",
-        "meaning": "User prefers zero-dependency Vanilla JavaScript and Tailwind CSS for websites",
-        "trigger_contexts": "building websites, portfolio pages, dashboards, landing pages",
-        "confidence": 0.90,
-    })
-
-    matches = beh.get_relevant_patterns(
-        query_text="Mere liye ek portfolio website bana do",
-        english_query="Mere liye ek portfolio website bana do",
-        domains=["ui_design", "coding"],
+    old_rec = store.add_memory(
+        text="User prefers dark mode for UI.",
+        kind="preference",
+        tier="core",
+        entities=["User"],
+        confidence=0.95,
     )
-    assert len(matches) >= 1
-    assert matches[0]["pattern"]["topic"] == "frontend_stack"
-
-
-def test_behavioral_multi_domain_soft_affinity_and_general_none(isolated_engines):
-    beh = isolated_engines.beh
-
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "communication",
-        "topic": "communication_style",
-        "raw_statement": "Short concise replies do",
-        "meaning": "User prefers short concise replies without fluff",
-        "trigger_contexts": "all replies, explanations, summaries",
-        "confidence": 0.90,
-    })
-
-    block_coding, cnt_coding, _ = beh.format_ephemeral_block_with_meta(
-        current_command="Python script fix karo",
-        domains=["coding"],
+    new_rec = store.replace_memory(
+        target_id=old_rec["id"],
+        text="User prefers light mode for UI.",
+        kind="preference",
+        tier="core",
+        entities=["User"],
+        confidence=0.96,
     )
-    assert cnt_coding >= 1
-    assert "short concise replies" in block_coding.lower()
 
-    block_gen, cnt_gen, _ = beh.format_ephemeral_block_with_meta(
-        current_command="Hello bhai",
-        domains=["general_none"],
-    )
-    assert cnt_gen >= 1
-    assert "short concise replies" in block_gen.lower()
+    active = store.get_active_records(kind="preference")
+    assert len(active) == 1
+    assert active[0]["id"] == new_rec["id"]
+    assert "light mode" in active[0]["text"].lower()
 
-
-def test_behavioral_research_memory_returns_all_active(isolated_engines):
-    beh = isolated_engines.beh
-
-    beh._upsert_pattern({
-        "type": "routine",
-        "scope": "contextual",
-        "domain": "scheduling",
-        "topic": "coding_schedule",
-        "raw_statement": "Main raat ko coding karta hoon",
-        "meaning": "User prefers coding late at night",
-        "trigger_contexts": "daily schedule, study plans",
-        "confidence": 0.88,
-    })
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "No inline comments in code",
-        "meaning": "User wants clean code without inline comments",
-        "trigger_contexts": "writing scripts, refactoring",
-        "confidence": 0.92,
-    })
-
-    block, cnt, _ = beh.format_ephemeral_block_with_meta(
-        current_command="Meri habits aur preferences kya hain",
-        domains=["research_memory"],
-    )
-    assert cnt == 2
-    assert "late at night" in block.lower()
-    assert "without inline comments" in block.lower()
+    stats = store.get_stats()
+    assert stats["active_records"] == 1
+    assert stats["superseded_records"] == 1
+    archived_item = next(r for r in store.records if r["id"] == old_rec["id"])
+    assert archived_item["status"] == "superseded"
+    assert archived_item["superseded_by"] == new_rec["id"]
 
 
-def test_behavioral_fast_block_zero_embeddings_guarantee(isolated_engines):
-    beh = isolated_engines.beh
-    counter = isolated_engines.embed_counter
+def test_store_search_broad_partial_and_fuzzy_stt(isolated_env):
+    store = isolated_env.store
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
+    store.add_memory("User lives in Muzaffarnagar.", kind="fact", tier="core", entities=["User", "Muzaffarnagar"])
+    store.add_memory("User's friend Sahil Ali has phone number 9876543210.", kind="fact", tier="contextual", entities=["User", "Sahil Ali"])
+    store.add_memory("User wants zero inline comments in code.", kind="preference", tier="core", entities=["User"])
 
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "communication",
-        "topic": "communication_style",
-        "raw_statement": "Short replies do",
-        "meaning": "User prefers crisp short replies",
-        "trigger_contexts": "all chats",
-        "confidence": 0.90,
-    })
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "contextual",
-        "domain": "ui_design",
-        "topic": "frontend_stack",
-        "raw_statement": "Website ke liye vanilla js use karna",
-        "meaning": "User prefers Vanilla JavaScript for websites",
-        "trigger_contexts": "websites, dashboards",
-        "confidence": 0.88,
-    })
+    broad = store.search_memory("all", kind="all")
+    assert "Kaif Ansari" in broad
+    assert "Sahil Ali" in broad
+    assert "zero inline comments" in broad
+
+    partial = store.search_memory("Sahil", kind="fact")
+    assert "9876543210" in partial
+
+    fuzzy = store.search_memory("Muzafarnagar", kind="fact")
+    assert "Muzaffarnagar" in fuzzy
+
+    prefs_only = store.search_memory("all", kind="preference")
+    assert "zero inline comments" in prefs_only
+    assert "9876543210" not in prefs_only
+
+
+def test_store_core_cache_and_invalidation(isolated_env):
+    store = isolated_env.store
+    rec = store.add_memory("User lives in Shamli.", kind="fact", tier="core", entities=["User", "Shamli"])
+
+    first = store.get_core_context_details()
+    assert any("Shamli" in txt for _, txt in first["core_facts"])
+    assert store._core_cache is not None
+
+    store.replace_memory(rec["id"], "User lives in Muzaffarnagar.", kind="fact", tier="core", entities=["User", "Muzaffarnagar"])
+    assert store._core_cache is None
+
+    updated = store.get_core_context_details()
+    assert any("Muzaffarnagar" in txt for _, txt in updated["core_facts"])
+    assert not any("Shamli" in txt for _, txt in updated["core_facts"])
+
+
+def test_store_fast_context_zero_embeddings_and_weather_location(isolated_env):
+    store = isolated_env.store
+    counter = isolated_env.embed_counter
+
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
+    store.add_memory("User lives in Muzaffarnagar.", kind="fact", tier="contextual", entities=["User", "Muzaffarnagar"])
+    store.add_memory("User's friend Sahil Ali has phone number 9876543210.", kind="fact", tier="contextual", entities=["User", "Sahil Ali"])
+    store.add_memory("User wants zero inline comments in code.", kind="preference", tier="core", entities=["User"])
 
     before = counter["count"]
-    block, cnt, _ = beh.format_fast_ephemeral_block(
-        current_command="Website design ke liye suggestion do",
-        domains=["ui_design"],
+    weather_det = store.get_fast_context_details(query_text="Aaj ka mausam kaisa hai")
+    sahil_det = store.get_fast_context_details(query_text="Sahil ko message bhej do")
+    after = counter["count"]
+
+    assert after == before
+    assert "Muzaffarnagar" in weather_det["facts_block"]
+    assert "9876543210" in sahil_det["facts_block"]
+    assert "zero inline comments" in weather_det["prefs_block"]
+    assert weather_det["beh_global"] == 1
+    assert weather_det["beh_ctx"] == 0
+
+
+def test_store_agentic_lazy_short_circuit_zero_embed_when_only_core(isolated_env):
+    store = isolated_env.store
+    counter = isolated_env.embed_counter
+
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
+    store.add_memory("User prefers dark mode for UI.", kind="preference", tier="core", entities=["User"])
+    store.add_memory("User wants zero inline comments in code.", kind="preference", tier="core", entities=["User"])
+
+    before = counter["count"]
+    det = store.get_agentic_context_details(
+        query_text="Ek Python script bana do jo palindrome check kare",
+        english_query="create a python palindrome script",
+        domains=["coding"],
     )
     after = counter["count"]
 
     assert after == before
-    assert cnt >= 1
-    assert "crisp short replies" in block.lower()
+    assert det["ltm_count"] == 1
+    assert det["beh_global"] == 2
+    assert det["beh_ctx"] == 0
+    assert "zero inline comments" in det["prefs_block"]
 
 
-def test_behavioral_search_patterns_and_persistence(isolated_engines):
-    beh = isolated_engines.beh
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "Comments mat daalna",
-        "meaning": "User wants code strictly free of inline comments",
-        "trigger_contexts": "coding, python, javascript",
-        "confidence": 0.91,
-    })
-
-    all_out = beh.search_patterns("all")
-    assert "strictly free of inline comments" in all_out.lower()
-
-    topic_out = beh.search_patterns("coding comments")
-    assert "strictly free of inline comments" in topic_out.lower()
-
-    reloaded = BehavioralPatternEngine(
-        memory_dir=isolated_engines.tmp_path,
-        embed_fn=isolated_engines.ltm.embed,
+def test_store_agentic_retrieves_contextual_memories(isolated_env):
+    store = isolated_env.store
+    store.add_memory(
+        text="User prefers coding late at night after 10 PM.",
+        kind="preference",
+        tier="contextual",
+        entities=["User"],
+        confidence=0.90,
     )
-    assert len(reloaded.patterns) == 1
-    assert reloaded.patterns[0]["scope"] == "global"
-    assert reloaded.patterns[0]["active"] is True
-
-
-def test_memory_priority_funnel_hinglish_and_english(isolated_engines):
-    mem = isolated_engines.mem
-
-    assert mem._classify_message_priority("hi") == "skip"
-    assert mem._classify_message_priority("ok") == "skip"
-    assert mem._classify_message_priority("Chrome kholo") == "skip"
-    assert mem._classify_message_priority("What is the weather today?") == "skip"
-
-    assert mem._classify_message_priority("Mera naam Kaif Ansari hai") == "force"
-    assert mem._classify_message_priority("Dark mode hi rakhna") == "force"
-    assert mem._classify_message_priority("Code mein inline comments mat daalna") == "force"
-    assert mem._classify_message_priority("I prefer vanilla JS over React") == "force"
-    assert mem._classify_message_priority("Mere liye ek dashboard banao, mujhe dark mode pasand hai") == "force"
-
-    assert mem._is_force_include("Mere father ka naam kya hai?") is False
-
-
-def test_memory_extraction_mixed_task_preference_survives(isolated_engines):
-    mem = isolated_engines.mem
-    beh = isolated_engines.beh
-
-    fake_payload = {
-        "reasoning": "Mixed task and dark mode preference",
-        "is_current_task_instruction": True,
-        "is_task_only": False,
-        "has_ltm_facts": True,
-        "ltm_triplets": [
-            {
-                "source": "User",
-                "relation": "DEVELOPS",
-                "target": "GhostVault",
-                "is_singular": False,
-                "replace_existing": False,
-                "metadata": {"confidence": 0.92, "source_message": "GhostVault dashboard"},
-            }
-        ],
-        "has_behavioral_patterns": True,
-        "behavioral_patterns": [
-            {
-                "action": "ADD",
-                "target_id": "",
-                "type": "preference",
-                "scope": "global",
-                "domain": "ui_design",
-                "topic": "ui_theme",
-                "is_explicit_permanent": False,
-                "raw_statement": "mujhe dark mode pasand hai",
-                "meaning": "User prefers dark mode UI for dashboards",
-                "trigger_contexts": "dashboards, web apps, ui design",
-                "confidence": 0.88,
-            }
-        ],
-    }
-    mem.ltm_client = _FakeOpenAIClient(fake_payload)
-
-    res = mem._extract_hybrid_memory_ai(
-        "Mera GhostVault dashboard banao, mujhe dark mode pasand hai",
-        is_force=True,
+    store.add_memory(
+        text="User's friend Sahil Ali has phone number 9876543210.",
+        kind="fact",
+        tier="contextual",
+        entities=["User", "Sahil Ali"],
+        confidence=0.95,
     )
-    assert res["ltm_saved"] == 1
-    assert res["behavioral_saved"] == 1
-    assert len(beh.patterns) == 1
-    assert beh.patterns[0]["active"] is True
+
+    sched_det = store.get_agentic_context_details(
+        query_text="Mera daily coding schedule banao",
+        english_query="create my daily coding schedule timetable",
+        domains=["scheduling"],
+    )
+    assert sched_det["beh_ctx"] == 1
+    assert "10 PM" in sched_det["prefs_block"]
+
+    sahil_det = store.get_agentic_context_details(
+        query_text="Sahil ko call karo",
+        english_query="call Sahil",
+        domains=["communication"],
+    )
+    assert "9876543210" in sahil_det["facts_block"]
 
 
-def test_memory_extraction_skips_temporary_one_off_and_passes_existing_patterns(isolated_engines):
-    mem = isolated_engines.mem
-    beh = isolated_engines.beh
+def test_two_stage_direct_local_add_skips_stage_b_when_no_candidates(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
 
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "ui_design",
-        "topic": "ui_theme",
-        "raw_statement": "Mujhe dark mode pasand hai",
-        "meaning": "User prefers dark mode UI",
-        "trigger_contexts": "dashboards, websites",
-        "confidence": 0.90,
-    })
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
 
-    fake_payload = {
-        "reasoning": "Temporary light mode request",
-        "is_current_task_instruction": True,
-        "is_task_only": False,
-        "has_ltm_facts": False,
-        "ltm_triplets": [],
-        "has_behavioral_patterns": True,
-        "behavioral_patterns": [
-            {
-                "action": "SUPERSEDE",
-                "target_id": beh.patterns[0]["id"],
-                "type": "preference",
-                "scope": "global",
-                "domain": "ui_design",
-                "topic": "ui_theme",
-                "is_explicit_permanent": False,
-                "raw_statement": "sirf abhi ke liye light mode rakhna",
-                "meaning": "User wants light mode temporarily",
-                "trigger_contexts": "current page",
-                "confidence": 0.85,
-            }
-        ],
-    }
-    fake_client = _FakeOpenAIClient(fake_payload)
+    fake_client = _FakeSequentialClient([
+        {
+            "memories": [
+                {
+                    "text": "User prefers dark mode for UI.",
+                    "kind": "preference",
+                    "tier": "core",
+                    "entities": ["User"],
+                    "confidence": 0.95,
+                }
+            ]
+        }
+    ])
     mem.ltm_client = fake_client
 
-    res = mem._extract_hybrid_memory_ai(
-        "Sirf abhi ke liye light mode rakhna is demo mein",
-        is_force=False,
+    res = mem._extract_and_reconcile("Mujhe dark mode pasand hai", is_force=True)
+    assert res["added"] == 1
+    assert res["replaced"] == 0
+    assert len(fake_client.call_log) == 1
+    assert len(store.get_active_records()) == 2
+
+
+def test_two_stage_vscode_never_overwrites_code_comments(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
+
+    comments_rec = store.add_memory(
+        text="User wants zero inline comments in code.",
+        kind="preference",
+        tier="core",
+        entities=["User"],
+        confidence=0.95,
     )
-    assert res["behavioral_saved"] == 0
-    assert "dark mode" in beh.patterns[0]["meaning"].lower()
-    assert fake_client.captured_prompts
-    assert beh.patterns[0]["id"] in fake_client.captured_prompts[0]
+
+    fake_client = _FakeSequentialClient([
+        {
+            "memories": [
+                {
+                    "text": "User's favorite code editor is VS Code.",
+                    "kind": "preference",
+                    "tier": "core",
+                    "entities": ["User", "VS Code"],
+                    "confidence": 0.95,
+                }
+            ]
+        },
+        {
+            "action": "ADD",
+            "target_index": 0,
+            "merged_text": "",
+        },
+    ])
+    mem.ltm_client = fake_client
+
+    res = mem._extract_and_reconcile("Mera favorite code editor VSCode hai", is_force=True)
+    assert res["added"] == 1
+    assert res["replaced"] == 0
+
+    active_prefs = store.get_active_records(kind="preference")
+    assert len(active_prefs) == 2
+    assert any(r["id"] == comments_rec["id"] for r in active_prefs)
+    assert any("VS Code" in r["text"] for r in active_prefs)
 
 
-def test_memory_extraction_reject_does_not_inflate_saved_count(isolated_engines):
-    mem = isolated_engines.mem
-    fake_payload = {
-        "reasoning": "Very weak signal",
-        "is_current_task_instruction": False,
-        "is_task_only": False,
-        "has_ltm_facts": False,
-        "ltm_triplets": [],
-        "has_behavioral_patterns": True,
-        "behavioral_patterns": [
-            {
-                "action": "ADD",
-                "target_id": "",
-                "type": "preference",
-                "scope": "contextual",
-                "domain": "lifestyle",
-                "topic": "random_note",
-                "is_explicit_permanent": False,
-                "raw_statement": "maybe coffee later",
-                "meaning": "User might drink coffee",
-                "trigger_contexts": "drinks",
-                "confidence": 0.40,
-            }
-        ],
-    }
-    mem.ltm_client = _FakeOpenAIClient(fake_payload)
+def test_two_stage_replace_secondary_email_preserves_primary(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
 
-    res = mem._extract_hybrid_memory_ai("maybe coffee later", is_force=False)
-    assert res["behavioral_saved"] == 0
-    assert len(isolated_engines.beh.patterns) == 0
+    e1 = store.add_memory(
+        text="User's primary email is kaif.ansari.global@gmail.com.",
+        kind="fact",
+        tier="core",
+        entities=["User"],
+        confidence=0.95,
+    )
+    e2 = store.add_memory(
+        text="User's secondary work email is work.demo@gmail.com.",
+        kind="fact",
+        tier="contextual",
+        entities=["User"],
+        confidence=0.95,
+    )
 
+    cands, _ = store.find_reconcile_candidates(
+        "User's secondary work email is fixed.demo@gmail.com.",
+        kind="fact",
+        entities=["User"],
+        max_candidates=3,
+    )
+    e2_index = next(i for i, c in enumerate(cands, 1) if c["id"] == e2["id"])
 
-def test_memory_two_tier_fast_and_agentic_injection_no_duplicate_headers(isolated_engines):
-    ltm = isolated_engines.ltm
-    beh = isolated_engines.beh
-    mem = isolated_engines.mem
+    fake_client = _FakeSequentialClient([
+        {
+            "memories": [
+                {
+                    "text": "User's secondary work email is fixed.demo@gmail.com.",
+                    "kind": "fact",
+                    "tier": "contextual",
+                    "entities": ["User"],
+                    "confidence": 0.95,
+                }
+            ]
+        },
+        {
+            "action": "REPLACE",
+            "target_index": e2_index,
+            "merged_text": "User's secondary work email is fixed.demo@gmail.com.",
+        },
+    ])
+    mem.ltm_client = fake_client
 
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    ltm.record_triplet("Sahil Ali", "HAS_PHONE", "9876543210")
+    res = mem._extract_and_reconcile('nahi bhai ye hai "fixed.demo@gmail.com"', is_force=True)
+    assert res["replaced"] == 1
 
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "Code mein comments mat daalna",
-        "meaning": "User strictly prefers production code with zero inline comments",
-        "trigger_contexts": "python, javascript, coding",
-        "confidence": 0.92,
-    })
-
-    mem.ephemeral["active_domains"] = ["coding", "communication"]
-    mem.ephemeral["current_domain"] = "coding"
-    mem.ephemeral["current_english_query"] = "send python script to Sahil"
-
-    fast_ctx = mem.get_ephemeral_context(mode="fast", current_command="Aaj ka mausam kaisa hai")
-    assert "[LTM_KNOWN_FACTS]" in fast_ctx
-    assert "Muzaffarnagar" in fast_ctx
-    assert "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]" in fast_ctx
-    assert fast_ctx.count("[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]") == 1
-
-    agentic_ctx = mem.get_ephemeral_context(mode="agentic", current_command="Sahil ko python script bhej do")
-    assert "[LTM_KNOWN_FACTS]" in agentic_ctx
-    assert "Sahil Ali" in agentic_ctx
-    assert "9876543210" in agentic_ctx
-    assert agentic_ctx.count("[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]") == 1
-    assert "zero inline comments" in agentic_ctx.lower()
+    active_texts = [r["text"] for r in store.get_active_records(kind="fact")]
+    assert any("kaif.ansari.global@gmail.com" in t for t in active_texts)
+    assert any("fixed.demo@gmail.com" in t for t in active_texts)
+    assert not any("work.demo@gmail.com" in t for t in active_texts)
+    assert any(r["id"] == e1["id"] and r["status"] == "active" for r in store.records)
+    assert any(r["id"] == e2["id"] and r["status"] == "superseded" for r in store.records)
 
 
-def test_memory_fast_chain_deferred_tracking_explicit_only(isolated_engines, monkeypatch):
-    mem = isolated_engines.mem
+def test_two_stage_noop_reinforces_existing_memory(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
+
+    rec = store.add_memory(
+        text="User prefers dark mode for UI.",
+        kind="preference",
+        tier="core",
+        entities=["User"],
+        confidence=0.88,
+    )
+
+    fake_client = _FakeSequentialClient([
+        {
+            "memories": [
+                {
+                    "text": "User likes dark theme in UI.",
+                    "kind": "preference",
+                    "tier": "core",
+                    "entities": ["User"],
+                    "confidence": 0.92,
+                }
+            ]
+        },
+        {
+            "action": "NOOP",
+            "target_index": 1,
+            "merged_text": "",
+        },
+    ])
+    mem.ltm_client = fake_client
+
+    res = mem._extract_and_reconcile("Hamesha dark theme hi rakhna", is_force=True)
+    assert res["reinforced"] == 1
+    assert len(store.get_active_records(kind="preference")) == 1
+    stored = store.get_active_records(kind="preference")[0]
+    assert stored["id"] == rec["id"]
+    assert stored["evidence_count"] == 2
+
+
+def test_two_stage_rejects_temporary_and_stt_broken_emails(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
+
+    assert mem._is_valid_memory_text("User's email is .ansari.global@therategmail.com") is False
+    assert mem._is_valid_memory_text("User's email is a..b@gmail.com") is False
+    assert mem._is_valid_memory_text("User's email is kaif.ansari.global@gmail.com.") is True
+
+    fake_client = _FakeSequentialClient([
+        {
+            "memories": [
+                {
+                    "text": "User's email is .ansari.global@therategmail.com.",
+                    "kind": "fact",
+                    "tier": "core",
+                    "entities": ["User"],
+                    "confidence": 0.95,
+                }
+            ]
+        }
+    ])
+    mem.ltm_client = fake_client
+    res1 = mem._extract_and_reconcile("mera male .Ansari.Global@therateGmail.com", is_force=False)
+    assert res1["saved"] == 0
+    assert len(store.get_active_records()) == 0
+
+    res2 = mem._extract_and_reconcile("Sirf abhi ke liye light mode rakhna", is_force=False)
+    assert res2["skipped"] is True
+    assert res2["reason"] == "temporary_one_off"
+
+
+def test_json_mode_auto_downgrades_permanently_on_400(isolated_env):
+    mem = isolated_env.mem
+    assert mem._json_mode_supported is True
+
+    fake_client = _FakeSequentialClient([
+        Exception("Error code: 400 - Failed to validate JSON."),
+        '```json\n{"memories": [{"text": "User lives in Muzaffarnagar.", "kind": "fact", "tier": "core", "entities": ["User", "Muzaffarnagar"], "confidence": 0.95}]}\n```',
+        {"memories": []},
+    ])
+    mem.ltm_client = fake_client
+
+    res = mem._extract_and_reconcile("Main Muzaffarnagar mein rehta hoon", is_force=True)
+    assert res["added"] == 1
+    assert mem._json_mode_supported is False
+    assert "response_format" in fake_client.call_log[0]
+    assert "response_format" not in fake_client.call_log[1]
+
+    mem._extract_and_reconcile("Mera naam test hai", is_force=False)
+    assert "response_format" not in fake_client.call_log[2]
+
+
+def test_extraction_decision_modes_intent_driven(isolated_env):
+    mem = isolated_env.mem
+
+    assert mem._decide_extraction_mode("hi", "query") == "skip"
+    assert mem._decide_extraction_mode("ok", "statement") == "skip"
+    assert mem._decide_extraction_mode("Volume badha do", "reflex") == "skip"
+    assert mem._decide_extraction_mode("Aaj ka mausam kaisa hai?", "query") == "skip"
+    assert mem._decide_extraction_mode("Mere baare mein kya yaad hai?", "query") == "skip"
+    assert mem._decide_extraction_mode("Chrome kholo", "action") == "skip"
+
+    assert mem._decide_extraction_mode("Ab se mujhe light mode pasand hai", "statement") == "async"
+    assert mem._decide_extraction_mode("Landing page banao, dark mode pasand hai", "mixed") == "async"
+    assert mem._decide_extraction_mode("Yaad rakhna mera city Muzaffarnagar hai?", "query") == "force"
+    assert mem._decide_extraction_mode("yad rakhna mera favorite editor VS Code hai", "statement") == "force"
+
+
+def test_add_message_auto_extract_false_prevents_duplicate_trigger(isolated_env, monkeypatch):
+    mem = isolated_env.mem
+    calls = []
+    monkeypatch.setattr(
+        mem,
+        "trigger_extraction",
+        lambda msg, intent_type="mixed", defer_verify=True: calls.append((msg, intent_type)),
+    )
+
+    mem.add_message("USER", "Mera naam Kaif Ansari hai", auto_extract=False)
+    assert calls == []
+
+    mem.add_message("USER", "Mera naam Kaif Ansari hai", auto_extract=True)
+    assert len(calls) == 1
+
+
+def test_fast_chain_deferred_tracking_explicit_only(isolated_env, monkeypatch):
+    mem = isolated_env.mem
     monkeypatch.setattr(mem, "_sync_extract_and_verify", lambda msg, set_ephemeral_flag=True: False)
 
-    mem._start_deferred_force_extract("Mujhe dark mode pasand hai")
-    mem._start_deferred_force_extract("Yaad rakhna mera backup code alpha hai")
+    mem._start_deferred_extract("Mujhe dark mode pasand hai")
+    mem._start_deferred_extract("Yaad rakhna mera backup code alpha hai")
 
     with mem._deferred_extract_lock:
         assert len(mem._deferred_extract_states) == 2
@@ -728,143 +545,12 @@ def test_memory_fast_chain_deferred_tracking_explicit_only(isolated_engines, mon
     warning = mem.consume_deferred_extraction_warning(timeout=2.0)
     assert warning == "Yaad rakhna mera backup code alpha hai"
 
-    mem._start_deferred_force_extract("Mujhe short answers pasand hain")
-    no_warning = mem.consume_deferred_extraction_warning(timeout=2.0)
-    assert no_warning is None
+    mem._start_deferred_extract("Mujhe short replies pasand hain")
+    assert mem.consume_deferred_extraction_warning(timeout=2.0) is None
 
 
-def test_router_and_domain_inference_for_memory_and_weather():
-    assert _classify_local_route_confident("Meri preferences aur habits batao") == "AGENTIC"
-    assert _classify_local_route_confident("Mera profile kya hai") == "AGENTIC"
-    assert _classify_local_route_confident("Aaj ka weather kaisa hai") == "FAST"
-
-    domains = infer_domains_from_command("Mera coding style aur preferences kya hain")
-    assert "research_memory" in domains
-
-
-def test_agentic_memory_tool_behavioral_and_full_profile(isolated_engines):
-    ltm = isolated_engines.ltm
-    beh = isolated_engines.beh
-    mem = isolated_engines.mem
-
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "DEGREE", "BCA")
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "ui_design",
-        "topic": "ui_theme",
-        "raw_statement": "Dark mode hi rakhna",
-        "meaning": "User prefers dark mode theme",
-        "trigger_contexts": "ui, websites",
-        "confidence": 0.90,
-    })
-
-    beh_obs = _execute_memory_action_local({"behavioral_recall": "all"}, mem)
-    assert "dark mode theme" in beh_obs.lower()
-
-    prof_obs = _execute_memory_action_local(
-        {"lifetime_recall": [{"entity": "User", "relation": "ALL"}]},
-        mem,
-    )
-    assert "Kaif Ansari" in prof_obs
-    assert "BCA" in prof_obs
-
-
-def test_fast_brain_context_proactive_reveal_bypass(isolated_engines):
-    ltm = isolated_engines.ltm
-    beh = isolated_engines.beh
-    mem = isolated_engines.mem
-
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "communication",
-        "topic": "communication_style",
-        "raw_statement": "Short replies do",
-        "meaning": "User prefers concise replies",
-        "trigger_contexts": "all replies",
-        "confidence": 0.90,
-    })
-
-    normal_ctx = build_fast_brain_context(
-        mem,
-        current_command="Aaj ka weather batao",
-        is_proactive_reveal=False,
-    )
-    assert "[LTM_KNOWN_FACTS]" in normal_ctx
-    assert "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]" in normal_ctx
-
-    reveal_ctx = build_fast_brain_context(
-        mem,
-        current_command="Haan batao kya message aaya",
-        is_proactive_reveal=True,
-    )
-    assert "[LTM_KNOWN_FACTS]" not in reveal_ctx
-    assert "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]" not in reveal_ctx
-
-
-def test_fast_brain_context_latency_budget(isolated_engines):
-    ltm = isolated_engines.ltm
-    beh = isolated_engines.beh
-    mem = isolated_engines.mem
-    counter = isolated_engines.embed_counter
-
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "LIVES_IN", "Muzaffarnagar")
-    ltm.record_triplet("Sahil Ali", "HAS_PHONE", "9876543210")
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "communication",
-        "topic": "communication_style",
-        "raw_statement": "Short replies do",
-        "meaning": "User prefers concise replies",
-        "trigger_contexts": "all replies",
-        "confidence": 0.90,
-    })
-
-    build_fast_brain_context(mem, current_command="Sahil ko message bhejo", is_proactive_reveal=False)
-    embeds_before = counter["count"]
-
-    t0 = time.perf_counter()
-    for _ in range(20):
-        build_fast_brain_context(mem, current_command="Sahil ko message bhejo", is_proactive_reveal=False)
-    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 20.0
-
-    assert counter["count"] == embeds_before
-    assert avg_ms < 10.0
-
-
-def test_ltm_full_profile_includes_two_hop_relationships(isolated_engines):
-    ltm = isolated_engines.ltm
-    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "HAS_FRIEND", "Sahil")
-    ltm.record_triplet("Sahil", "HAS_PHONE", "9876543210")
-    ltm.record_triplet("RandomEntity", "HAS_PHONE", "1111111111")
-
-    prof = ltm.search_lifetime_memory([{"entity": "User", "relation": "ALL"}])
-    assert "Kaif Ansari" in prof
-    assert "[User] --(HAS_FRIEND)--> [Sahil]" in prof
-    assert "[Sahil] --(HAS_PHONE)--> [9876543210]" in prof
-    assert "1111111111" not in prof
-
-
-def test_memory_question_first_skips_recall_queries_without_blocking_corrections(isolated_engines):
-    mem = isolated_engines.mem
-
-    assert mem._classify_message_priority(
-        "bhaee ye bata ki too mere bare mein kya kya yad hai aur meri preferences kya hain?"
-    ) == "skip"
-    assert mem._classify_message_priority("ye bata mere bare mein kya yaad hai") == "skip"
-    assert mem._classify_message_priority("Mere father ka naam kya hai?") == "skip"
-    assert mem._classify_message_priority('nahi bhai ye hai "kaif.ansari.global@gmail.com"') == "force"
-    assert mem._classify_message_priority("Yaad rakhna mera city Muzaffarnagar hai?") == "force"
-
-
-def test_memory_stale_while_revalidate_wifi_never_blocks(isolated_engines):
-    mem = ContextMemory(memory_path=isolated_engines.tmp_path)
+def test_stale_while_revalidate_wifi_cache_never_blocks(isolated_env):
+    mem = ContextMemory(memory_path=isolated_env.tmp_path)
     mem.ltm_client = None
     mem.summary_client = None
     mem._net_info_cache["ssid"] = "OldWiFi"
@@ -877,10 +563,10 @@ def test_memory_stale_while_revalidate_wifi_never_blocks(isolated_engines):
     mem._probe_wifi_ssid_sync = _slow_probe
 
     t0 = time.perf_counter()
-    first_val = mem._get_wifi_ssid()
+    first = mem._get_wifi_ssid()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    assert first_val == "OldWiFi"
+    assert first == "OldWiFi"
     assert elapsed_ms < 40.0
 
     deadline = time.monotonic() + 1.5
@@ -892,73 +578,166 @@ def test_memory_stale_while_revalidate_wifi_never_blocks(isolated_engines):
     assert mem._get_wifi_ssid() == "FreshWiFi"
 
 
-def test_behavioral_details_global_vs_ctx_telemetry_split(isolated_engines):
-    beh = isolated_engines.beh
-    beh._upsert_pattern({
-        "type": "preference",
-        "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "Code mein comments mat daalna",
-        "meaning": "User wants zero inline comments in code",
-        "trigger_contexts": "python, javascript, coding",
-        "confidence": 0.92,
-    })
-    beh._upsert_pattern({
-        "type": "routine",
-        "scope": "contextual",
-        "domain": "scheduling",
-        "topic": "coding_schedule",
-        "raw_statement": "Main raat ko coding schedule rakhta hoon",
-        "meaning": "User prefers scheduling coding sessions at night",
-        "trigger_contexts": "study timetable, daily schedule, night routine",
-        "confidence": 0.88,
-    })
+def test_router_intent_type_and_payload_parsing():
+    assert _infer_local_intent_type("Ab se mujhe light mode pasand hai", "FAST") == "statement"
+    assert _infer_local_intent_type("Mera naam Kaif Ansari hai", "FAST") == "statement"
+    assert _infer_local_intent_type("Aaj ka mausam kaisa hai?", "FAST") == "query"
+    assert _infer_local_intent_type("Mere baare mein kya yaad hai?", "AGENTIC") == "query"
+    assert _infer_local_intent_type("Mere liye landing page banao, dark mode pasand hai", "AGENTIC") == "mixed"
+    assert _infer_local_intent_type("Chrome kholo", "FAST") == "action"
 
-    fast_det = beh.format_fast_ephemeral_details(current_command="Aaj ka weather batao")
-    assert fast_det["global_count"] == 1
-    assert fast_det["ctx_count"] == 0
-    assert fast_det["total"] == 1
-
-    ag_det = beh.format_ephemeral_details(
-        current_command="Mera night coding schedule timetable banao",
-        english_query="create my night coding schedule timetable",
-        domains=["scheduling"],
+    parsed = GenericSemanticRouter._parse_router_payload(
+        {
+            "route": "FAST",
+            "intent_type": "statement",
+            "english_query": "user prefers light mode from now on",
+            "domains": ["general_none"],
+        },
+        "Ab se mujhe light mode pasand hai",
     )
-    assert ag_det["global_count"] == 1
-    assert ag_det["ctx_count"] == 1
-    assert ag_det["total"] == 2
+    assert parsed["route"] == "FAST"
+    assert parsed["intent_type"] == "statement"
+
+    assert _classify_local_route_confident("Meri preferences aur habits batao") == "AGENTIC"
+    assert _classify_local_route_confident("Aaj ka weather kaisa hai") == "FAST"
 
 
-def test_cold_session_recall_with_empty_recent_history(isolated_engines):
-    ltm = isolated_engines.ltm
-    beh = isolated_engines.beh
-    mem = isolated_engines.mem
+def test_fast_brain_statement_disables_tools_and_gui_snapshot(isolated_env, monkeypatch):
+    mem = isolated_env.mem
+    store = isolated_env.store
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
+
+    mem.ephemeral["current_intent_type"] = "statement"
+    mem.ephemeral["current_english_query"] = "switch to light mode"
+    mem.ephemeral["active_domains"] = ["gui_automation"]
+    mem.ephemeral["current_domain"] = "gui_automation"
+
+    captured = {}
+
+    def _fake_invoke(**kwargs):
+        captured["tools"] = kwargs.get("tools")
+        captured["messages"] = kwargs.get("messages")
+        return "[cheerful] Got it Kaif, ab se light mode preference note kar li.", {}, False
+
+    monkeypatch.setattr(fast_mod, "_PROVIDER_POOL", [(object(), "https://mock", "mock-model", "fast")])
+    monkeypatch.setattr(fast_mod, "_invoke_fast_llm", _fake_invoke)
+    monkeypatch.setattr(fast_mod, "update_fast_status", lambda *a, **kw: None)
+    monkeypatch.setattr(fast_mod, "update_fast_reply", lambda *a, **kw: None)
+    monkeypatch.setattr(fast_mod, "hide_fast_hud", lambda *a, **kw: None)
+    monkeypatch.setattr(fast_mod, "send_telegram_update", lambda *a, **kw: None)
+    monkeypatch.setattr(fast_mod, "clear_telegram_context", lambda *a, **kw: None)
+    monkeypatch.setattr(fast_mod.terminal_ui, "show_response", lambda *a, **kw: None)
+
+    res = fetch_from_groq(
+        "bhaee ek update hai ki ab se mujhe light mode pasand hai bahut.",
+        memory_instance=mem,
+        ephemeral=mem.ephemeral,
+    )
+    assert res is not None
+    assert "light mode" in res["response"].lower()
+    assert captured["tools"] is None
+    last_user_msg = captured["messages"][-1]["content"]
+    assert isinstance(last_user_msg, str)
+    assert "[ACTIVE_SCREEN]" not in last_user_msg
+
+
+def test_fast_brain_context_proactive_reveal_bypass_and_latency(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
+    counter = isolated_env.embed_counter
+
+    store.add_memory("User lives in Muzaffarnagar.", kind="fact", tier="core", entities=["User", "Muzaffarnagar"])
+    store.add_memory("User wants crisp replies.", kind="preference", tier="core", entities=["User"])
+
+    normal = build_fast_brain_context(mem, current_command="Aaj ka weather batao", is_proactive_reveal=False)
+    assert "[LTM_KNOWN_FACTS]" in normal
+    assert "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]" in normal
+
+    reveal = build_fast_brain_context(mem, current_command="Haan batao kya message aaya", is_proactive_reveal=True)
+    assert "[LTM_KNOWN_FACTS]" not in reveal
+    assert "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]" not in reveal
+
+    before = counter["count"]
+    t0 = time.perf_counter()
+    for _ in range(20):
+        build_fast_brain_context(mem, current_command="Aaj ka weather batao", is_proactive_reveal=False)
+    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 20.0
+
+    assert counter["count"] == before
+    assert avg_ms < 10.0
+
+
+def test_agentic_memory_action_unified_and_legacy_compat(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
+
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
+    store.add_memory("User's friend Sahil has phone number 9876543210.", kind="fact", tier="contextual", entities=["User", "Sahil"])
+    store.add_memory("User prefers light mode for UI.", kind="preference", tier="core", entities=["User"])
+
+    all_obs = _execute_memory_action_local({"search_memory": {"query": "all", "kind": "all"}}, mem)
+    assert "Kaif Ansari" in all_obs
+    assert "9876543210" in all_obs
+    assert "light mode" in all_obs
+
+    sahil_obs = _execute_memory_action_local({"search_memory": {"query": "Sahil phone", "kind": "fact"}}, mem)
+    assert "9876543210" in sahil_obs
+
+    pref_obs = _execute_memory_action_local({"search_memory": {"query": "UI theme", "kind": "preference"}}, mem)
+    assert "light mode" in pref_obs
+
+    legacy_ltm = _execute_memory_action_local({"lifetime_recall": [{"entity": "User", "relation": "ALL"}]}, mem)
+    assert "Kaif Ansari" in legacy_ltm
+
+    legacy_beh = _execute_memory_action_local({"behavioral_recall": "all"}, mem)
+    assert "light mode" in legacy_beh
+
+
+def test_ltm_and_behavioral_facades_for_rag_spam_and_shutdown(isolated_env):
+    ltm = isolated_env.ltm
+    beh = isolated_env.beh
+
+    vec = ltm._get_embedding("50% off mega clearance sale")
+    assert isinstance(vec, np.ndarray)
+    assert vec.shape == (384,)
+    assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-3
+
+    chunks = [f"document chunk {i} for local indexing" for i in range(12)]
+    embs = ltm.embed(chunks, is_query=False)
+    assert isinstance(embs, list)
+    assert len(embs) == 12
+    assert len(embs[0]) == 384
 
     ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
-    ltm.record_triplet("User", "HAS_EMAIL", "kaif.ansari.global@gmail.com")
-    ltm.record_triplet("User", "HAS_FRIEND", "Sahil")
-    ltm.record_triplet("Sahil", "HAS_PHONE", "9876543210")
     beh._upsert_pattern({
-        "type": "preference",
+        "meaning": "User prefers clean code without comments.",
         "scope": "global",
-        "domain": "coding",
-        "topic": "code_comments",
-        "raw_statement": "Code mein comments mat daalna",
-        "meaning": "User wants clean production code with zero inline comments",
-        "trigger_contexts": "python, coding",
-        "confidence": 0.95,
+        "confidence": 0.92,
     })
 
+    assert ltm.graph.number_of_edges() >= 1
+    stats = beh.get_stats()
+    assert stats["active_patterns"] == 1
+    assert stats["global_patterns"] == 1
+
+    ltm._save_graph()
+    beh.shutdown()
+
+
+def test_cold_session_context_injection_no_duplicate_headers(isolated_env):
+    mem = isolated_env.mem
+    store = isolated_env.store
+
+    store.add_memory("User's name is Kaif Ansari.", kind="fact", tier="core", entities=["User", "Kaif Ansari"])
+    store.add_memory("User lives in Muzaffarnagar.", kind="fact", tier="core", entities=["User", "Muzaffarnagar"])
+    store.add_memory("User wants zero inline comments in code.", kind="preference", tier="core", entities=["User"])
+
     mem.master_history = []
-    obs = _execute_memory_action_local(
-        {"lifetime_recall": [{"entity": "User", "relation": "ALL"}]},
-        mem,
-    )
-    assert "Kaif Ansari" in obs
-    assert "kaif.ansari.global@gmail.com" in obs
-    assert "Sahil" in obs
-    assert "9876543210" in obs
+    mem.ephemeral["active_domains"] = ["coding"]
+    mem.ephemeral["current_domain"] = "coding"
 
     ctx = mem.get_ephemeral_context(mode="agentic", current_command="Ek Python script bana do")
-    assert "zero inline comments" in ctx.lower()
+    assert ctx.count("[LTM_KNOWN_FACTS]") == 1
+    assert ctx.count("[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]") == 1
+    assert "Muzaffarnagar" in ctx
+    assert "zero inline comments" in ctx

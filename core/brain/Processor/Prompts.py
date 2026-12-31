@@ -66,7 +66,7 @@ AGENT_SYSTEM_PROMPT = """<agent_system_prompt>
   <environment_and_preferences>
     <directive>Read [IDENTITY], [SYSTEM_ENVIRONMENT], [NETWORK], [LTM_KNOWN_FACTS], and [ACTIVE_SCREEN_CANVAS] in <System_Snapshot> and [RUNTIME_STATE] footers directly. NEVER run exploratory terminal or Python commands to re-discover OS, username, home/desktop/downloads paths, or hostname. Treat [LTM_KNOWN_FACTS] as a compact top-facts preview, NOT the full database: skip redundant 'memory_actions' calls only when the exact requested fact is already shown there, and ALWAYS call 'memory_actions' for broad profile questions ("mere baare mein kya yaad hai?") or any personal detail absent from the preview.</directive>
     <directive>If [BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES] is present, apply matching preferences silently when they fit the current <Mission>, unless the current <Mission> asks otherwise. Never trigger unrequested tools from a behavioral pattern.</directive>
-    <directive>Background auto-memory extracts, stores, and updates durable personal facts and preferences automatically. Never ask the user whether to save or update facts or preferences in memory; simply acknowledge naturally.</directive>
+    <directive>Background auto-memory extracts, stores, and updates durable personal facts and preferences automatically. Never call 'memory_actions' to save or update memory (it is strictly read-only) and never ask the user whether to save or update facts or preferences; simply acknowledge naturally.</directive>
   </environment_and_preferences>
 
   <execution_world_discipline>
@@ -158,49 +158,36 @@ def get_native_tools():
                 types.FunctionDeclaration(
                     name="memory_actions",
                     description=(
-                        "[WHEN TO USE]: Retrieve past knowledge. Use for personal facts, relationships, contact info, user preferences/habits, or past conversation logs.\n"
-                        "[CRITICAL ANTI-HALLUCINATION RULES]:\n"
-                        "1. For targeted `entity: 'User'` lookups in `lifetime_recall`, pass an uppercase `relation` (e.g., 'FATHER', 'LIVES_IN', 'COLLEGE', 'HAS_PHONE'). For broad profile queries ('mere baare mein kya yaad hai?'), omit `relation` or pass `relation: 'ALL'`.\n"
-                        "2. NEVER pass full sentences or conversational filler as arguments.\n"
-                        "[RULE]: Pass EXACTLY ONE key ('recent_logs', 'lifetime_recall', OR 'behavioral_recall')."
+                        "[WHEN TO USE]: STRICTLY READ-ONLY retrieval of past knowledge. Use for personal facts, relationships, contact info, user preferences/habits, or past conversation logs. NEVER call this tool to save or update memory.\n"
+                        "[RULE]: Pass EXACTLY ONE key ('search_memory' OR 'recent_logs')."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
+                            "search_memory": types.Schema(
+                                type=types.Type.OBJECT,
+                                properties={
+                                    "query": types.Schema(
+                                        type=types.Type.STRING,
+                                        description="Search phrase, entity name, or 'all' for complete profile/preferences recall (e.g., 'Sahil phone', 'email', 'coding style', 'all')."
+                                    ),
+                                    "kind": types.Schema(
+                                        type=types.Type.STRING,
+                                        description="Optional filter: 'all' (default), 'fact', or 'preference'."
+                                    )
+                                },
+                                required=["query"],
+                                description=(
+                                    "[TARGET: Unified Long-Term & Preference Memory]\n"
+                                    "Searches all durable personal facts, contacts, relationships, and verified preferences in one call."
+                                )
+                            ),
                             "recent_logs": types.Schema(
                                 type=types.Type.STRING,
                                 description=(
                                     "[TARGET: Short-term Conversation Memory]\n"
                                     "Returns last 2 days of raw messages PLUS daily summaries for older days (up to 15 days).\n"
-                                    "[CRITICAL]: Value MUST be a SHORT 1-2 word keyword or entity name for filtering (e.g., 'project', 'Rahul', 'meeting')."
-                                )
-                            ),
-                            "lifetime_recall": types.Schema(
-                                type=types.Type.ARRAY,
-                                items=types.Schema(
-                                    type=types.Type.OBJECT,
-                                    properties={
-                                        "entity": types.Schema(
-                                            type=types.Type.STRING,
-                                            description="The exact core Entity Noun (e.g., 'User', 'Sahil', 'GhostVault')."
-                                        ),
-                                        "relation": types.Schema(
-                                            type=types.Type.STRING,
-                                            description="Optional. Uppercase relation name (e.g., 'FATHER', 'LIVES_IN', 'COLLEGE', 'HAS_PHONE', 'HAS_EMAIL'). Omit or pass 'ALL' with entity='User' for full profile recall."
-                                        )
-                                    },
-                                    required=["entity"]
-                                ),
-                                description=(
-                                    "[TARGET: Relational Knowledge Graph]\n"
-                                    "Pass an ARRAY of Objects. Example: [{\"entity\": \"User\", \"relation\": \"FATHER\"}], [{\"entity\": \"Sahil\"}], or [{\"entity\": \"User\", \"relation\": \"ALL\"}]."
-                                )
-                            ),
-                            "behavioral_recall": types.Schema(
-                                type=types.Type.STRING,
-                                description=(
-                                    "[TARGET: Stored User Preferences, Style Rules & Habits]\n"
-                                    "Pass 'all' to list all verified preferences/habits, or a short topic keyword (e.g., 'coding', 'ui', 'schedule', 'tone')."
+                                    "[CRITICAL]: Value MUST be a SHORT 1-2 word keyword or entity name for filtering (e.g., 'project', 'Sahil', 'meeting')."
                                 )
                             )
                         }

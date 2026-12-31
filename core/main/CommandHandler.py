@@ -308,7 +308,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
 
             try:
                 try:
-                    memory.add_message("USER", current_cmd, defer_force_verify=True)
+                    memory.add_message("USER", current_cmd, defer_force_verify=True, auto_extract=False)
                 except TypeError:
                     memory.add_message("USER", current_cmd)
             except Exception as exc:
@@ -542,6 +542,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             memory.ephemeral.pop("command_mute_voice", None)
             memory.ephemeral.pop("fast_chain_history", None)
             memory.ephemeral.pop("fast_chain_defer_hud", None)
+            memory.ephemeral.pop("current_intent_type", None)
         with _busy_lock:
             _active_commands = max(0, _active_commands - 1)
             still_busy = _active_commands > 0

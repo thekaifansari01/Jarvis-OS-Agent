@@ -43,6 +43,60 @@ from core.brain.config import (
 load_dotenv()
 
 VALID_DOMAINS = VALID_PROMPT_DOMAINS
+VALID_INTENT_TYPES = {"action", "query", "statement", "mixed"}
+
+_INTENT_EXPLICIT_REMEMBER_RE = re.compile(
+    r"\b(ya+d\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|note\s+kar\s*(?:lo|le|lena))\b",
+    re.IGNORECASE,
+)
+
+_INTENT_QUESTION_RE = re.compile(
+    r"\?\s*$|^\s*(?:kya|kab|kaise|kahan|kaun|kisne|kisko|kitna|kitne|kyu|kyun|"
+    r"what|who|when|where|why|how|which|can\s+you|could\s+you|will\s+you|do\s+you|is\s+there|tell\s+me)\b|"
+    r"\b(?:kya\s+(?:kya\s+)?(?:hai|hain|tha|thi|ya+d|pata|naam|nam|number|email|mail|preferences?|habits?|patterns?)|"
+    r"kaun\s+hai|kahan\s+hai|kab\s+hai|kaisa\s+hai|kaisi\s+hai|(?:ye|yeh|wo|woh|mujhe)\s+bata(?:o|en|\s*do)?(?:\s+ki)?)\b",
+    re.IGNORECASE,
+)
+
+_INTENT_ACTION_VERB_RE = re.compile(
+    r"\b(open|close|launch|start|play|chalao|bajao|kholo|khol|band\s*kar|send|bhejo|bhej|"
+    r"create|make|build|generate|write|likho|banao|bnao|bana|edit|fix|debug|run|execute|"
+    r"install|download|delete|remove|click|type|scroll|press|hotkey|draw|circle|highlight|"
+    r"screenshot|volume|brightness|lock|sleep|mute|unmute|search|fetch|scrape|summarize|"
+    r"transfer|call|dial|ring|set\s+wallpaper|schedule|remind)\b",
+    re.IGNORECASE,
+)
+
+_INTENT_STATEMENT_CUE_RE = re.compile(
+    r"\b(hamesha|always|never|kabhi\s*mat|kabhi\s*nahi|from\s*now\s*on|aage\s*se|ab\s+se|"
+    r"pasand|prefer|prefers|like\s+to|love\s+to|hate|dislike|avoid|aadat|routine|habit|"
+    r"favorite|favourite|comments?\s+mat|no\s+comments?|without\s+comments?|bina\s+comments?|"
+    r"(?:mera|meri|mere|my)\s+(?:naam|nam|email|mail|number|phone|city|college|school|degree|laptop|dost|bhai|behen|father|papa|mother|mummy|favorite|favourite)|"
+    r"correction|actually|nahi\s+(?:bhai|bhaee|bro|sir)?\s*(?:ye|yeh)\s+hai)\b|"
+    r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+    re.IGNORECASE,
+)
+
+
+def _infer_local_intent_type(command: str, route: str = "FAST", domains: Optional[List[str]] = None) -> str:
+    clean = (command or "").strip()
+    if not clean:
+        return "query"
+    has_action = bool(_INTENT_ACTION_VERB_RE.search(clean))
+    has_statement = bool(_INTENT_STATEMENT_CUE_RE.search(clean))
+    if _INTENT_EXPLICIT_REMEMBER_RE.search(clean):
+        return "mixed" if has_action else "statement"
+    if _INTENT_QUESTION_RE.search(clean):
+        if has_action:
+            return "action"
+        return "query"
+    if has_action and has_statement:
+        return "mixed"
+    if has_statement:
+        return "statement"
+    if has_action:
+        return "action"
+    return "query" if route == "FAST" else "action"
 
 
 class GenericSemanticRouter:
@@ -119,8 +173,16 @@ class GenericSemanticRouter:
         behavioral_domain = select_behavioral_domain(active_domains)
         primary_domain = active_domains[0] if active_domains else "general_none"
 
+        raw_intent = str(data.get("intent_type") or "").strip().lower()
+        intent_type = (
+            raw_intent
+            if raw_intent in VALID_INTENT_TYPES
+            else _infer_local_intent_type(command, route, active_domains)
+        )
+
         return {
             "route": route,
+            "intent_type": intent_type,
             "english_query": eng_q,
             "domain": behavioral_domain,
             "primary_domain": primary_domain,
@@ -136,10 +198,15 @@ class GenericSemanticRouter:
 
         system_prompt = (
             "You are an enterprise AI semantic router. Classify the CURRENT user command into strict JSON "
-            "with three keys:\n"
+            "with four keys:\n"
             "1. 'route': Either 'FAST' or 'AGENTIC'.\n"
-            "2. 'english_query': A concise 4-10 word pure English translation of the user's core intent (strip Hinglish/fillers).\n"
-            "3. 'domains': An array of 1 or 2 matching domain modules from: "
+            "2. 'intent_type': Exactly one of 'action', 'query', 'statement', or 'mixed'.\n"
+            "   - 'statement': User is sharing a personal fact, contact info, correction, or preference without asking for an immediate tool action (e.g. 'mera naam X hai', 'ab se mujhe light mode pasand hai', 'mera editor VS Code hai'). ALWAYS route pure statements to 'FAST', use ['general_none'] unless creator_identity applies, and NEVER paraphrase a preference statement into an action command like 'switch to light mode'.\n"
+            "   - 'query': User is asking a question or recalling information.\n"
+            "   - 'action': User wants a tool/task executed with no personal fact or preference stated.\n"
+            "   - 'mixed': User requests an action AND also states a durable fact or preference in the same message.\n"
+            "3. 'english_query': A concise 4-10 word pure English translation of the user's core intent (strip Hinglish/fillers).\n"
+            "4. 'domains': An array of 1 or 2 matching domain modules from: "
             "['coding', 'ui_design', 'gui_automation', 'screen_canvas', 'communication', 'scheduling', 'lifestyle', 'research_memory', 'system_mobile', 'creator_identity', 'general_none'].\n"
             "   - 'coding': Writing/debugging code, scripts, backend, APIs, Python, Rust, PHP, JS, C++, SQL.\n"
             "   - 'ui_design': Web pages, dashboards, HTML/CSS/Tailwind/React, frontend layouts.\n"
@@ -175,18 +242,19 @@ class GenericSemanticRouter:
             "- Complex GUI workflows (downloading/installing apps, setup wizards, long multi-page forms, multi-app pipelines), image generation/editing, or inspecting saved local image files.\n"
             "- Rich on-screen visual studio (screen_canvas): drawing flowcharts/architecture diagrams, custom SVG art/graphs, floating code/diff cards, live widgets (scoreboard, checklist, timer, progress, metric, sparkline), multi-step visual tutorials, or restyling/updating existing canvas items.\n\n"
             "### FEW-SHOT EXAMPLES\n"
-            "User: 'Hello Jarvis, tumhe kisne banaya hai?' -> {\"route\": \"FAST\", \"english_query\": \"who created jarvis\", \"domains\": [\"creator_identity\"]}\n"
-            "User: 'Screen pe ye kya error aa raha hai samjhao' -> {\"route\": \"FAST\", \"english_query\": \"explain the error currently visible on screen\", \"domains\": [\"general_none\"]}\n"
-            "User: 'Hi Jarvis, volume badha do' -> {\"route\": \"FAST\", \"english_query\": \"increase system volume\", \"domains\": [\"general_none\"]}\n"
-            "User: 'Mera 7 din ka study plan banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"create a 7 day study schedule plan\", \"domains\": [\"scheduling\"]}\n"
-            "User: 'Jarvis, Kaif ko email bhej do ki main late aaunga' -> {\"route\": \"AGENTIC\", \"english_query\": \"send email to Kaif about being late\", \"domains\": [\"communication\"]}\n"
-            "User: 'Mere liye ek portfolio dashboard banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"build a portfolio web dashboard\", \"domains\": [\"ui_design\", \"coding\"]}\n"
-            "User: 'Meri screen par quantum computer ka architecture diagram banao' -> {\"route\": \"AGENTIC\", \"english_query\": \"draw quantum computer architecture diagram on screen\", \"domains\": [\"screen_canvas\"]}\n"
-            "User: 'Mere father ka naam kya hai?' -> {\"route\": \"AGENTIC\", \"english_query\": \"what is my father name\", \"domains\": [\"research_memory\"]}\n\n"
+            "User: 'Hello Jarvis, tumhe kisne banaya hai?' -> {\"route\": \"FAST\", \"intent_type\": \"query\", \"english_query\": \"who created jarvis\", \"domains\": [\"creator_identity\"]}\n"
+            "User: 'Ab se mujhe light mode pasand hai' -> {\"route\": \"FAST\", \"intent_type\": \"statement\", \"english_query\": \"user prefers light mode from now on\", \"domains\": [\"general_none\"]}\n"
+            "User: 'Screen pe ye kya error aa raha hai samjhao' -> {\"route\": \"FAST\", \"intent_type\": \"query\", \"english_query\": \"explain the error currently visible on screen\", \"domains\": [\"general_none\"]}\n"
+            "User: 'Hi Jarvis, volume badha do' -> {\"route\": \"FAST\", \"intent_type\": \"action\", \"english_query\": \"increase system volume\", \"domains\": [\"general_none\"]}\n"
+            "User: 'Mera 7 din ka study plan banao' -> {\"route\": \"AGENTIC\", \"intent_type\": \"action\", \"english_query\": \"create a 7 day study schedule plan\", \"domains\": [\"scheduling\"]}\n"
+            "User: 'Jarvis, Kaif ko email bhej do ki main late aaunga' -> {\"route\": \"AGENTIC\", \"intent_type\": \"action\", \"english_query\": \"send email to Kaif about being late\", \"domains\": [\"communication\"]}\n"
+            "User: 'Mere liye ek portfolio dashboard banao, mujhe dark mode pasand hai' -> {\"route\": \"AGENTIC\", \"intent_type\": \"mixed\", \"english_query\": \"build a dark mode portfolio web dashboard\", \"domains\": [\"ui_design\", \"coding\"]}\n"
+            "User: 'Meri screen par quantum computer ka architecture diagram banao' -> {\"route\": \"AGENTIC\", \"intent_type\": \"action\", \"english_query\": \"draw quantum computer architecture diagram on screen\", \"domains\": [\"screen_canvas\"]}\n"
+            "User: 'Mere father ka naam kya hai?' -> {\"route\": \"AGENTIC\", \"intent_type\": \"query\", \"english_query\": \"what is my father name\", \"domains\": [\"research_memory\"]}\n\n"
             "### EXPLICIT AGENTIC & AUTH-AWARE ROUTING\n"
             "If the user explicitly addresses 'agentic' or asks the agent to draw a diagram/architecture/widget or run a deep task, ALWAYS route to AGENTIC.\n"
             "If the user command requires a tool that depends on OAuth or API keys (email, calendar, telegram, whatsapp, Tavily-based search, image generation), STILL route to AGENTIC regardless of whether the service is currently connected. The Agentic Brain will surface any missing-auth message directly to the user.\n"
-            "Return ONLY a raw single-line JSON object with keys 'route', 'english_query', and 'domains'. No markdown fences, no commentary."
+            "Return ONLY a raw single-line JSON object with keys 'route', 'intent_type', 'english_query', and 'domains'. No markdown fences, no commentary."
         )
 
         try:
@@ -254,7 +322,7 @@ class GenericSemanticRouter:
                 parsed["source"] = "tier1"
                 logger.info(
                     f"[ROUTER_TELEMETRY] source=tier1 | latency_ms={latency_ms:.1f} | "
-                    f"route={parsed['route']} | domains={parsed['domains']} | "
+                    f"route={parsed['route']} | intent={parsed['intent_type']} | domains={parsed['domains']} | "
                     f"behavioral={parsed['domain']} | eng='{parsed['english_query'][:60]}' | "
                     f"cmd='{command[:80]}'"
                 )
@@ -293,7 +361,7 @@ class GenericSemanticRouter:
                         parsed_fb["source"] = "tier2"
                         logger.info(
                             f"[ROUTER_TELEMETRY] source=tier2 | latency_ms={latency_ms_fb:.1f} | "
-                            f"route={parsed_fb['route']} | domains={parsed_fb['domains']} | "
+                            f"route={parsed_fb['route']} | intent={parsed_fb['intent_type']} | domains={parsed_fb['domains']} | "
                             f"behavioral={parsed_fb['domain']} | eng='{parsed_fb['english_query'][:60]}' | "
                             f"cmd='{command[:80]}'"
                         )
@@ -1229,13 +1297,15 @@ def get_route_decision(command: str, memory_instance=None) -> str:
         if local_confident_route == "AGENTIC" and _is_active_canvas_followup(cmd_lower):
             if "screen_canvas" not in local_domains:
                 local_domains = ["screen_canvas"] + [d for d in local_domains if d != "general_none"]
+        local_intent = _infer_local_intent_type(command, local_confident_route, local_domains)
         if memory_instance and hasattr(memory_instance, "ephemeral"):
             memory_instance.ephemeral["current_english_query"] = command
             memory_instance.ephemeral["current_domain"] = select_behavioral_domain(local_domains)
             memory_instance.ephemeral["active_domains"] = local_domains
+            memory_instance.ephemeral["current_intent_type"] = local_intent
         logger.info(
             f"[ROUTER_TELEMETRY] source=local_tier1 | latency_ms={local_ms:.2f} | "
-            f"route={local_confident_route} | domains={local_domains} | cmd='{command[:80]}'"
+            f"route={local_confident_route} | intent={local_intent} | domains={local_domains} | cmd='{command[:80]}'"
         )
         terminal_ui.show_route(
             local_confident_route,
@@ -1258,6 +1328,7 @@ def get_route_decision(command: str, memory_instance=None) -> str:
             memory_instance.ephemeral["current_english_query"] = cloud_result.get("english_query", command)
             memory_instance.ephemeral["current_domain"] = cloud_result.get("domain", "general_none")
             memory_instance.ephemeral["active_domains"] = cloud_result.get("domains", ["general_none"])
+            memory_instance.ephemeral["current_intent_type"] = cloud_result.get("intent_type", "mixed")
         terminal_ui.show_route(
             cloud_result["route"],
             domains=cloud_result.get("domains"),
@@ -1268,15 +1339,17 @@ def get_route_decision(command: str, memory_instance=None) -> str:
 
     logger.info("Using Local Rule-Based Fallback Router...")
     fallback_route = get_local_fallback_route(command)
+    local_domains = normalize_domains(None, command)
+    fallback_intent = _infer_local_intent_type(command, fallback_route, local_domains)
     logger.info(
-        f"[ROUTER_TELEMETRY] source=regex | route={fallback_route} | "
+        f"[ROUTER_TELEMETRY] source=regex | route={fallback_route} | intent={fallback_intent} | "
         f"cmd='{command[:80]}'"
     )
-    local_domains = normalize_domains(None, command)
     if memory_instance and hasattr(memory_instance, "ephemeral"):
         memory_instance.ephemeral["current_english_query"] = command
         memory_instance.ephemeral["current_domain"] = select_behavioral_domain(local_domains)
         memory_instance.ephemeral["active_domains"] = local_domains
+        memory_instance.ephemeral["current_intent_type"] = fallback_intent
     terminal_ui.show_route(fallback_route, domains=local_domains, source="regex")
     return fallback_route
 
@@ -1291,6 +1364,8 @@ def fetch_hybrid_response(raw_command: str, memory_instance=None) -> Optional[Di
         if not has_pending_confirm:
             reflex_result = _try_local_reflex(raw_command, memory_instance)
             if reflex_result is not None:
+                if memory_instance and hasattr(memory_instance, "trigger_extraction"):
+                    memory_instance.trigger_extraction(raw_command, intent_type="reflex", defer_verify=True)
                 return reflex_result
 
         t_route_start = time.perf_counter()
@@ -1301,10 +1376,30 @@ def fetch_hybrid_response(raw_command: str, memory_instance=None) -> Optional[Di
             if eng_q and not re.match(r"^(?:how|what|why|when|can\s+you\s+explain)\b", eng_q):
                 if _ENG_LIVE_VISION_ON_RE.search(eng_q):
                     logger.info(f"Live Vision ON intercepted via router english_query='{eng_q}'")
+                    if hasattr(memory_instance, "trigger_extraction"):
+                        memory_instance.trigger_extraction(raw_command, intent_type="reflex", defer_verify=True)
                     return _execute_live_vision_toggle(True, t_route_start, memory_instance, emit_route=False)
                 if _ENG_LIVE_VISION_OFF_RE.search(eng_q):
                     logger.info(f"Live Vision OFF intercepted via router english_query='{eng_q}'")
+                    if hasattr(memory_instance, "trigger_extraction"):
+                        memory_instance.trigger_extraction(raw_command, intent_type="reflex", defer_verify=True)
                     return _execute_live_vision_toggle(False, t_route_start, memory_instance, emit_route=False)
+
+        if memory_instance and hasattr(memory_instance, "trigger_extraction"):
+            eph = getattr(memory_instance, "ephemeral", None)
+            eph_dict = eph if isinstance(eph, dict) else {}
+            is_proactive_flow = bool(
+                eph_dict.get("proactive_reveal_items")
+                or eph_dict.get("proactive_declined")
+                or eph_dict.get("proactive_confirmed")
+            )
+            if not is_proactive_flow:
+                intent_type = str(eph_dict.get("current_intent_type") or "mixed")
+                memory_instance.trigger_extraction(
+                    raw_command,
+                    intent_type=intent_type,
+                    defer_verify=True,
+                )
 
         if decision == "AGENTIC":
             logger.info("Smart Router: AGENTIC (Deep Tasks, Memory, Comms & Visual Analysis)")

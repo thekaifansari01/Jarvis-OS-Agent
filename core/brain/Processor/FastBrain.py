@@ -1807,17 +1807,34 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             else raw_command
         )
 
-        is_live_copilot = is_live_vision_active()
-        is_explicit_visual_qa = is_live_vision_query(raw_command) or (
-            bool(english_query) and is_live_vision_query(english_query)
+        intent_type = (
+            str(ephemeral.get("current_intent_type") or "").strip().lower()
+            if isinstance(ephemeral, dict)
+            else ""
         )
-        has_explicit_gui_action = bool(_GUI_ACTION_VERB_RE.search(combined_query))
-        has_action_intent = _needs_action_tool(combined_query)
-        is_canvas_studio = bool(_CANVAS_STUDIO_RE.search(combined_query))
-        is_draw_intent = bool(_DRAW_INTENT_RE.search(combined_query)) and (not is_canvas_studio)
+        is_pure_statement = (
+            intent_type == "statement"
+            and (not is_proactive_reveal)
+            and (not _GUI_ACTION_VERB_RE.search(raw_command))
+            and (not _needs_action_tool(raw_command))
+            and (not _DRAW_INTENT_RE.search(raw_command))
+            and (not _CANVAS_STUDIO_RE.search(raw_command))
+            and (not is_live_vision_query(raw_command))
+        )
+
+        is_live_copilot = is_live_vision_active()
+        is_explicit_visual_qa = (not is_pure_statement) and (
+            is_live_vision_query(raw_command)
+            or (bool(english_query) and is_live_vision_query(english_query))
+        )
+        has_explicit_gui_action = (not is_pure_statement) and bool(_GUI_ACTION_VERB_RE.search(combined_query))
+        has_action_intent = (not is_pure_statement) and _needs_action_tool(combined_query)
+        is_canvas_studio = (not is_pure_statement) and bool(_CANVAS_STUDIO_RE.search(combined_query))
+        is_draw_intent = (not is_pure_statement) and bool(_DRAW_INTENT_RE.search(combined_query)) and (not is_canvas_studio)
 
         routed_gui = (
-            FAST_GUI_ENABLED
+            (not is_pure_statement)
+            and FAST_GUI_ENABLED
             and isinstance(ephemeral, dict)
             and (
                 "gui_automation" in (ephemeral.get("active_domains") or [])
@@ -1826,7 +1843,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
 
         is_visual_qa = (
-            LIVE_VISION_ENABLED
+            (not is_pure_statement)
+            and LIVE_VISION_ENABLED
             and (not is_proactive_reveal)
             and (not has_explicit_gui_action)
             and (not is_canvas_studio)
@@ -1837,13 +1855,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         )
 
         is_gui_likely = (
-            (not is_proactive_reveal)
+            (not is_pure_statement)
+            and (not is_proactive_reveal)
             and (not is_visual_qa)
             and (not is_canvas_studio)
             and (_needs_screen_context(combined_query) or has_explicit_gui_action or routed_gui or is_draw_intent)
         )
         needs_draw_grounding = (
-            FAST_GUI_ENABLED
+            (not is_pure_statement)
+            and FAST_GUI_ENABLED
             and is_draw_intent
             and (not is_proactive_reveal)
             and (not is_canvas_studio)
@@ -2010,9 +2030,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         messages.extend(recent_messages)
         messages.append({"role": "user", "content": first_user_content})
 
-        tools = None if is_proactive_reveal else _build_fast_brain_tools()
+        tools = None if (is_proactive_reveal or is_pure_statement) else _build_fast_brain_tools()
         is_action_likely = (
             (not is_proactive_reveal)
+            and (not is_pure_statement)
             and (is_gui_likely or has_action_intent or is_draw_intent or is_canvas_studio or has_explicit_gui_action)
         )
         allow_live_popup = (not is_action_likely) and (not chain_defer_hud)
@@ -2021,11 +2042,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         active_model_name = ordered_now[0][2] if ordered_now else FAST_MODEL
         logger.info(
             f"📤 Sending to Fast Brain | model={active_model_name} | history_turns={len(recent_messages)} | "
-            f"gui_ctx={bool(initial_screen_block)} | img={bool(initial_screen_img_b64 or initial_vision_images)} | "
+            f"intent={intent_type or 'auto'} | gui_ctx={bool(initial_screen_block)} | "
+            f"img={bool(initial_screen_img_b64 or initial_vision_images)} | "
             f"live_vision={use_vision_pool} | proactive_reveal={is_proactive_reveal}"
         )
 
-        max_reflex_steps = 1 if is_proactive_reveal else FAST_GUI_MAX_STEPS
+        max_reflex_steps = 1 if (is_proactive_reveal or is_pure_statement) else FAST_GUI_MAX_STEPS
         handoff_steps: List[str] = []
         final_response_text = ""
         executed_any_tool = False

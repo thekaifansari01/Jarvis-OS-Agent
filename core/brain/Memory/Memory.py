@@ -32,41 +32,23 @@ from core.logger.logger import logger
 
 class ContextMemory:
     _LEADING_FILLERS = re.compile(
-        r"^\s*(?:(?:jarvis|bhai|bro|sir|boss|hey|hi|hello|listen|sun|suno|dekh|dekho|please|plz|ek\s+kaam\s+kar(?:o|na)?)\b[\s,!.:-]*)+",
+        r"^\s*(?:(?:jarvis|bhai|bhaee|bro|sir|boss|hey|hi|hello|listen|sun|suno|dekh|dekho|please|plz|ek\s+kaam\s+kar(?:o|na)?)\b[\s,!.:-]*)+",
         re.IGNORECASE,
     )
 
-    _COMMAND_PREFIXES = (
-        "open ", "close ", "play ", "kholo", "band ", "send ", "bhej",
-        "write ", "run ", "execute ", "search ", "find ", "check ",
-        "screenshot", "lock ", "sleep ", "volume", "brightness",
-        "email ", "whatsapp ", "telegram ", "message ", "create ", "make ", "banao",
-        "fix ", "debug ", "install ", "delete ", "remove ", "analyze ", "explain ",
-    )
-
-    _QUESTION_STARTERS = re.compile(
-        r"^\s*(?:kya|kab|kaise|kahan|kaun|kisne|kisko|kitna|kitne|kyu|kyun|"
-        r"what|who|when|where|why|how|which|can\s+you|could\s+you|will\s+you|do\s+you|is\s+there|tell\s+me)\b",
+    _TRIVIAL_ACK_RE = re.compile(
+        r"^(?:hi|hello|hey|namaste|sup|whatsup|what'?s\s+up|hola|salam|"
+        r"good\s+(?:morning|evening|afternoon|night)|"
+        r"ok|okay|sure|cool|nice|thanks|thank\s+you|thik\s+hai|theek\s+hai|"
+        r"accha|acha|hmm|done|got\s+it|samajh\s+gaya|haan|han|nahi|yes|no|"
+        r"yeah|yup|nope|right|correct|stop|cancel|clear|bye|goodbye)[\s!?.,]*$",
         re.IGNORECASE,
     )
 
-    _INLINE_QUESTION_PATTERN = re.compile(
-        r"\b(?:kya\s+(?:kya\s+)?(?:hai|hain|tha|thi|yaad|yad|pata|naam|nam|number|email|mail|preferences?|habits?|patterns?)|"
-        r"kaun\s+hai|kahan\s+hai|kab\s+hai|kitna\s+hai|"
-        r"(?:ye|yeh|wo|woh|mujhe)\s+bata(?:o|\s*do)?(?:\s+ki)?)\b",
-        re.IGNORECASE,
-    )
-
-    _EXPLICIT_PERMANENT_PATTERN = re.compile(
-        r"\b(yaad\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|from\s*now\s*on|aage\s*se|"
-        r"hamesha|always|never|kabhi\s*mat|kabhi\s*nahi|roz|rozana|daily|every\s*day|"
-        r"every\s*morning|every\s*night|meri\s*aadat|usually|aksar|by\s*default|strictly)\b",
-        re.IGNORECASE,
-    )
-
-    _EXPLICIT_REMEMBER_ONLY_PATTERN = re.compile(
-        r"\b(yaad\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|"
-        r"memory\s+mein\s+(?:save|daal|rakh)|save\s+(?:this|it)\s+(?:in|to)\s+memory)\b",
+    _EXPLICIT_REMEMBER_PATTERN = re.compile(
+        r"\b(ya+d\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|"
+        r"memory\s+mein\s+(?:save|daal|rakh)|save\s+(?:this|it)\s+(?:in|to)\s+memory|"
+        r"note\s+kar\s*(?:lo|le|lena))\b",
         re.IGNORECASE,
     )
 
@@ -76,68 +58,36 @@ class ContextMemory:
         re.IGNORECASE,
     )
 
-    _PREFERENCE_SIGNAL_PATTERN = re.compile(
-        r"\b(pasand|prefer|prefers|like\s+to|love\s+to|hate|dislike|avoid|aadat|routine|habit|"
-        r"favorite|favourite|dark\s+mode|light\s+mode|glassmorph\w*|vanilla\s+js|zero[- ]dependency|"
-        r"inline\s+comments?|no\s+comments?|without\s+comments?|bina\s+comments?|"
-        r"comments?\s+mat|mat\s+(?:daalna|daal|likhna|likho|use\s+karna|use\s+karo|karna\s+use)|"
-        r"use\s+mat\s+kar(?:na|o)?|hi\s+rakhna|rakhna\s+hamesha|"
-        r"short\s+(?:reply|replies|answer|answers|mein)|concise|crisp\s+replies?|brief\s+answers?|"
-        r"detailed\s+(?:reply|replies|answer|answers)|hinglish\s+mein|english\s+mein|"
-        r"formal\s+tone|casual\s+tone|no\s+sugarcoating|direct\s+answer)\b",
+    _QUESTION_STARTERS = re.compile(
+        r"^\s*(?:kya|kab|kaise|kahan|kaun|kisne|kisko|kitna|kitne|kyu|kyun|"
+        r"what|who|when|where|why|how|which|can\s+you|could\s+you|will\s+you|do\s+you|is\s+there|tell\s+me)\b",
         re.IGNORECASE,
     )
 
-    _SELF_PRONOUN_PATTERN = re.compile(
-        r"\b(mai|main|hum|mujhe|mera|meri|mere|hu|hun|hoon|i|my|me)\b",
+    _INLINE_QUESTION_PATTERN = re.compile(
+        r"\b(?:kya\s+(?:kya\s+)?(?:hai|hain|tha|thi|ya+d|pata|naam|nam|number|email|mail|preferences?|habits?|patterns?)|"
+        r"kaun\s+hai|kahan\s+hai|kab\s+hai|kitna\s+hai|"
+        r"(?:ye|yeh|wo|woh|mujhe)\s+bata(?:o|en|\s*do)?(?:\s+ki)?)\b",
         re.IGNORECASE,
     )
 
-    _MEIN_SELF_PATTERN = re.compile(
-        r"(?:^|[.!?,]\s*|\b(?:aur|and|lekin|but|ki|that)\s+)mein\b|"
-        r"\bmein\s+(?:hu|hun|hoon|ek|a|rehta|rehti|padhta|padhti|kaam|karta|karti|kar\s+raha|kar\s+rahi|bana\s+raha|bana\s+rahi|se\s+hu|se\s+hun|se\s+hoon)\b",
+    _DURABLE_CUE_PATTERN = re.compile(
+        r"\b(hamesha|always|never|kabhi\s*mat|kabhi\s*nahi|from\s*now\s*on|aage\s*se|ab\s+se|"
+        r"pasand|prefer|prefers|like\s+to|love\s+to|hate|dislike|avoid|aadat|routine|habit|"
+        r"favorite|favourite|comments?\s+mat|no\s+comments?|without\s+comments?|bina\s+comments?|"
+        r"mera\s+(?:naam|nam|email|mail|number|phone|city|college|school|degree|laptop|dost|bhai|behen|father|papa|mother|mummy)|"
+        r"my\s+(?:name|email|phone|number|city|college|degree|laptop|friend|brother|sister|father|mother)|"
+        r"correction|actually|nahi\s+(?:bhai|bhaee|bro|sir)?\s*(?:ye|yeh)\s+hai)\b",
         re.IGNORECASE,
     )
 
-    _NON_FACT_SELF_PHRASES = re.compile(
-        r"\b(?:mera|meri|mere|my)\s+(?:(?:is|ye|yeh|current|active|open|visible)\s+)?"
-        r"(?:screen|desktop|window|tab|tabs|browser|page|site|website|button|box|bar|input|cursor|mouse|canvas|overlay)\b|"
-        r"\b(?:mujhe|mujhko)\s+(?:batao|bata|btado|bata\s*do|bata\s+dena|dikhao|dikha|dikha\s*do|sunao|padho|de\s*do)\b",
-        re.IGNORECASE,
+    _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE)
+    _STRICT_EMAIL_RE = re.compile(
+        r"^[A-Za-z0-9_%+\-](?:[A-Za-z0-9._%+\-]*[A-Za-z0-9_%+\-])?@"
+        r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?"
+        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}$"
     )
-
-    _EMAIL_LIKE_PATTERN = re.compile(
-        r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-        re.IGNORECASE,
-    )
-
-    _PHONE_LIKE_PATTERN = re.compile(
-        r"(?<!\d)(?:\+?\d[\d\s\-().]{8,16}\d)(?!\d)",
-    )
-
-    _SEND_ACTION_PATTERN = re.compile(
-        r"\b(?:send|bhej|bhejo|bhej\s*do|forward|reply)\b",
-        re.IGNORECASE,
-    )
-
-    _CORRECTION_PATTERN = re.compile(
-        r"\b(?:correction|actually|nahi\s+(?:bhai|bro|sir|yaar)?\s*(?:ye|yeh|wo|woh)\s+hai|"
-        r"sahi\s+(?:wala|wali|email|mail|number|naam|name|city|address)|"
-        r"galat\s+(?:hai|tha|save|ho\s+gaya)|"
-        r"ab\s+se\s+(?:mera|meri|mere|mujhe)|"
-        r"(?:email|mail|number|phone|naam|name|city)\s+(?:update|change|replace|correct)\s+kar)\b",
-        re.IGNORECASE,
-    )
-
-    @classmethod
-    def _has_contact_value(cls, text: str) -> bool:
-        raw = text or ""
-        if cls._EMAIL_LIKE_PATTERN.search(raw):
-            return True
-        for m in cls._PHONE_LIKE_PATTERN.finditer(raw):
-            if sum(1 for c in m.group(0) if c.isdigit()) >= 10:
-                return True
-        return False
+    _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d[\d\s\-().]{8,16}\d)(?!\d)")
 
     def __init__(self, memory_path="Data/jarvis_memory"):
         self.memory_path = Path(memory_path)
@@ -180,6 +130,7 @@ class ContextMemory:
         self._summary_generation_lock = threading.Lock()
         self._deferred_extract_lock = threading.Lock()
         self._deferred_extract_states = []
+        self._json_mode_supported = True
 
         try:
             self.ltm_client = openai.OpenAI(
@@ -187,7 +138,7 @@ class ContextMemory:
                 base_url=LTM_EXTRACTION_ENDPOINT,
             ) if LTM_EXTRACTION_API_KEY else None
         except Exception as e:
-            logger.error(f"Failed to initialize LTM extraction client: {e}")
+            logger.error(f"Failed to initialize memory extraction client: {e}")
             self.ltm_client = None
 
         try:
@@ -212,264 +163,476 @@ class ContextMemory:
         if not os.getenv("PYTEST_CURRENT_TEST"):
             self._start_network_prewarm()
 
-    def _classify_message_priority(self, message: str) -> str:
-        if self._is_hard_skip(message):
-            return "skip"
-        if self._is_force_include(message):
-            return "force"
-        return "llm"
+    @classmethod
+    def _has_contact_value(cls, text: str) -> bool:
+        raw = text or ""
+        if cls._EMAIL_RE.search(raw):
+            return True
+        for m in cls._PHONE_RE.finditer(raw):
+            if sum(1 for c in m.group(0) if c.isdigit()) >= 10:
+                return True
+        return False
 
-    def _is_hard_skip(self, message: str) -> bool:
+    @classmethod
+    def _is_trivial_message(cls, message: str) -> bool:
         if not message or not message.strip():
             return True
+        low = message.lower().strip()
+        cleaned = cls._LEADING_FILLERS.sub("", low).strip()
+        if not cleaned:
+            return True
+        if cls._TRIVIAL_ACK_RE.match(cleaned):
+            return True
+        return False
+
+    @classmethod
+    def _is_valid_memory_text(cls, text: str) -> bool:
+        clean = str(text or "").strip()
+        if len(clean) < 6:
+            return False
+        if not any(c.isascii() and c.isalnum() for c in clean):
+            return False
+        if cls._TEMPORARY_ONE_OFF_PATTERN.search(clean):
+            return False
+        for token in re.findall(r"\S+@\S+", clean):
+            candidate = token.strip(".,;:!?\"'()[]<>")
+            if not cls._STRICT_EMAIL_RE.match(candidate):
+                logger.debug(f"Rejecting memory with malformed email token: '{candidate}'")
+                return False
+            local_part, domain_part = candidate.split("@", 1)
+            if ".." in local_part or domain_part.lower().startswith(("therate", "attherate")):
+                logger.debug(f"Rejecting memory with STT email artifact: '{candidate}'")
+                return False
+        return True
+
+    def _decide_extraction_mode(self, message: str, intent_type: str = "") -> str:
+        if self._is_trivial_message(message):
+            return "skip"
 
         low = message.lower().strip()
         cleaned = self._LEADING_FILLERS.sub("", low).strip()
+        intent = str(intent_type or "").strip().lower()
 
-        if not cleaned:
-            return True
+        if self._EXPLICIT_REMEMBER_PATTERN.search(cleaned):
+            return "force"
 
-        if self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(cleaned):
-            return False
+        if intent == "reflex":
+            return "skip"
+
+        if intent == "query":
+            return "skip"
+
+        if intent in ("statement", "mixed"):
+            return "async"
+
+        if intent == "action":
+            if self._DURABLE_CUE_PATTERN.search(cleaned) or self._has_contact_value(cleaned):
+                return "async"
+            return "skip"
 
         is_question = (
             bool(cleaned.endswith("?"))
             or bool(self._QUESTION_STARTERS.search(cleaned))
             or bool(self._INLINE_QUESTION_PATTERN.search(cleaned))
         )
-
         if is_question:
-            if self._has_contact_value(cleaned) and self._CORRECTION_PATTERN.search(cleaned):
-                return False
-            return True
+            if self._has_contact_value(cleaned) and self._DURABLE_CUE_PATTERN.search(cleaned):
+                return "async"
+            return "skip"
 
-        if self._EXPLICIT_PERMANENT_PATTERN.search(cleaned):
-            return False
+        return "async"
 
-        if (
-            self._PREFERENCE_SIGNAL_PATTERN.search(cleaned)
-            or self._has_contact_value(cleaned)
-            or self._CORRECTION_PATTERN.search(cleaned)
-        ):
-            return False
-
-        cleaned_fact_view = self._NON_FACT_SELF_PHRASES.sub(" ", cleaned)
-        has_self_ref = bool(
-            self._SELF_PRONOUN_PATTERN.search(cleaned_fact_view)
-            or self._MEIN_SELF_PATTERN.search(cleaned_fact_view)
-        )
-
-        if re.match(
-            r"^(hi|hello|hey|namaste|sup|whatsup|what'?s\s+up|hola|salam|good\s+(morning|evening|afternoon|night))[\s!?.,]*$",
-            cleaned,
-        ):
-            return True
-
-        if re.match(
-            r"^(ok|okay|sure|cool|nice|thanks|thank\s+you|thik\s+hai|theek\s+hai|accha|acha|hmm|done|got\s+it|samajh\s+gaya|haan|han|nahi|yes|no|yeah|yup|nope|right|correct)[\s!?.,]*$",
-            cleaned,
-        ):
-            return True
-
-        command_verb_pattern = re.compile(
-            r"\b(open|kholo|khol|close|band|play|chalao|bajao|send|bhej\w*|write|likho|likh|"
-            r"run|execute|search|find|check|screenshot|volume|brightness|lock|sleep|mute|unmute|"
-            r"banao|bnao|bana|dikhao|dikha|lagao|laga|draw|circle|arrow|highlight|spotlight|"
-            r"verify|pause|resume|reset|hatao|hata|clear|save|"
-            r"click|type|enter|scroll|press|hotkey|focus|switch|tab|tabs|kro|karo|kardo|maar|daba|dabao|again|dobara|dubara)\b",
-            re.IGNORECASE,
-        )
-
-        explicit_self_pattern = re.compile(
-            r"\b(mera|meri|mere|mujhe|mujhko|my|me|myself|hu|hun|hoon|i\s+am|i'?m)\b",
-            re.IGNORECASE,
-        )
-
-        if command_verb_pattern.search(cleaned):
-            if self._is_force_include(message) or explicit_self_pattern.search(cleaned_fact_view):
-                return False
-            return True
-
-        if has_self_ref:
-            return False
-
-        if is_question:
-            return True
-
-        if any(cleaned.startswith(prefix) for prefix in self._COMMAND_PREFIXES):
-            return True
-
-        return True
-
-    def _is_force_include(self, message: str) -> bool:
+    def trigger_extraction(self, message: str, intent_type: str = "mixed", defer_verify: bool = True) -> str:
         if not message or not message.strip():
-            return False
+            return "skip"
 
-        raw_msg = message.strip()
-        low = raw_msg.lower()
-        cleaned = self._LEADING_FILLERS.sub("", low).strip()
-        clean_raw = self._LEADING_FILLERS.sub("", raw_msg).strip()
-
-        if not cleaned:
-            return False
-
-        if self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(cleaned):
-            return True
-
-        if self._has_contact_value(cleaned) and self._CORRECTION_PATTERN.search(cleaned):
-            return True
-
-        is_question = bool(cleaned.endswith("?")) or bool(self._QUESTION_STARTERS.search(cleaned))
-        if is_question:
-            return False
-
-        profile_pattern = re.compile(
-            r"\b(mera|meri|mere|mere\s+paas|my)\s+"
-            r"(naam|name|age|umar|email|mail|gmail|number|phone|mobile|contact|whatsapp|telegram|"
-            r"instagram|handle|username|laptop|computer|pc|device|model|college|school|university|"
-            r"degree|course|city|shehar|gaon|village|job|kaam|profession|project|bhai|behen|dost|friend|"
-            r"father|mother|papa|mummy|mom|dad|gf|bf|girlfriend|boyfriend|birthday|janamdin|"
-            r"janmdin|anniversary|wife|husband|address|location|surname|sirname|nickname|roll|id)\b",
-            re.IGNORECASE,
+        mode = self._decide_extraction_mode(message, intent_type=intent_type)
+        logger.info(
+            f"[MEM_TELEMETRY] extract={mode} | intent={intent_type or 'auto'} | msg='{message[:80]}'"
         )
 
-        identity_pattern = re.compile(
-            r"\b(mai|main|mein|i\s+am|i'?m)\s+"
-            r"(?:\d+\s+(?:saal|year|years)|.{0,40}?\b(?:developer|engineer|student|designer|coder|"
-            r"freelancer|teacher|doctor|manager|writer|artist|programmer|trader)\b)",
-            re.IGNORECASE,
-        )
+        if mode == "skip":
+            return "skip"
 
-        preference_pattern = re.compile(
-            r"\b(mujhe|mujhko|mera|meri|mere)\s+.{1,40}?\b(pasand|nahi\s*pasand|prefer|like|love|hate|dislike)\b|"
-            r"\bi\s+(?:always\s+|usually\s+|strictly\s+)?(?:prefer|like|love|hate|dislike|avoid)\b",
-            re.IGNORECASE,
-        )
+        if mode == "force":
+            if defer_verify:
+                self._start_deferred_extract(message)
+            else:
+                self._sync_extract_and_verify(message, set_ephemeral_flag=True)
+            return "force"
 
-        style_imperative_pattern = re.compile(
-            r"\b(?:comments?\s+mat|no\s+inline\s+comments?|without\s+comments?|bina\s+comments?|"
-            r"dark\s+mode\s+(?:hi\s+)?rakhna|light\s+mode\s+(?:hi\s+)?rakhna|"
-            r"short\s+(?:reply|replies|answers?)\s+(?:do|dena|rakhna)|"
-            r"use\s+mat\s+kar(?:na|o)?)\b",
-            re.IGNORECASE,
-        )
+        self._async_extract_and_reconcile(message)
+        return "async"
 
-        has_profile = bool(profile_pattern.search(cleaned))
-        has_identity = bool(identity_pattern.search(cleaned))
-        has_preference = bool(preference_pattern.search(cleaned))
-        has_style_imp = bool(style_imperative_pattern.search(cleaned))
-        has_explicit_perm = bool(self._EXPLICIT_PERMANENT_PATTERN.search(cleaned))
-        has_correction = bool(self._CORRECTION_PATTERN.search(cleaned))
-        has_contact_fact = bool(
-            self._has_contact_value(cleaned)
-            and (
-                not self._SEND_ACTION_PATTERN.search(cleaned)
-                or has_correction
-                or self._SELF_PRONOUN_PATTERN.search(cleaned)
-            )
-        )
+    @staticmethod
+    def _safe_parse_extraction_json(raw_text: str):
+        if not raw_text:
+            raise ValueError("empty_llm_json")
+        clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
+        json_match = re.search(r"(\{.*\})", clean_text, re.DOTALL)
+        if json_match:
+            clean_text = json_match.group(1).strip()
+        try:
+            parsed = json.loads(clean_text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        try:
+            from json_repair import repair_json
+            repaired = repair_json(clean_text, return_objects=False)
+            if isinstance(repaired, str):
+                parsed = json.loads(repaired)
+                if isinstance(parsed, dict):
+                    return parsed
+            elif isinstance(repaired, dict):
+                return repaired
+        except Exception:
+            pass
+        depth = 0
+        in_str = False
+        esc = False
+        for i, ch in enumerate(clean_text):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    parsed = json.loads(clean_text[:i + 1])
+                    if isinstance(parsed, dict):
+                        return parsed
+        if depth > 0:
+            parsed = json.loads(clean_text + ("}" * depth))
+            if isinstance(parsed, dict):
+                return parsed
+        raise ValueError("unparseable_extraction_json")
 
-        if (
-            has_profile
-            or has_identity
-            or has_preference
-            or has_style_imp
-            or has_explicit_perm
-            or has_correction
-            or has_contact_fact
-        ):
-            return True
+    def _call_extraction_llm(self, system_prompt: str, user_prompt: str, max_tokens: int = 900) -> dict:
+        if not self.ltm_client:
+            raise RuntimeError("no_ltm_client")
 
-        project_verb = re.search(
-            r"\b(mai|main|mein)\s+(\S+)\s+(bana|bana\s+raha|bana\s+rahi|develop|building|build)\b",
-            clean_raw,
-            re.IGNORECASE,
-        )
-        if project_verb:
-            entity = project_verb.group(2)
-            if entity and entity[0].isupper() and entity.lower() not in {
-                "ek", "a", "an", "ye", "yeh", "wo", "woh", "kuch",
-            }:
-                return True
+        last_err = None
+        for attempt in range(3):
+            use_json_mode = self._json_mode_supported
+            try:
+                req_kwargs = {
+                    "model": LTM_EXTRACTION_MODEL,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": max_tokens,
+                }
+                if use_json_mode:
+                    req_kwargs["response_format"] = {"type": "json_object"}
+                response = self.ltm_client.chat.completions.create(**req_kwargs)
+                raw_text = (response.choices[0].message.content or "").strip()
+                logger.info(f"Memory LLM output (first 600 chars): {raw_text[:600]}")
+                try:
+                    return self._safe_parse_extraction_json(raw_text)
+                except Exception:
+                    logger.error(f"Memory LLM unparseable raw output: {raw_text[:1600]}")
+                    raise
+            except Exception as e:
+                last_err = e
+                err_low = str(e).lower()
+                if use_json_mode and (
+                    "failed to generate json" in err_low
+                    or "failed to validate json" in err_low
+                    or "json_validate_failed" in err_low
+                    or "response_format" in err_low
+                ):
+                    self._json_mode_supported = False
+                    logger.info("Memory extraction provider rejected response_format; switching permanently to repair mode.")
+                    continue
+                logger.error(f"Memory extraction LLM error (attempt {attempt + 1}/3): {e}")
+                if attempt < 2:
+                    sleep_s = 2.0 if "429" in err_low or "rate limit" in err_low else 1.0
+                    time.sleep(sleep_s)
 
-        return False
+        raise RuntimeError(f"api_error: {str(last_err)[:200]}")
 
-    def _is_valid_triplet(self, src, rel, tgt):
-        if not src or not rel or not tgt:
-            return False
-        src_clean = str(src).strip()
-        tgt_clean = str(tgt).strip()
-        rel_clean = str(rel).strip().lower()
-
-        if not src_clean or not tgt_clean or not rel_clean:
-            return False
-
-        if not any(c.isascii() and c.isalnum() for c in src_clean):
-            return False
-        if not any(c.isascii() and c.isalnum() for c in tgt_clean):
-            return False
-
-        email_relations = {
-            "has_email", "email", "mail", "gmail", "email_address", "email_id",
-        }
-        phone_relations = {
-            "has_phone", "phone", "mobile", "mobile_number", "contact",
-            "whatsapp", "whatsapp_number", "contact_number", "phone_number",
-        }
-
-        if rel_clean in email_relations:
-            clean_email = re.sub(r"\s+", "", tgt_clean)
-            clean_email = re.sub(r"[^\x20-\x7E]", "", clean_email)
-            if not re.match(
-                r"^[A-Za-z0-9_%+\-](?:[A-Za-z0-9._%+\-]*[A-Za-z0-9_%+\-])?@"
-                r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?"
-                r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}$",
-                clean_email,
+    def _get_recent_context_excluding_latest(self, latest_message: str, max_items: int = 4) -> str:
+        with self._lock:
+            hist = list(self.master_history[-(max_items + 2):])
+        if hist:
+            last = hist[-1]
+            if (
+                str(last.get("role", "")).upper() == "USER"
+                and str(last.get("message", "")).strip() == latest_message.strip()
             ):
-                logger.debug(f"Rejecting email triplet with invalid format: '{tgt_clean}'")
-                return False
-            local_part, domain_part = clean_email.split("@", 1)
-            domain_low = domain_part.lower()
-            if ".." in local_part or domain_low.startswith(("therate", "attherate")):
-                logger.debug(f"Rejecting email triplet with malformed or STT artifact: '{tgt_clean}'")
-                return False
-        elif rel_clean in phone_relations:
-            digits = sum(1 for c in tgt_clean if c.isdigit())
-            if digits < 7:
-                logger.debug(f"Rejecting phone triplet with invalid format: '{tgt_clean}'")
-                return False
+                hist = hist[:-1]
+        trimmed = hist[-max_items:]
+        if not trimmed:
+            return "No recent history."
+        lines = []
+        for msg in trimmed:
+            role = str(msg.get("role", "")).strip()
+            text = str(msg.get("message", "")).strip()[:300]
+            if text:
+                lines.append(f"{role}: {text}")
+        return "\n".join(lines) if lines else "No recent history."
 
-        invalid_entities = {
-            "agent", "info", "system", "jarvis", "data", "unknown",
-            "yes", "no", "today", "tomorrow", "now", "thing", "stuff",
-            "morning", "evening", "night", "afternoon", "subah", "raat", "shaam",
-            "none", "null", "true", "false", "bhai", "sir", "bro",
-        }
-        if src_clean.lower() in invalid_entities or tgt_clean.lower() in invalid_entities:
-            return False
-        if len(src_clean) < 2 or len(tgt_clean) < 2:
-            return False
-        if src_clean.lower() == tgt_clean.lower():
-            return False
+    def _extract_stage_a(self, message: str, recent_history: str) -> list:
+        prompt = f"""Extract durable personal facts and preferences about the user from the latest message (using recent conversation context to resolve short replies or corrections).
 
-        family_relations = {
-            "father", "mother", "brother", "sister", "son",
-            "daughter", "spouse", "uncle", "aunt",
-        }
-        if rel_clean in family_relations:
-            if len(src_clean.split()) > 4 or len(tgt_clean.split()) > 4:
-                return False
+RULES:
+1. Output strictly valid JSON: {{"memories": [...]}}. Return {{"memories": []}} if there are no durable facts or preferences (e.g. pure commands, questions, greetings, temporary one-off moods like "sirf abhi ke liye" / "just this once").
+2. Each memory MUST be a single, self-contained, clear English sentence.
+   - Good: "User's name is Kaif Ansari."
+   - Good: "User lives in Muzaffarnagar."
+   - Good: "User's friend Sahil has phone number 9876543210."
+   - Good: "User prefers dark mode for UI."
+   - Good: "User wants zero inline comments in code."
+   - Good: "User's favorite code editor is VS Code."
+3. If the message has multiple facts or preferences, emit one item per atomic fact/preference. Do NOT combine unrelated facts into one sentence.
+4. Normalize obvious voice-STT phonetic spellings of well-known cities or tools (e.g., "muzaphpharangar" -> "Muzaffarnagar", "VSCode" -> "VS Code") and clean phone spacing. Skip clearly broken STT emails (e.g. leading dot or "@therate").
+5. Never treat casual addressing ("bhai", "bro") as a family/friend relation, and never store Jarvis as a person.
+6. Field definitions:
+   - "kind": "fact" (identity, location, contacts, family, friends, devices, projects, education, work) OR "preference" (UI theme, coding style, reply tone/length, language, routines, favorite tools).
+   - "tier": "core" (name, city, profession/degree, primary device, universal style rules like theme/code comments/reply length/favorite editor) OR "contextual" (specific friends/contacts, secondary emails, situational habits).
+   - "entities": short array of proper nouns involved, always including "User" when relevant (e.g. ["User", "Sahil"]).
+   - "confidence": float between 0.0 and 1.0.
 
-        ephemeral_or_behavioral_relations = {
-            "is_doing", "eating", "going", "will_give", "must_remember",
-            "status_update", "remember", "searching", "asking", "said",
-            "talking_to", "wants_to", "planning_to", "habit", "has_habit",
-            "routine", "has_routine", "daily_routine", "prefers_time",
-            "works_at_time", "coding_time", "schedule",
+[Recent Context]:
+{recent_history}
+
+[Latest User Message]:
+"{message}"
+
+Return ONLY JSON:
+{{"memories": [{{"text": "...", "kind": "fact|preference", "tier": "core|contextual", "entities": ["User"], "confidence": 0.95}}]}}"""
+
+        data = self._call_extraction_llm(
+            system_prompt="You are a concise, accurate memory extractor. Output strictly valid JSON only.",
+            user_prompt=prompt,
+            max_tokens=900,
+        )
+        raw_items = data.get("memories")
+        if not isinstance(raw_items, list):
+            return []
+
+        valid_items = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            try:
+                conf = float(item.get("confidence", 0.0))
+            except (ValueError, TypeError):
+                conf = 0.0
+            if conf < 0.65:
+                continue
+            if not self._is_valid_memory_text(text):
+                continue
+            kind = str(item.get("kind") or "fact").strip().lower()
+            if kind not in ("fact", "preference"):
+                kind = "fact"
+            tier = str(item.get("tier") or "contextual").strip().lower()
+            if tier not in ("core", "contextual"):
+                tier = "contextual"
+            entities = item.get("entities")
+            if not isinstance(entities, list) or not entities:
+                entities = ["User"]
+            valid_items.append({
+                "text": text,
+                "kind": kind,
+                "tier": tier,
+                "entities": [str(e).strip() for e in entities if str(e).strip()],
+                "confidence": conf,
+            })
+        return valid_items
+
+    def _reconcile_stage_b(self, candidate: dict, existing_candidates: list, message: str, recent_history: str) -> dict:
+        numbered_lines = []
+        for idx, ex in enumerate(existing_candidates, 1):
+            numbered_lines.append(f"#{idx}: [{ex['kind']}/{ex['tier']}] {ex['text']}")
+        existing_block = "\n".join(numbered_lines)
+
+        prompt = f"""Decide how a NEW memory relates to the EXISTING memories listed below.
+
+RULES:
+- "NOOP": The new memory says the exact same thing as one of the existing memories (set target_index to that #).
+- "REPLACE": The new memory explicitly updates, corrects, or contradicts ONE specific existing memory (set target_index to that exact #). Example: switching dark mode to light mode, changing city, or correcting a specific wrong email/number. NEVER replace an unrelated memory or a primary email when only a secondary email is being corrected.
+- "ADD": The new memory is a distinct additional fact or preference (e.g. a second email address, a different friend, or a different coding rule). Set target_index to 0.
+- Optional "merged_text": If REPLACE, write the clean updated English sentence (or leave empty to use the new memory text verbatim).
+
+[Existing Memories]:
+{existing_block}
+
+[Recent Context]:
+{recent_history}
+
+[User's Latest Message]:
+"{message}"
+
+[New Memory]:
+[{candidate['kind']}/{candidate['tier']}] {candidate['text']}
+
+Return ONLY JSON:
+{{"action": "ADD|NOOP|REPLACE", "target_index": 0, "merged_text": ""}}"""
+
+        data = self._call_extraction_llm(
+            system_prompt="You are a strict memory reconciler. Output strictly valid JSON only.",
+            user_prompt=prompt,
+            max_tokens=200,
+        )
+        action = str(data.get("action") or "ADD").strip().upper()
+        if action not in ("ADD", "NOOP", "REPLACE"):
+            action = "ADD"
+        try:
+            target_idx = int(data.get("target_index", 0))
+        except (ValueError, TypeError):
+            target_idx = 0
+        merged_text = str(data.get("merged_text") or "").strip()
+        return {
+            "action": action,
+            "target_index": target_idx,
+            "merged_text": merged_text,
         }
-        if rel_clean in ephemeral_or_behavioral_relations:
-            return False
-        return True
+
+    def _extract_and_reconcile(self, message: str, is_force: bool = False) -> dict:
+        if not self.ltm_client:
+            return {
+                "saved": 0,
+                "added": 0,
+                "reinforced": 0,
+                "replaced": 0,
+                "skipped": True,
+                "reason": "no_ltm_client",
+            }
+
+        if self._TEMPORARY_ONE_OFF_PATTERN.search(message or ""):
+            return {
+                "saved": 0,
+                "added": 0,
+                "reinforced": 0,
+                "replaced": 0,
+                "skipped": True,
+                "reason": "temporary_one_off",
+            }
+
+        result = {
+            "saved": 0,
+            "added": 0,
+            "reinforced": 0,
+            "replaced": 0,
+            "skipped": False,
+            "reason": "",
+        }
+
+        with self._extract_lock:
+            recent_history = self._get_recent_context_excluding_latest(message, max_items=4)
+            try:
+                extracted = self._extract_stage_a(message, recent_history)
+            except Exception as e:
+                result["reason"] = str(e)
+                if is_force:
+                    raise
+                return result
+
+            if not extracted:
+                result["skipped"] = True
+                result["reason"] = "no_durable_memories"
+                return result
+
+            from core.brain.Memory.MemoryStore import memory_store
+
+            for cand in extracted:
+                try:
+                    existing_cands, cand_emb = memory_store.find_reconcile_candidates(
+                        text=cand["text"],
+                        kind=cand["kind"],
+                        entities=cand["entities"],
+                        max_candidates=3,
+                    )
+
+                    if not existing_cands:
+                        memory_store.add_memory(
+                            text=cand["text"],
+                            kind=cand["kind"],
+                            tier=cand["tier"],
+                            entities=cand["entities"],
+                            confidence=cand["confidence"],
+                            source_message=message,
+                            embedding=cand_emb,
+                        )
+                        result["added"] += 1
+                        result["saved"] += 1
+                        continue
+
+                    try:
+                        decision = self._reconcile_stage_b(cand, existing_cands, message, recent_history)
+                    except Exception as rec_err:
+                        logger.warning(f"Stage B reconcile fallback ({rec_err}): applying safe local decision.")
+                        if existing_cands[0]["similarity"] >= 0.92:
+                            decision = {"action": "NOOP", "target_index": 1, "merged_text": ""}
+                        else:
+                            decision = {"action": "ADD", "target_index": 0, "merged_text": ""}
+
+                    act = decision["action"]
+                    t_idx = decision["target_index"]
+                    merged = decision["merged_text"]
+
+                    if act == "NOOP":
+                        pick = existing_cands[t_idx - 1] if 1 <= t_idx <= len(existing_cands) else existing_cands[0]
+                        memory_store.reinforce_memory(
+                            mem_id=pick["id"],
+                            confidence=cand["confidence"],
+                            tier=cand["tier"],
+                            entities=cand["entities"],
+                            source_message=message,
+                        )
+                        result["reinforced"] += 1
+                        result["saved"] += 1
+                    elif act == "REPLACE" and 1 <= t_idx <= len(existing_cands):
+                        pick = existing_cands[t_idx - 1]
+                        final_text = merged if (merged and self._is_valid_memory_text(merged)) else cand["text"]
+                        use_emb = None if final_text != cand["text"] else cand_emb
+                        memory_store.replace_memory(
+                            target_id=pick["id"],
+                            text=final_text,
+                            kind=cand["kind"],
+                            tier=cand["tier"],
+                            entities=cand["entities"],
+                            confidence=cand["confidence"],
+                            source_message=message,
+                            embedding=use_emb,
+                        )
+                        result["replaced"] += 1
+                        result["saved"] += 1
+                    else:
+                        memory_store.add_memory(
+                            text=cand["text"],
+                            kind=cand["kind"],
+                            tier=cand["tier"],
+                            entities=cand["entities"],
+                            confidence=cand["confidence"],
+                            source_message=message,
+                            embedding=cand_emb,
+                        )
+                        result["added"] += 1
+                        result["saved"] += 1
+                except Exception as item_err:
+                    logger.error(f"Memory reconcile save error for '{cand.get('text', '')[:60]}': {item_err}")
+
+            logger.info(
+                f"Unified Memory Write | extracted={len(extracted)} | "
+                f"added={result['added']} | reinforced={result['reinforced']} | replaced={result['replaced']}"
+            )
+            return result
 
     def set_pending_confirmation(self, task_data=None, ttl_seconds=90):
         with self._lock:
@@ -763,16 +926,11 @@ class ContextMemory:
 
         def _worker():
             try:
-                if key == "ssid":
-                    val = self._probe_wifi_ssid_sync()
-                    ttl = 120
-                else:
-                    val = self._probe_local_ip_sync()
-                    ttl = 120
+                val = self._probe_wifi_ssid_sync() if key == "ssid" else self._probe_local_ip_sync()
                 now = time.time()
                 with self._lock:
                     self._net_info_cache[key] = val
-                    self._net_info_expiry[key] = now + ttl
+                    self._net_info_expiry[key] = now + 120
             except Exception as e:
                 logger.debug(f"Async network refresh failed ({key}): {e}")
             finally:
@@ -911,56 +1069,6 @@ class ContextMemory:
         self._trigger_net_refresh_async("ip")
         return "Unknown"
 
-    def _build_ltm_context_block(
-        self,
-        current_command: str = "",
-        english_query: str = "",
-        mode: str = "agentic",
-    ) -> tuple:
-        try:
-            from core.brain.Memory.LifetimeMemory import ltm_engine
-
-            core_limit = 4 if mode == "fast" else 5
-            query_limit = 3 if mode == "fast" else 5
-
-            core_facts = ltm_engine.get_core_identity_facts(limit=core_limit)
-            combined_query = f"{current_command or ''} {english_query or ''}".strip()
-            query_facts = (
-                ltm_engine.get_query_relevant_facts(combined_query, limit=query_limit)
-                if combined_query
-                else []
-            )
-
-            merged = []
-            seen = set()
-            for fact in core_facts:
-                if fact not in seen:
-                    seen.add(fact)
-                    merged.append(fact)
-            for fact in query_facts:
-                if fact not in seen:
-                    seen.add(fact)
-                    merged.append(fact)
-
-            if not merged:
-                return "", 0
-
-            lines = ["[LTM_KNOWN_FACTS]"]
-            for fact in merged:
-                lines.append(f"- {fact}")
-            return "\n".join(lines), len(merged)
-        except Exception as e:
-            logger.warning(f"LTM facts block error ({mode}): {e}")
-            return "", 0
-
-    def _get_ltm_facts_block(self, current_command: str = "", english_query: str = "", mode: str = "agentic") -> str:
-        block, _ = self._build_ltm_context_block(
-            current_command=current_command,
-            english_query=english_query,
-            mode=mode,
-        )
-        return block
-
     def _get_active_canvas_block(self) -> str:
         try:
             from tools.SystemTools.ScreenCanvasTool import get_canvas_state_snapshot
@@ -1001,7 +1109,6 @@ class ContextMemory:
                     if not item.get("revealed", False)
                 ]
                 english_query = self.ephemeral.get("current_english_query", "")
-                active_domains = list(self.ephemeral.get("active_domains") or [])
 
             blocks = [
                 f"[IDENTITY] User Name: {user_name}",
@@ -1020,41 +1127,34 @@ class ContextMemory:
                 blocks.append(canvas_block)
 
             ltm_count = 0
-            beh_count = 0
+            beh_total = 0
             beh_global = 0
             beh_ctx = 0
-            beh_top_sim = 0.0
+            top_sim = 0.0
 
             if not is_proactive_reveal:
-                ltm_block, ltm_count = self._build_ltm_context_block(
-                    current_command=current_command,
-                    english_query=english_query,
-                    mode="fast",
-                )
-                if ltm_block:
-                    blocks.append(ltm_block)
-
                 try:
-                    from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-                    beh_det = behavioral_pattern_engine.format_fast_ephemeral_details(
-                        current_command=current_command,
+                    from core.brain.Memory.MemoryStore import memory_store
+                    det = memory_store.get_fast_context_details(
+                        query_text=current_command,
                         english_query=english_query,
-                        domains=active_domains,
                     )
-                    beh_block = beh_det["block"]
-                    beh_count = beh_det["total"]
-                    beh_global = beh_det["global_count"]
-                    beh_ctx = beh_det["ctx_count"]
-                    beh_top_sim = beh_det["top_sim"]
-                    if beh_block:
-                        blocks.append(beh_block)
+                    if det["facts_block"]:
+                        blocks.append(det["facts_block"])
+                    if det["prefs_block"]:
+                        blocks.append(det["prefs_block"])
+                    ltm_count = det["ltm_count"]
+                    beh_total = det["beh_total"]
+                    beh_global = det["beh_global"]
+                    beh_ctx = det["beh_ctx"]
+                    top_sim = det["top_sim"]
                 except Exception as e:
-                    logger.error(f"Behavioral ephemeral inject error (fast): {e}")
+                    logger.error(f"Unified memory inject error (fast): {e}")
 
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
             logger.info(
                 f"[MEM_TELEMETRY] mode=fast | ltm_injected={ltm_count} | "
-                f"beh_injected={beh_count} (global={beh_global}, ctx={beh_ctx}, top_sim={beh_top_sim:.2f}) | "
+                f"beh_injected={beh_total} (global={beh_global}, ctx={beh_ctx}, top_sim={top_sim:.2f}) | "
                 f"latency_ms={elapsed_ms:.2f}"
             )
             return "\n\n".join(blocks)
@@ -1079,34 +1179,31 @@ class ContextMemory:
         wifi_ssid = self._get_wifi_ssid()
         local_ip = self._get_local_ip()
 
-        beh_block = ""
-        beh_count = 0
+        facts_block = ""
+        prefs_block = ""
+        ltm_count = 0
+        beh_total = 0
         beh_global = 0
         beh_ctx = 0
-        beh_top_sim = 0.0
-        try:
-            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-            beh_det = behavioral_pattern_engine.format_ephemeral_details(
-                current_command=current_command,
-                mode=mode,
-                english_query=english_query,
-                domain=domain,
-                domains=active_domains,
-            )
-            beh_block = beh_det["block"]
-            beh_count = beh_det["total"]
-            beh_global = beh_det["global_count"]
-            beh_ctx = beh_det["ctx_count"]
-            beh_top_sim = beh_det["top_sim"]
-        except Exception as e:
-            logger.error(f"Behavioral ephemeral inject error ({mode}): {e}")
-            beh_block = ""
+        top_sim = 0.0
+        dom_list = active_domains or ([domain] if domain else ["general_none"])
 
-        ltm_block, ltm_count = self._build_ltm_context_block(
-            current_command=current_command,
-            english_query=english_query,
-            mode="agentic",
-        )
+        try:
+            from core.brain.Memory.MemoryStore import memory_store
+            det = memory_store.get_agentic_context_details(
+                query_text=current_command,
+                english_query=english_query,
+                domains=dom_list,
+            )
+            facts_block = det["facts_block"]
+            prefs_block = det["prefs_block"]
+            ltm_count = det["ltm_count"]
+            beh_total = det["beh_total"]
+            beh_global = det["beh_global"]
+            beh_ctx = det["beh_ctx"]
+            top_sim = det["top_sim"]
+        except Exception as e:
+            logger.error(f"Unified memory inject error ({mode}): {e}")
 
         tz_str = sys_info.get("timezone", "Unknown")
         os_line = f"{sys_info.get('os_name', 'Unknown')} {sys_info.get('os_release', '')}".strip()
@@ -1151,16 +1248,16 @@ class ContextMemory:
         canvas_block = self._get_active_canvas_block()
         if canvas_block:
             blocks.append(canvas_block)
-        if beh_block:
-            blocks.append(beh_block)
-        if ltm_block:
-            blocks.append(ltm_block)
+        if prefs_block:
+            blocks.append(prefs_block)
+        if facts_block:
+            blocks.append(facts_block)
 
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         logger.info(
-            f"[MEM_TELEMETRY] mode=agentic | domains={active_domains or [domain or 'general_none']} | "
-            f"ltm_injected={ltm_count} | beh_injected={beh_count} "
-            f"(global={beh_global}, ctx={beh_ctx}, top_sim={beh_top_sim:.2f}) | "
+            f"[MEM_TELEMETRY] mode=agentic | domains={dom_list} | "
+            f"ltm_injected={ltm_count} | beh_injected={beh_total} "
+            f"(global={beh_global}, ctx={beh_ctx}, top_sim={top_sim:.2f}) | "
             f"latency_ms={elapsed_ms:.2f}"
         )
         return "\n\n".join(blocks)
@@ -1170,30 +1267,22 @@ class ContextMemory:
             self._prune_expired_ephemeral()
             self.sync_connected_devices()
             english_query = self.ephemeral.get("current_english_query", "")
-            domain = self.ephemeral.get("current_domain", "")
             active_domains = list(self.ephemeral.get("active_domains") or [])
 
         sys_info = self._gather_system_info()
-
-        beh_block = ""
+        facts_block = ""
+        prefs_block = ""
         try:
-            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-            beh_block = behavioral_pattern_engine.format_ephemeral_block(
-                current_command=current_command,
-                mode="agentic",
+            from core.brain.Memory.MemoryStore import memory_store
+            det = memory_store.get_agentic_context_details(
+                query_text=current_command,
                 english_query=english_query,
-                domain=domain,
                 domains=active_domains,
             )
+            facts_block = det["facts_block"]
+            prefs_block = det["prefs_block"]
         except Exception as e:
-            logger.error(f"Behavioral ephemeral inject error (static): {e}")
-            beh_block = ""
-
-        ltm_block = self._get_ltm_facts_block(
-            current_command=current_command,
-            english_query=english_query,
-            mode="agentic",
-        )
+            logger.error(f"Unified memory inject error (static): {e}")
 
         os_line = f"{sys_info.get('os_name', 'Unknown')} {sys_info.get('os_release', '')}".strip()
         user_name = os.getenv("USER_NAME", "Sir")
@@ -1212,10 +1301,10 @@ class ContextMemory:
             f"- Desktop: {sys_info.get('desktop', 'Unknown')}\n"
             f"- Downloads: {sys_info.get('downloads', 'Unknown')}"
         )
-        if beh_block:
-            blocks.append(beh_block)
-        if ltm_block:
-            blocks.append(ltm_block)
+        if prefs_block:
+            blocks.append(prefs_block)
+        if facts_block:
+            blocks.append(facts_block)
 
         return "\n\n".join(blocks)
 
@@ -1236,9 +1325,7 @@ class ContextMemory:
         tz_str = self._gather_system_info().get("timezone", "Unknown")
 
         if waiting_confirm:
-            pending_summary = None
-            if isinstance(pending_data, dict):
-                pending_summary = pending_data.get("proactive_question")
+            pending_summary = pending_data.get("proactive_question") if isinstance(pending_data, dict) else None
             confirm_str = pending_summary or "Active — awaiting user reply"
         else:
             confirm_str = "None"
@@ -1246,11 +1333,16 @@ class ContextMemory:
         now = datetime.now()
         time_str = now.strftime("%A, %d %B %Y | %I:%M %p")
 
-        ltm_block = self._get_ltm_facts_block(
-            current_command=current_command,
-            english_query=english_query,
-            mode="agentic",
-        )
+        facts_block = ""
+        try:
+            from core.brain.Memory.MemoryStore import memory_store
+            det = memory_store.get_fast_context_details(
+                query_text=current_command,
+                english_query=english_query,
+            )
+            facts_block = det["facts_block"]
+        except Exception as e:
+            logger.error(f"Unified memory inject error (dynamic): {e}")
 
         blocks = []
         blocks.append(
@@ -1269,8 +1361,8 @@ class ContextMemory:
         canvas_block = self._get_active_canvas_block()
         if canvas_block:
             blocks.append(canvas_block)
-        if ltm_block:
-            blocks.append(ltm_block)
+        if facts_block:
+            blocks.append(facts_block)
 
         return "\n\n".join(blocks)
 
@@ -1587,10 +1679,8 @@ class ContextMemory:
                 continue
 
             try:
-                result = self._extract_hybrid_memory_ai(message, is_force=True)
-                ltm_saved = int(result.get("ltm_saved", 0)) if result else 0
-                beh_saved = int(result.get("behavioral_saved", 0)) if result else 0
-                if ltm_saved > 0 or beh_saved > 0 or bool(result and result.get("is_task_only")):
+                res = self._extract_and_reconcile(message, is_force=True)
+                if res.get("saved", 0) > 0 or res.get("skipped"):
                     logger.info(f"Retry extraction resolved: '{message[:80]}'")
                     continue
             except Exception as e:
@@ -1604,54 +1694,38 @@ class ContextMemory:
             self._retry_queue = remaining
             self._save_retry_queue()
 
-    def _async_extract_hybrid_memory(self, message):
+    def _async_extract_and_reconcile(self, message: str):
         def _worker():
             try:
-                result = self._extract_hybrid_memory_ai(message)
-                if result and str(result.get("reason", "")).startswith("api_error"):
-                    self._queue_for_retry(message, result.get("reason"))
+                res = self._extract_and_reconcile(message, is_force=False)
+                if res and str(res.get("reason", "")).startswith("api_error"):
+                    self._queue_for_retry(message, res.get("reason"))
             except Exception as e:
-                logger.error(f"Async extraction worker failed: {e}")
+                logger.error(f"Async memory extraction worker failed: {e}")
                 self._queue_for_retry(message, f"async_error: {str(e)[:150]}")
 
         try:
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as e:
-            logger.error(f"Hybrid memory thread starting error: {e}")
+            logger.error(f"Memory worker start error: {e}")
             self._queue_for_retry(message, f"thread_error: {str(e)[:150]}")
 
-    def _sync_extract_and_verify(self, message, set_ephemeral_flag: bool = True):
-        is_explicit_rem = bool(self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(message or ""))
-        edges_before = -1
-        patterns_before = -1
-
-        try:
-            from core.brain.Memory.LifetimeMemory import ltm_engine
-            edges_before = ltm_engine.graph.number_of_edges()
-        except Exception:
-            pass
-
-        try:
-            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-            patterns_before = len(behavioral_pattern_engine.patterns)
-        except Exception:
-            pass
-
+    def _sync_extract_and_verify(self, message: str, set_ephemeral_flag: bool = True) -> bool:
+        is_explicit_rem = bool(self._EXPLICIT_REMEMBER_PATTERN.search(message or ""))
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(self._extract_hybrid_memory_ai, message, True)
+        future = executor.submit(self._extract_and_reconcile, message, True)
 
-        result = None
         try:
-            result = future.result(timeout=8.0)
+            res = future.result(timeout=10.0)
         except concurrent.futures.TimeoutError:
-            logger.warning(f"Force extraction timeout after 8s: '{message[:80]}'")
+            logger.warning(f"Force memory extraction timeout after 10s: '{message[:80]}'")
             if set_ephemeral_flag and is_explicit_rem:
                 self.ephemeral["extraction_failed"] = message
             self._queue_for_retry(message, "force_timeout")
             future.add_done_callback(lambda f: self._on_late_extraction(f, message))
             return False
         except Exception as e:
-            logger.error(f"Force extraction raised: {e}")
+            logger.error(f"Force memory extraction raised: {e}")
             if set_ephemeral_flag and is_explicit_rem:
                 self.ephemeral["extraction_failed"] = message
             self._queue_for_retry(message, f"force_raised: {str(e)[:150]}")
@@ -1659,65 +1733,26 @@ class ContextMemory:
         finally:
             executor.shutdown(wait=False)
 
-        ltm_saved = int(result.get("ltm_saved", 0)) if result else 0
-        beh_saved = int(result.get("behavioral_saved", 0)) if result else 0
-        reason = (result.get("reason", "") if result else "") or ""
-        skipped = bool(result.get("skipped", False)) if result else False
-        is_task_only = bool(result.get("is_task_only", False)) if result else False
-
-        edges_after = edges_before
-        patterns_after = patterns_before
-
-        try:
-            from core.brain.Memory.LifetimeMemory import ltm_engine
-            edges_after = ltm_engine.graph.number_of_edges()
-        except Exception:
-            pass
-
-        try:
-            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-            patterns_after = len(behavioral_pattern_engine.patterns)
-        except Exception:
-            pass
-
-        edges_delta = (edges_after - edges_before) if edges_before >= 0 else 0
-        patterns_delta = (patterns_after - patterns_before) if patterns_before >= 0 else 0
-
-        verified = (ltm_saved > 0) or (beh_saved > 0) or (edges_delta > 0) or (patterns_delta > 0)
-
-        if verified:
+        if res and (res.get("saved", 0) > 0 or res.get("reason") == "temporary_one_off"):
             if set_ephemeral_flag:
                 self.ephemeral.pop("extraction_failed", None)
-            logger.info(
-                f"Force extraction VERIFIED: ltm={ltm_saved} (delta_edges={edges_delta}) "
-                f"behavioral={beh_saved} (delta_patterns={patterns_delta})"
-            )
             return True
 
-        if is_task_only:
-            if set_ephemeral_flag:
-                self.ephemeral.pop("extraction_failed", None)
-            logger.info(
-                f"Force extraction evaluated as pure task instruction (no durable facts): '{message[:80]}'"
-            )
+        if res and res.get("reason") == "no_durable_memories":
+            logger.info(f"Force extraction found no durable memory in message: '{message[:80]}'")
             return True
-
-        if skipped:
-            logger.warning(f"Force extraction skipped by LLM (reason={reason}): '{message[:80]}'")
-        else:
-            logger.warning(f"Force extraction completed empty: '{message[:80]}'")
 
         if set_ephemeral_flag and is_explicit_rem:
             self.ephemeral["extraction_failed"] = message
-        self._queue_for_retry(message, f"force_empty: {reason}")
+        self._queue_for_retry(message, f"force_empty: {(res or {}).get('reason', '')}")
         return False
 
-    def _start_deferred_force_extract(self, message: str):
+    def _start_deferred_extract(self, message: str):
         state = {
             "event": threading.Event(),
             "message": message,
             "failed": False,
-            "explicit_remember": bool(self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(message or "")),
+            "explicit_remember": bool(self._EXPLICIT_REMEMBER_PATTERN.search(message or "")),
         }
         with self._deferred_extract_lock:
             self._deferred_extract_states.append(state)
@@ -1730,7 +1765,7 @@ class ContextMemory:
                 if not ok:
                     state["failed"] = True
             except Exception as e:
-                logger.error(f"Deferred force extraction worker failed: {e}")
+                logger.error(f"Deferred memory extraction worker failed: {e}")
                 state["failed"] = True
             finally:
                 state["event"].set()
@@ -1738,7 +1773,7 @@ class ContextMemory:
         try:
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as e:
-            logger.error(f"Failed to start deferred force extraction thread: {e}")
+            logger.error(f"Failed to start deferred memory extraction thread: {e}")
             state["failed"] = True
             state["event"].set()
 
@@ -1763,345 +1798,14 @@ class ContextMemory:
 
     def _on_late_extraction(self, future, message):
         try:
-            result = future.result(timeout=30)
-            ltm_saved = int(result.get("ltm_saved", 0)) if result else 0
-            beh_saved = int(result.get("behavioral_saved", 0)) if result else 0
-            if ltm_saved > 0 or beh_saved > 0:
-                logger.info(f"Late extraction succeeded for: '{message[:80]}'")
+            res = future.result(timeout=30)
+            if res and res.get("saved", 0) > 0:
+                logger.info(f"Late memory extraction succeeded for: '{message[:80]}'")
                 if self.ephemeral.get("extraction_failed") == message:
                     self.ephemeral.pop("extraction_failed", None)
                 self._remove_from_retry_queue(message)
         except Exception as e:
-            logger.warning(f"Late extraction failed: {e}")
-
-    @staticmethod
-    def _safe_parse_extraction_json(raw_text: str):
-        if not raw_text:
-            raise ValueError("empty_llm_json")
-        clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
-        json_match = re.search(r"(\{.*\})", clean_text, re.DOTALL)
-        if json_match:
-            clean_text = json_match.group(1).strip()
-        try:
-            parsed = json.loads(clean_text)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            pass
-        try:
-            from json_repair import repair_json
-            repaired = repair_json(clean_text, return_objects=False)
-            if isinstance(repaired, str):
-                parsed = json.loads(repaired)
-                if isinstance(parsed, dict):
-                    return parsed
-            elif isinstance(repaired, dict):
-                return repaired
-        except Exception:
-            pass
-        depth = 0
-        in_str = False
-        esc = False
-        for i, ch in enumerate(clean_text):
-            if esc:
-                esc = False
-                continue
-            if ch == "\\":
-                esc = True
-                continue
-            if ch == '"':
-                in_str = not in_str
-                continue
-            if in_str:
-                continue
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    parsed = json.loads(clean_text[:i + 1])
-                    if isinstance(parsed, dict):
-                        return parsed
-        if depth > 0:
-            parsed = json.loads(clean_text + ("}" * depth))
-            if isinstance(parsed, dict):
-                return parsed
-        raise ValueError("unparseable_extraction_json")
-
-    def _extract_hybrid_memory_ai(self, message, is_force=False):
-        if not self.ltm_client:
-            return {
-                "ltm_saved": 0,
-                "behavioral_saved": 0,
-                "skipped": True,
-                "reason": "no_ltm_client",
-            }
-
-        result = {
-            "ltm_saved": 0,
-            "behavioral_saved": 0,
-            "skipped": False,
-            "is_task_only": False,
-            "reason": "",
-        }
-
-        with self._extract_lock:
-            recent_history = ""
-            if self.master_history:
-                recent_history = "\n".join([
-                    f"{msg.get('role', '')}: {msg.get('message', '')}"
-                    for msg in self.master_history[-6:]
-                ])
-
-            existing_nodes_str = "None"
-            existing_relations_str = "None"
-            existing_patterns_str = "None"
-            try:
-                from core.brain.Memory.LifetimeMemory import ltm_engine
-                top_nodes = ltm_engine.get_all_node_names(limit=100)
-                if top_nodes:
-                    existing_nodes_str = ", ".join(top_nodes)
-
-                top_relations = ltm_engine.get_all_relations(limit=50)
-                if top_relations:
-                    existing_relations_str = ", ".join(top_relations)
-            except Exception as e:
-                logger.error(f"Failed to fetch LTM nodes or relations: {e}")
-
-            try:
-                from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-                existing_patterns_str = behavioral_pattern_engine.get_active_patterns_summary(limit=25)
-            except Exception as e:
-                logger.error(f"Failed to fetch Behavioral patterns summary: {e}")
-
-            ltm_confidence_gate = 0.60 if is_force else 0.66
-            is_temp_only = bool(self._TEMPORARY_ONE_OFF_PATTERN.search(message or ""))
-
-            prompt = f"""You are the Unified Hybrid Memory Extractor for Jarvis (an AI assistant).
-Analyze the user's latest message using the recent conversation context and classify durable knowledge into TWO STRICTLY SEPARATE memory systems.
-
-CRITICAL EXTRACTION RULES:
-- Report your actual confidence between 0.0 and 1.0. Do NOT pre-filter based on confidence; the caller applies its own threshold.
-- Set `is_task_only: true` ONLY when the message is a PURE action command with ZERO durable personal facts, relationships, preferences, or entities. Example: "Chrome kholo", "Screenshot lo", "Volume badha do". If TRUE, all other extraction fields MUST be false/empty.
-- If the message is BOTH a task instruction AND contains a durable fact or preference (name, relationship, entity, project, UI/coding/reply preference), STILL extract it. Set `is_current_task_instruction: true` AND `is_task_only: false`, and extract the facts/patterns.
-- Example 1 (pure task): "Chrome kholo" -> `is_task_only: true`, `has_ltm_facts: false`, `has_behavioral_patterns: false`.
-- Example 2 (mixed fact): "Mera GhostVault project banao" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_ltm_facts: true` ([User] --(DEVELOPS)--> [GhostVault]).
-- Example 3 (mixed preference): "Mere liye ek dashboard banao, mujhe dark mode pasand hai" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_behavioral_patterns: true` (scope: "global", domain: "ui_design", topic: "ui_theme", action: "ADD").
-- Example 4 (style imperative): "Code mein inline comments mat daalna" -> `is_task_only: false`, `has_behavioral_patterns: true` (scope: "global", domain: "coding", topic: "code_comments", action: "ADD", confidence: 0.90).
-- Example 5 (multi-fact with relationship link): "Mera naam Kaif Ansari hai, main Muzaffarnagar mein rehta hoon aur dost Sahil ka number 9876543210 hai" -> `is_task_only: false`, `has_ltm_facts: true` with 4 triplets: `[User] --(HAS_NAME)--> [Kaif Ansari]`, `[User] --(LIVES_IN)--> [Muzaffarnagar]`, `[User] --(HAS_FRIEND)--> [Sahil]`, `[Sahil] --(HAS_PHONE)--> [9876543210]`, `has_behavioral_patterns: false`.
-- `is_current_task_instruction`, `is_task_only`, `has_ltm_facts`, and `has_behavioral_patterns` MUST always be JSON booleans `true` or `false` (never `null`).
-- Questions and casual addressing ("bhai", "bro") are NOT facts. Never extract Jarvis as a brother or friend.
-- Skip purely temporary one-off moods or phrasing like "sirf abhi ke liye" / "just this once".
-
-SYSTEM 1: LTM GRAPH TRIPLETS (`ltm_triplets`) - Static entity facts:
-- Always represent the user as the exact string "User" in `source`.
-- Identity (name, age, city, college, degree, profession), Relationships (family, friends), Assets (laptop model, phone, vehicle), Projects, Contacts (emails, phone numbers of user or friends).
-- RELATIONSHIP LINKING (MANDATORY): Whenever the message mentions a named friend, family member, or colleague (e.g., "mera dost Sahil", "mere papa X", "meri sister Y"), ALWAYS emit BOTH the relationship link from User (e.g., `[User] --(HAS_FRIEND)--> [Sahil]`, `[User] --(FATHER)--> [X]`) AND any attribute edge on that person (e.g., `[Sahil] --(HAS_PHONE)--> [9876543210]`). Never leave a named person disconnected from User.
-- CONTACT INFO: Extract EVERY valid email as `[Entity] --(HAS_EMAIL)--> [actual_email]` and EVERY phone number (digits stripped of spaces/parens if needed) as `[Entity] --(HAS_PHONE)--> [actual_number]`. Emit ONE triplet per value. Skip obviously broken STT emails (leading dot or `@therate`).
-- Set `is_singular: true` ONLY for strictly single-value facts (HAS_NAME, LIVES_IN, HAS_AGE, DOB, FATHER, MOTHER, SPOUSE, WORKS_AT, WORKS_AS, COLLEGE, DEGREE).
-- Set `replace_existing: true` when the user explicitly corrects or replaces an earlier phone/email/device/city/name (e.g., "nahi bhai ye hai X", "mera naya number ab X hai"). Otherwise keep `replace_existing: false`.
-- Omit `inverse` unless it adds real value, so JSON stays short and clean.
-- If the message contains MULTIPLE distinct durable facts, emit ALL triplets in the same array.
-
-SYSTEM 2: BEHAVIORAL PATTERNS (`behavioral_patterns`) - Recurring habits, style rules, and preferences:
-- Coding rules, UI aesthetics, reply length/tone/language, scheduling/time routines, workflow habits.
-- `domain` must be exactly one of: coding, scheduling, communication, ui_design, lifestyle.
-- `scope` must be `"global"` (applies broadly: reply length, tone, language, no code comments, dark/light theme preference) OR `"contextual"` (specific scenarios: coding time slots, workout routines, specific stack/workflow).
-- `topic` must be normalized snake_case (e.g., ui_theme, code_comments, communication_style, response_language, coding_schedule).
-- CONSOLIDATION: Check [EXISTING BEHAVIORAL PATTERNS] below:
-  - Use `"action": "ADD"` and `"target_id": ""` for a brand new preference.
-  - Use `"action": "REINFORCE"` and `"target_id": "<existing_id>"` if the user restates or confirms an existing pattern.
-  - Use `"action": "SUPERSEDE"` and `"target_id": "<existing_id>"` if the user changes or reverses an existing pattern (e.g., switching from dark mode to light mode).
-- Set `is_explicit_permanent: true` if user used permanent words ("hamesha", "roz", "always", "never", "yaad rakhna", "from now on", "mat daalna", "rakhna", "strictly").
-- Write `meaning` and `trigger_contexts` in PURE ENGLISH. Keep `raw_statement` verbatim.
-
-[EXISTING GRAPH RELATIONS]: {existing_relations_str}
-[EXISTING GRAPH NODES]: {existing_nodes_str}
-[EXISTING BEHAVIORAL PATTERNS]:
-{existing_patterns_str}
-[Recent Conversation Context]:
-{recent_history if recent_history else 'No recent history.'}
-[User's Latest Message]: "{message}"
-
-Return STRICT JSON:
-{{
-  "reasoning": "Brief explanation",
-  "is_current_task_instruction": boolean,
-  "is_task_only": boolean,
-  "has_ltm_facts": boolean,
-  "ltm_triplets": [
-    {{
-      "source": "User",
-      "relation": "UPPERCASE_RELATION",
-      "target": "Entity",
-      "is_singular": boolean,
-      "replace_existing": boolean,
-      "metadata": {{
-        "confidence": 0.0,
-        "context": "Brief context",
-        "source_message": "User snippet"
-      }},
-      "inverse": {{
-        "relation": "INVERSE_RELATION",
-        "target": "User"
-      }}
-    }}
-  ],
-  "has_behavioral_patterns": boolean,
-  "behavioral_patterns": [
-    {{
-      "action": "ADD|REINFORCE|SUPERSEDE",
-      "target_id": "",
-      "type": "routine|preference|habit|dislike",
-      "scope": "global|contextual",
-      "domain": "coding|scheduling|communication|ui_design|lifestyle",
-      "topic": "snake_case_slot",
-      "is_explicit_permanent": boolean,
-      "raw_statement": "Verbatim user quote",
-      "meaning": "Pure English interpretation",
-      "trigger_contexts": "4-6 scenarios",
-      "confidence": 0.0
-    }}
-  ]
-}}"""
-
-            last_error = None
-            use_json_mode = True
-
-            for attempt in range(3):
-                try:
-                    req_kwargs = {
-                        "model": LTM_EXTRACTION_MODEL,
-                        "messages": [
-                            {"role": "system", "content": "You are a precise hybrid memory extraction engine. Output strictly valid JSON."},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "temperature": 0.0,
-                        "max_tokens": 1500,
-                    }
-                    if use_json_mode:
-                        req_kwargs["response_format"] = {"type": "json_object"}
-                    response = self.ltm_client.chat.completions.create(**req_kwargs)
-                    raw_text = (response.choices[0].message.content or "").strip()
-                    logger.info(f"Extraction raw LLM output (first 600 chars): {raw_text[:600]}")
-                    try:
-                        data = self._safe_parse_extraction_json(raw_text)
-                    except Exception:
-                        logger.error(f"Extraction unparseable raw output (first 1600 chars): {raw_text[:1600]}")
-                        raise
-
-                    is_task = data.get("is_current_task_instruction") is True
-                    is_task_only = data.get("is_task_only") is True
-                    result["is_task_only"] = is_task_only
-                    triplets_raw = data.get("ltm_triplets")
-                    patterns_raw = data.get("behavioral_patterns")
-                    triplets_list = triplets_raw if isinstance(triplets_raw, list) else []
-                    patterns_list = patterns_raw if isinstance(patterns_raw, list) else []
-                    has_ltm = (data.get("has_ltm_facts") is True) or bool(triplets_list)
-                    has_beh = (data.get("has_behavioral_patterns") is True) or bool(patterns_list)
-
-                    logger.info(
-                        f"Hybrid Extraction | task={is_task} | task_only={is_task_only} | "
-                        f"LTM={has_ltm} ({len(triplets_list)}) | "
-                        f"Behavioral={has_beh} ({len(patterns_list)})"
-                    )
-
-                    if has_ltm and triplets_list:
-                        triplets = triplets_list
-                        try:
-                            from core.brain.Memory.LifetimeMemory import ltm_engine
-                            for t in triplets:
-                                if not isinstance(t, dict):
-                                    continue
-                                src = str(t.get("source", "")).strip()
-                                rel = str(t.get("relation", "")).strip().upper()
-                                tgt = str(t.get("target", "")).strip()
-                                is_singular = bool(t.get("is_singular", False))
-                                replace_existing = bool(t.get("replace_existing", False))
-                                metadata = t.get("metadata", {}) or {}
-                                try:
-                                    conf = float(metadata.get("confidence", 0.0))
-                                except (ValueError, TypeError):
-                                    conf = 0.0
-                                inverse = t.get("inverse")
-
-                                if conf < ltm_confidence_gate:
-                                    logger.debug(f"LTM Triplet rejected (conf={conf:.2f} < {ltm_confidence_gate}): [{src}] --({rel})--> [{tgt}]")
-                                    continue
-
-                                if not self._is_valid_triplet(src, rel, tgt):
-                                    logger.debug(f"LTM Triplet invalid: [{src}] --({rel})--> [{tgt}]")
-                                    continue
-
-                                valid_inverse = None
-                                if isinstance(inverse, dict):
-                                    inv_rel = str(inverse.get("relation", "")).strip().upper()
-                                    inv_tgt = str(inverse.get("target") or src).strip()
-                                    if self._is_valid_triplet(tgt, inv_rel, inv_tgt):
-                                        valid_inverse = {"relation": inv_rel, "target": inv_tgt}
-
-                                ltm_engine.record_triplet(
-                                    src,
-                                    rel,
-                                    tgt,
-                                    metadata=metadata,
-                                    inverse=valid_inverse,
-                                    is_singular=is_singular,
-                                    replace_existing=replace_existing,
-                                )
-                                result["ltm_saved"] += 1
-                                try:
-                                    src_disp = ltm_engine._normalize_entity(src) or "<empty>"
-                                    tgt_disp = ltm_engine._normalize_entity(tgt) or "<empty>"
-                                    rel_disp = ltm_engine._canonicalize_relation(rel) or "<empty>"
-                                    logger.info(
-                                        f"LTM Saved: [{src_disp}] --({rel_disp})--> [{tgt_disp}] "
-                                        f"(conf={conf:.2f}, replace={replace_existing})"
-                                    )
-                                except Exception:
-                                    logger.info(f"LTM Saved: [{src}] --({rel})--> [{tgt}] (conf={conf:.2f})")
-                        except Exception as e:
-                            logger.error(f"LTM Engine Save Error: {e}")
-
-                    if has_beh and patterns_list and not is_temp_only:
-                        patterns = patterns_list
-                        try:
-                            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-                            for p in patterns:
-                                if not isinstance(p, dict):
-                                    continue
-                                if not p.get("raw_statement"):
-                                    p["raw_statement"] = message.strip()
-                                if self._TEMPORARY_ONE_OFF_PATTERN.search(str(p.get("raw_statement", ""))):
-                                    logger.debug(f"Skipping temporary behavioral statement: {p.get('raw_statement', '')[:60]}")
-                                    continue
-
-                                up_res = behavioral_pattern_engine._upsert_pattern(p)
-                                if isinstance(up_res, dict) and up_res.get("status") != "rejected":
-                                    result["behavioral_saved"] += 1
-                        except Exception as e:
-                            logger.error(f"Behavioral Engine Save Error: {e}")
-
-                    return result
-
-                except Exception as e:
-                    last_error = e
-                    err_low = str(e).lower()
-                    if use_json_mode and (
-                        "failed to generate json" in err_low
-                        or "failed to validate json" in err_low
-                        or "json_validate_failed" in err_low
-                        or "response_format" in err_low
-                    ):
-                        use_json_mode = False
-                    logger.error(f"Hybrid Memory API error (attempt {attempt + 1}/3): {e}")
-                    if attempt < 2:
-                        time.sleep(1)
-
-            result["reason"] = f"api_error: {str(last_error)[:200]}" if last_error else "api_error"
-            if is_force:
-                raise RuntimeError(result["reason"])
-            return result
+            logger.warning(f"Late memory extraction failed: {e}")
 
     def _start_background_pruning(self):
         try:
@@ -2189,7 +1893,14 @@ Return STRICT JSON:
         except Exception as e:
             logger.error(f"Session state error: {e}")
 
-    def add_message(self, role, message, metadata=None, defer_force_verify: bool = False):
+    def add_message(
+        self,
+        role,
+        message,
+        metadata=None,
+        defer_force_verify: bool = False,
+        auto_extract: bool = True,
+    ):
         if not message or not message.strip():
             return
         try:
@@ -2224,31 +1935,14 @@ Return STRICT JSON:
                         daemon=True,
                     ).start()
 
-            ignore_words = {
-                "ok", "okay", "yes", "no", "thanks", "thank you", "clear",
-                "done", "nice", "cool", "hmm", "acha",
-            }
-
-            if role == "USER" and message.lower().strip() not in ignore_words:
+            if role == "USER":
                 self._track_session_state(message)
-
-                try:
-                    priority = self._classify_message_priority(message)
-                except Exception as e:
-                    logger.error(f"Priority classification failed, defaulting to async: {e}")
-                    priority = "llm"
-
-                logger.info(f"[MEM_TELEMETRY] extract={priority} | msg='{message[:80]}'")
-
-                if priority == "skip":
-                    logger.debug(f"Memory extraction SKIP (hard filter): '{message[:80]}'")
-                elif priority == "force":
-                    if defer_force_verify:
-                        self._start_deferred_force_extract(message)
-                    else:
-                        self._sync_extract_and_verify(message)
-                else:
-                    self._async_extract_hybrid_memory(message)
+                if auto_extract:
+                    self.trigger_extraction(
+                        message,
+                        intent_type="",
+                        defer_verify=defer_force_verify,
+                    )
         except Exception as e:
             logger.error(f"Error adding message to memory: {e}")
 

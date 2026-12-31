@@ -627,6 +627,13 @@ def _describe_tool_call(key: str, value: Any) -> str:
     if not isinstance(value, dict):
         return f"Running {key}"
     if key == "memory_actions":
+        if value.get("search_memory"):
+            sm = value.get("search_memory")
+            if isinstance(sm, dict):
+                q = str(sm.get("query") or "all")[:36]
+                k = str(sm.get("kind") or "all")
+                return f"Searching Memory ({k}): {q}"
+            return f"Searching Memory: {str(sm)[:40]}"
         if value.get("recent_logs"):
             return "Fetching 15-Day Recent Logs"
         if value.get("behavioral_recall"):
@@ -876,6 +883,22 @@ def _build_runtime_footer(step_num: int, max_steps: int, panic_step: int) -> str
 
 
 def _execute_memory_action_local(mem_data: dict, memory_instance) -> str:
+    if isinstance(mem_data, dict) and mem_data.get("search_memory") is not None:
+        sm = mem_data.get("search_memory")
+        if isinstance(sm, dict):
+            query = str(sm.get("query") or "all").strip()
+            kind = str(sm.get("kind") or "all").strip().lower()
+        else:
+            query = str(sm or "all").strip()
+            kind = "all"
+        logger.info(f"🧠 Agent requesting Unified Memory Search (kind={kind}, query='{query}')")
+        try:
+            from core.brain.Memory.MemoryStore import memory_store
+            return memory_store.search_memory(query=query, kind=kind)
+        except Exception as e:
+            logger.error(f"❌ Unified Memory Search crashed: {e}", extra={"ui_shown": True})
+            return f"Observation: Memory search error -> {e}"
+
     if isinstance(mem_data, dict) and mem_data.get("recent_logs"):
         if memory_instance:
             query_value = mem_data.get("recent_logs")
@@ -904,7 +927,7 @@ def _execute_memory_action_local(mem_data: dict, memory_instance) -> str:
             logger.error(f"❌ Behavioral Recall tool crashed: {e}", extra={"ui_shown": True})
             return f"Observation: Behavioral Recall error -> {e}"
 
-    return "Observation: No valid memory target provided. Use 'recent_logs', 'lifetime_recall', or 'behavioral_recall'."
+    return "Observation: No valid memory target provided. Use 'search_memory' or 'recent_logs'."
 
 
 def run_agentic_loop(

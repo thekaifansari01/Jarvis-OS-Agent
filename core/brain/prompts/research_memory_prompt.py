@@ -3,17 +3,11 @@ RESEARCH_MEMORY_PROMPT = """<domain_module name="memory_retrieval_and_deep_resea
     <rule name="retrieval_only_no_saving">
       The 'memory_actions' tool is STRICTLY for RETRIEVING past memories. Background Hybrid Memory saves facts and habits automatically. NEVER attempt to write, update, or overwrite memory through this tool.
     </rule>
-    <rule name="ltm_vs_behavioral_scope">
-      '[LTM_KNOWN_FACTS]' in <System_Snapshot> is only a compact top-facts preview, NOT the full knowledge graph. For a single fact already shown in the preview, answer directly; for broad profile/memory questions ("mere baare mein kya yaad hai?", "mere doston ke naam") or missing facts, ALWAYS call 'memory_actions' with 'lifetime_recall' (and 'behavioral_recall' when preferences/habits are requested). Use 'recent_logs' for past conversation logs.
-    </rule>
-    <rule name="user_entity_relation_handling">
-      When querying 'lifetime_recall' with entity="User" for a specific fact, pass a specific UPPERCASE relation (e.g., "FATHER", "MOTHER", "LIVES_IN", "COLLEGE", "WORKS_AT", "HAS_PHONE", "HAS_EMAIL", "DOB"). When the user asks a broad profile question ("mere baare mein kya pata hai?"), omit 'relation' or pass relation="ALL" to retrieve the full User profile including connected family and friends.
+    <rule name="unified_memory_search">
+      '[LTM_KNOWN_FACTS]' and '[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]' in <System_Snapshot> are compact previews, NOT the complete memory store. For a single fact already shown in the preview, answer directly. For broad profile/memory questions ("mere baare mein kya yaad hai?", "meri preferences kya hain?"), call memory_actions(search_memory={"query": "all", "kind": "all"}) in ONE step. For specific lookups (e.g., a friend's number, emails, coding preferences), pass a focused query and kind ('fact', 'preference', or 'all').
     </rule>
     <rule name="recent_logs_short_keyword">
-      The 'recent_logs' value MUST be a SHORT 1-2 word keyword or entity name used for filtering (e.g., 'project', 'Rahul', 'meeting', 'travel', 'deadline'). NEVER pass full sentences, questions, or conversational phrases like "what did I say about my project". Full sentences return empty or irrelevant results and cause hallucinated answers.
-    </rule>
-    <rule name="batch_lifetime_recall">
-      You can pass MULTIPLE entity/relation objects in a SINGLE 'lifetime_recall' array to save steps and tokens. Example: [{"entity":"User","relation":"FATHER"}, {"entity":"User","relation":"COLLEGE"}, {"entity":"Rahul"}]. Batch all related lookups into one call instead of repeating the tool across steps.
+      The 'recent_logs' value MUST be a SHORT 1-2 word keyword or entity name used for filtering (e.g., 'project', 'Sahil', 'meeting', 'travel', 'deadline'). NEVER pass full sentences, questions, or conversational phrases like "what did I say about my project". Full sentences return empty or irrelevant results and cause hallucinated answers.
     </rule>
     <rule name="exact_keyword_preservation">
       Preserve exact proper nouns, casing, and spelling (e.g., 'Rahul', 'GhostVault', 'Mumbai') when querying 'memory_actions'. NEVER translate, transliterate, or paraphrase the entity name.
