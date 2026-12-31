@@ -70,7 +70,9 @@ _SCREEN_NEED_RE = re.compile(
     r"\b(click|double\s*click|right\s*click|tap|press|hotkey|shortcut|scroll|drag|"
     r"button|link|tab|tabs|window|windows|focus|switch\s+to|minimize|maximize|"
     r"search\s+box|search\s+bar|address\s+bar|input|checkbox|toggle|dropdown|menu|"
-    r"dark\s+mode|light\s+mode|settings|dialog|cursor|mouse|unstar|star|subscribe|unsubscribe|"
+    r"settings|dialog|cursor|mouse|unstar|star|subscribe|unsubscribe|"
+    r"(?:toggle|switch|enable|disable|turn\s+(?:on|off)|set|change|apply)\s+(?:the\s+)?(?:dark|light)\s+mode|"
+    r"(?:dark|light)\s+mode\s+(?:kar\s*do|kardo|karo|kr\s*do|krdo|chalu|band|on|off|toggle|switch|enable|disable|laga\s*do|lagao|apply)|"
     r"save|copy|paste|undo|redo|cut|"
     r"type|likho|likh\s*do|enter\s+maar|dabao|daba\s*do|band\s+kar|is\s+par|ispe)\b",
     re.IGNORECASE,

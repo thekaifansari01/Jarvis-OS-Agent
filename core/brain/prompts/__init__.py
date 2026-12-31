@@ -106,7 +106,11 @@ def infer_domains_from_command(command: str) -> List[str]:
 
     has_real_gui_signal = bool(
         re.search(
-            r"\b(click|double\s*click|right\s*click|scroll|drag|gui|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|dark\s+mode|light\s+mode|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key)|note\s*pad|ms\s*paint|word\s*pad)\b",
+            r"\b(click|double\s*click|right\s*click|scroll|drag|gui|button|type\s+on\s+screen|observe\s+screen|cursor|mouse|focus\s+window|switch\s+window|list\s+windows|dropdown|checkbox|toggle|settings\s+mein|windows\s+settings|installer|setup\s+wizard|search\s+box|search\s+bar|address\s+bar|hotkey|shortcut|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|switch\s+tab|fill\s+(?:the\s+)?form|press\s+(?:enter|esc|escape|tab|key)|note\s*pad|ms\s*paint|word\s*pad)\b",
+            cmd,
+        )
+        or re.search(
+            r"\b(?:toggle|switch|enable|disable|turn\s+(?:on|off)|set|change|apply)\b.{0,20}\b(?:dark|light)\s+mode\b|\b(?:dark|light)\s+mode\b.{0,20}\b(?:kar\s*do|kardo|karo|kr\s*do|krdo|chalu|band|on|off|toggle|switch|enable|disable|laga\s*do|lagao|apply)\b",
             cmd,
         )
         or (not is_canvas_cmd and re.search(r"\b(on\s+screen|screen\s+p(?:ar|e))\b", cmd))

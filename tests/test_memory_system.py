@@ -10,7 +10,6 @@ if ROOT_DIR not in sys.path:
 
 import numpy as np
 import pytest
-
 import core.brain.Memory.BehavioralEngine as beh_mod
 import core.brain.Memory.LifetimeMemory as ltm_mod
 from core.brain.Memory.BehavioralEngine import BehavioralPatternEngine

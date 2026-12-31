@@ -452,7 +452,8 @@ _TIER1_FAST_PATTERNS = [
 _TIER1_FAST_GUI_PATTERNS = [
     r'\b(click|double\s*click|right\s*click|tap\s+on|scroll\s*(?:down|up|neeche|niche|upar)|press\s+(?:enter|esc|escape|tab|space|f5)|hotkey|shortcut)\b',
     r'\b(focus\s+window|switch\s+(?:window|to)|list\s+windows|minimize|maximize|close\s+tab|new\s+tab|next\s+tab|previous\s+tab|reopen\s+tab|refresh\s+page|reload\s+page)\b',
-    r'\b(search\s+box|address\s+bar|input\s+box|button|checkbox|toggle|dropdown|dark\s+mode|light\s+mode)\b',
+    r'\b(search\s+box|address\s+bar|input\s+box|button|checkbox|toggle|dropdown)\b',
+    r'\b(?:toggle|switch|enable|disable|turn\s+(?:on|off)|set|change|apply)\b.{0,20}\b(?:dark|light)\s+mode\b|\b(?:dark|light)\s+mode\b.{0,20}\b(?:kar\s*do|kardo|karo|kr\s*do|krdo|chalu|band|on|off|toggle|switch|enable|disable|laga\s*do|lagao|apply)\b',
     r'\b(type|likho|likh\s*do)\b.{0,45}\b(enter|search|box|bar|field|mein|me|par|pe)\b',
     r'\bsave\s+(?:it|this|that)\b',
     r'\b(circle|rectangle|rect|square|box|highlight|spotlight|point\s+(?:to|at|out)|arrow|laser|ripple|show\s+me\s+where)\b.{0,45}\b(button|icon|link|box|bar|error|bug|line|here|there|screen|tab|menu|option|setting|settings|heading|title|kahan|yahan|wahan|ispe|uspe)\b',

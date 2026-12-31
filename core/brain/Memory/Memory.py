@@ -99,6 +99,39 @@ class ContextMemory:
         re.IGNORECASE,
     )
 
+    _EMAIL_LIKE_PATTERN = re.compile(
+        r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+        re.IGNORECASE,
+    )
+
+    _PHONE_LIKE_PATTERN = re.compile(
+        r"(?<!\d)(?:\+?\d[\d\s\-().]{8,16}\d)(?!\d)",
+    )
+
+    _SEND_ACTION_PATTERN = re.compile(
+        r"\b(?:send|bhej|bhejo|bhej\s*do|forward|reply)\b",
+        re.IGNORECASE,
+    )
+
+    _CORRECTION_PATTERN = re.compile(
+        r"\b(?:correction|actually|nahi\s+(?:bhai|bro|sir|yaar)?\s*(?:ye|yeh|wo|woh)\s+hai|"
+        r"sahi\s+(?:wala|wali|email|mail|number|naam|name|city|address)|"
+        r"galat\s+(?:hai|tha|save|ho\s+gaya)|"
+        r"ab\s+se\s+(?:mera|meri|mere|mujhe)|"
+        r"(?:email|mail|number|phone|naam|name|city)\s+(?:update|change|replace|correct)\s+kar)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _has_contact_value(cls, text: str) -> bool:
+        raw = text or ""
+        if cls._EMAIL_LIKE_PATTERN.search(raw):
+            return True
+        for m in cls._PHONE_LIKE_PATTERN.finditer(raw):
+            if sum(1 for c in m.group(0) if c.isdigit()) >= 10:
+                return True
+        return False
+
     def __init__(self, memory_path="Data/jarvis_memory"):
         self.memory_path = Path(memory_path)
         self.memory_path.mkdir(parents=True, exist_ok=True)
@@ -191,7 +224,11 @@ class ContextMemory:
 
         is_question = bool(cleaned.endswith("?")) or bool(self._QUESTION_STARTERS.search(cleaned))
 
-        if not is_question and self._PREFERENCE_SIGNAL_PATTERN.search(cleaned):
+        if not is_question and (
+            self._PREFERENCE_SIGNAL_PATTERN.search(cleaned)
+            or self._has_contact_value(cleaned)
+            or self._CORRECTION_PATTERN.search(cleaned)
+        ):
             return False
 
         cleaned_fact_view = self._NON_FACT_SELF_PHRASES.sub(" ", cleaned)
@@ -294,8 +331,25 @@ class ContextMemory:
         has_preference = bool(preference_pattern.search(cleaned))
         has_style_imp = bool(style_imperative_pattern.search(cleaned))
         has_explicit_perm = bool(self._EXPLICIT_PERMANENT_PATTERN.search(cleaned))
+        has_correction = bool(self._CORRECTION_PATTERN.search(cleaned))
+        has_contact_fact = bool(
+            self._has_contact_value(cleaned)
+            and (
+                not self._SEND_ACTION_PATTERN.search(cleaned)
+                or has_correction
+                or self._SELF_PRONOUN_PATTERN.search(cleaned)
+            )
+        )
 
-        if has_profile or has_identity or has_preference or has_style_imp or has_explicit_perm:
+        if (
+            has_profile
+            or has_identity
+            or has_preference
+            or has_style_imp
+            or has_explicit_perm
+            or has_correction
+            or has_contact_fact
+        ):
             return True
 
         project_verb = re.search(
@@ -338,8 +392,18 @@ class ContextMemory:
         if rel_clean in email_relations:
             clean_email = re.sub(r"\s+", "", tgt_clean)
             clean_email = re.sub(r"[^\x20-\x7E]", "", clean_email)
-            if not re.match(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$", clean_email):
+            if not re.match(
+                r"^[A-Za-z0-9_%+\-](?:[A-Za-z0-9._%+\-]*[A-Za-z0-9_%+\-])?@"
+                r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?"
+                r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}$",
+                clean_email,
+            ):
                 logger.debug(f"Rejecting email triplet with invalid format: '{tgt_clean}'")
+                return False
+            local_part, domain_part = clean_email.split("@", 1)
+            domain_low = domain_part.lower()
+            if ".." in local_part or domain_low.startswith(("therate", "attherate")):
+                logger.debug(f"Rejecting email triplet with malformed or STT artifact: '{tgt_clean}'")
                 return False
         elif rel_clean in phone_relations:
             digits = sum(1 for c in tgt_clean if c.isdigit())
@@ -742,7 +806,7 @@ class ContextMemory:
         now = time.time()
         with self._lock:
             self._net_info_cache["ssid"] = ssid
-            self._net_info_expiry["ssid"] = now + 30
+            self._net_info_expiry["ssid"] = now + 120
         return ssid
 
     def _get_local_ip(self) -> str:
@@ -1618,6 +1682,60 @@ class ContextMemory:
         except Exception as e:
             logger.warning(f"Late extraction failed: {e}")
 
+    @staticmethod
+    def _safe_parse_extraction_json(raw_text: str):
+        if not raw_text:
+            raise ValueError("empty_llm_json")
+        clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
+        json_match = re.search(r"(\{.*\})", clean_text, re.DOTALL)
+        if json_match:
+            clean_text = json_match.group(1).strip()
+        try:
+            parsed = json.loads(clean_text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        try:
+            from json_repair import repair_json
+            repaired = repair_json(clean_text, return_objects=False)
+            if isinstance(repaired, str):
+                parsed = json.loads(repaired)
+                if isinstance(parsed, dict):
+                    return parsed
+            elif isinstance(repaired, dict):
+                return repaired
+        except Exception:
+            pass
+        depth = 0
+        in_str = False
+        esc = False
+        for i, ch in enumerate(clean_text):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    parsed = json.loads(clean_text[:i + 1])
+                    if isinstance(parsed, dict):
+                        return parsed
+        if depth > 0:
+            parsed = json.loads(clean_text + ("}" * depth))
+            if isinstance(parsed, dict):
+                return parsed
+        raise ValueError("unparseable_extraction_json")
+
     def _extract_hybrid_memory_ai(self, message, is_force=False):
         if not self.ltm_client:
             return {
@@ -1678,16 +1796,19 @@ CRITICAL EXTRACTION RULES:
 - Example 2 (mixed fact): "Mera GhostVault project banao" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_ltm_facts: true` ([User] --(DEVELOPS)--> [GhostVault]).
 - Example 3 (mixed preference): "Mere liye ek dashboard banao, mujhe dark mode pasand hai" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_behavioral_patterns: true` (scope: "global", domain: "ui_design", topic: "ui_theme", action: "ADD").
 - Example 4 (style imperative): "Code mein inline comments mat daalna" -> `is_task_only: false`, `has_behavioral_patterns: true` (scope: "global", domain: "coding", topic: "code_comments", action: "ADD", confidence: 0.90).
+- Example 5 (multi-fact): "Mera naam Kaif Ansari hai, main Muzaffarnagar mein rehta hoon aur dost Sahil ka number 9876543210 hai" -> `is_task_only: false`, `has_ltm_facts: true` with 3 triplets: `[User] --(HAS_NAME)--> [Kaif Ansari]`, `[User] --(LIVES_IN)--> [Muzaffarnagar]`, `[Sahil] --(HAS_PHONE)--> [9876543210]`, `has_behavioral_patterns: false`.
+- `is_current_task_instruction`, `is_task_only`, `has_ltm_facts`, and `has_behavioral_patterns` MUST always be JSON booleans `true` or `false` (never `null`).
 - Questions and casual addressing ("bhai", "bro") are NOT facts. Never extract Jarvis as a brother or friend.
 - Skip purely temporary one-off moods or phrasing like "sirf abhi ke liye" / "just this once".
 
 SYSTEM 1: LTM GRAPH TRIPLETS (`ltm_triplets`) - Static entity facts:
 - Always represent the user as the exact string "User" in `source`.
 - Identity (name, age, city, college, degree, profession), Relationships (family, friends), Assets (laptop model, phone, vehicle), Projects, Contacts (emails, phone numbers of user or friends).
-- CONTACT INFO: Extract EVERY email as `[Entity] --(HAS_EMAIL)--> [actual_email]` and EVERY phone number as `[Entity] --(HAS_PHONE)--> [actual_number]`. Emit ONE triplet per value.
+- CONTACT INFO: Extract EVERY valid email as `[Entity] --(HAS_EMAIL)--> [actual_email]` and EVERY phone number (digits stripped of spaces/parens if needed) as `[Entity] --(HAS_PHONE)--> [actual_number]`. Emit ONE triplet per value. Skip obviously broken STT emails (leading dot or `@therate`).
 - Set `is_singular: true` ONLY for strictly single-value facts (HAS_NAME, LIVES_IN, HAS_AGE, DOB, FATHER, MOTHER, SPOUSE, WORKS_AT, WORKS_AS, COLLEGE, DEGREE).
-- Set `replace_existing: true` ONLY when the user explicitly says an old phone/email/device/city was replaced or changed (e.g., "mera naya number ab X hai, purana band ho gaya"). Otherwise keep `replace_existing: false` so multiple emails, phones, projects, and devices are preserved.
-- If the message contains MULTIPLE distinct durable facts, emit MULTIPLE triplets. NEVER drop facts.
+- Set `replace_existing: true` when the user explicitly corrects or replaces an earlier phone/email/device/city/name (e.g., "nahi bhai ye hai X", "mera naya number ab X hai"). Otherwise keep `replace_existing: false`.
+- Omit `inverse` unless it adds real value, so JSON stays short and clean.
+- If the message contains MULTIPLE distinct durable facts, emit ALL triplets in the same array.
 
 SYSTEM 2: BEHAVIORAL PATTERNS (`behavioral_patterns`) - Recurring habits, style rules, and preferences:
 - Coding rules, UI aesthetics, reply length/tone/language, scheduling/time routines, workflow habits.
@@ -1763,31 +1884,37 @@ Return STRICT JSON:
                             {"role": "user", "content": prompt},
                         ],
                         "temperature": 0.0,
-                        "max_tokens": 900,
+                        "max_tokens": 1500,
                     }
                     if use_json_mode:
                         req_kwargs["response_format"] = {"type": "json_object"}
                     response = self.ltm_client.chat.completions.create(**req_kwargs)
                     raw_text = (response.choices[0].message.content or "").strip()
                     logger.info(f"Extraction raw LLM output (first 600 chars): {raw_text[:600]}")
-                    clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
-                    json_match = re.search(r"(\{.*\})", clean_text, re.DOTALL)
-                    if json_match:
-                        clean_text = json_match.group(1).strip()
-                    data = json.loads(clean_text)
+                    try:
+                        data = self._safe_parse_extraction_json(raw_text)
+                    except Exception:
+                        logger.error(f"Extraction unparseable raw output (first 1600 chars): {raw_text[:1600]}")
+                        raise
 
                     is_task = data.get("is_current_task_instruction") is True
                     is_task_only = data.get("is_task_only") is True
                     result["is_task_only"] = is_task_only
+                    triplets_raw = data.get("ltm_triplets")
+                    patterns_raw = data.get("behavioral_patterns")
+                    triplets_list = triplets_raw if isinstance(triplets_raw, list) else []
+                    patterns_list = patterns_raw if isinstance(patterns_raw, list) else []
+                    has_ltm = (data.get("has_ltm_facts") is True) or bool(triplets_list)
+                    has_beh = (data.get("has_behavioral_patterns") is True) or bool(patterns_list)
 
                     logger.info(
                         f"Hybrid Extraction | task={is_task} | task_only={is_task_only} | "
-                        f"LTM={data.get('has_ltm_facts')} ({len(data.get('ltm_triplets', []))}) | "
-                        f"Behavioral={data.get('has_behavioral_patterns')} ({len(data.get('behavioral_patterns', []))})"
+                        f"LTM={has_ltm} ({len(triplets_list)}) | "
+                        f"Behavioral={has_beh} ({len(patterns_list)})"
                     )
 
-                    if data.get("has_ltm_facts") is True:
-                        triplets = data.get("ltm_triplets", []) or []
+                    if has_ltm and triplets_list:
+                        triplets = triplets_list
                         try:
                             from core.brain.Memory.LifetimeMemory import ltm_engine
                             for t in triplets:
@@ -1843,8 +1970,8 @@ Return STRICT JSON:
                         except Exception as e:
                             logger.error(f"LTM Engine Save Error: {e}")
 
-                    if data.get("has_behavioral_patterns") is True and not is_temp_only:
-                        patterns = data.get("behavioral_patterns", []) or []
+                    if has_beh and patterns_list and not is_temp_only:
+                        patterns = patterns_list
                         try:
                             from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
                             for p in patterns:
