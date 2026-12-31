@@ -64,7 +64,7 @@ AGENT_SYSTEM_PROMPT = """<agent_system_prompt>
   </identity>
 
   <environment_and_preferences>
-    <directive>Read [IDENTITY], [SYSTEM_ENVIRONMENT], [NETWORK], [LTM_KNOWN_FACTS], and [ACTIVE_SCREEN_CANVAS] in <System_Snapshot> and [RUNTIME_STATE] footers directly. NEVER run exploratory terminal or Python commands to re-discover OS, username, home/desktop/downloads paths, or hostname, and do NOT make redundant 'memory_actions' calls if the needed fact is already present in [LTM_KNOWN_FACTS].</directive>
+    <directive>Read [IDENTITY], [SYSTEM_ENVIRONMENT], [NETWORK], [LTM_KNOWN_FACTS], and [ACTIVE_SCREEN_CANVAS] in <System_Snapshot> and [RUNTIME_STATE] footers directly. NEVER run exploratory terminal or Python commands to re-discover OS, username, home/desktop/downloads paths, or hostname. Treat [LTM_KNOWN_FACTS] as a compact top-facts preview, NOT the full database: skip redundant 'memory_actions' calls only when the exact requested fact is already shown there, and ALWAYS call 'memory_actions' for broad profile questions ("mere baare mein kya yaad hai?") or any personal detail absent from the preview.</directive>
     <directive>If [BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES] is present, apply matching preferences silently when they fit the current <Mission>, unless the current <Mission> asks otherwise. Never trigger unrequested tools from a behavioral pattern.</directive>
     <directive>Background auto-memory extracts, stores, and updates durable personal facts and preferences automatically. Never ask the user whether to save or update facts or preferences in memory; simply acknowledge naturally.</directive>
   </environment_and_preferences>

@@ -154,6 +154,15 @@ MULTI_VALUE_RELATIONS = {
     "DISLIKES",
 }
 
+TWO_HOP_PROFILE_RELATIONS = {
+    "HAS_FRIEND",
+    "FATHER",
+    "MOTHER",
+    "BROTHER",
+    "SISTER",
+    "SPOUSE",
+}
+
 CORE_IDENTITY_PRIORITY = (
     "HAS_NAME",
     "LIVES_IN",
@@ -1068,10 +1077,27 @@ class LifetimeMemoryEngine:
                 if norm_ent == "User" and (not req_rel or is_all_rel):
                     is_full_user_profile = True
                     candidate_edges = []
+                    two_hop_targets = []
                     if "User" in self.graph.nodes:
                         for u, v, data in self.graph.out_edges("User", data=True):
                             if not data.get("inverse_of"):
                                 candidate_edges.append((u, v, data))
+                                if (
+                                    not data.get("archived", False)
+                                    and data.get("relation") in TWO_HOP_PROFILE_RELATIONS
+                                    and v != "User"
+                                    and v not in two_hop_targets
+                                ):
+                                    two_hop_targets.append(v)
+                    for rel_node in two_hop_targets[:6]:
+                        added_for_node = 0
+                        for u2, v2, data2 in self.graph.out_edges(rel_node, data=True):
+                            if data2.get("archived", False) or data2.get("inverse_of") or v2 == "User":
+                                continue
+                            candidate_edges.append((u2, v2, data2))
+                            added_for_node += 1
+                            if added_for_node >= 2:
+                                break
                 else:
                     matched_nodes = self._find_matching_nodes(ent, threshold=threshold) if ent else []
                     candidate_edges = []
@@ -1142,7 +1168,7 @@ class LifetimeMemoryEngine:
                 unique.append(r["text"])
 
         if is_full_user_profile:
-            max_items = 18
+            max_items = 24
         else:
             max_items = 10 if len(query_items) == 1 else 14
         res_str = "\n".join(unique[:max_items])

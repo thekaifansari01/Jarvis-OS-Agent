@@ -835,3 +835,130 @@ def test_fast_brain_context_latency_budget(isolated_engines):
 
     assert counter["count"] == embeds_before
     assert avg_ms < 10.0
+
+
+def test_ltm_full_profile_includes_two_hop_relationships(isolated_engines):
+    ltm = isolated_engines.ltm
+    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
+    ltm.record_triplet("User", "HAS_FRIEND", "Sahil")
+    ltm.record_triplet("Sahil", "HAS_PHONE", "9876543210")
+    ltm.record_triplet("RandomEntity", "HAS_PHONE", "1111111111")
+
+    prof = ltm.search_lifetime_memory([{"entity": "User", "relation": "ALL"}])
+    assert "Kaif Ansari" in prof
+    assert "[User] --(HAS_FRIEND)--> [Sahil]" in prof
+    assert "[Sahil] --(HAS_PHONE)--> [9876543210]" in prof
+    assert "1111111111" not in prof
+
+
+def test_memory_question_first_skips_recall_queries_without_blocking_corrections(isolated_engines):
+    mem = isolated_engines.mem
+
+    assert mem._classify_message_priority(
+        "bhaee ye bata ki too mere bare mein kya kya yad hai aur meri preferences kya hain?"
+    ) == "skip"
+    assert mem._classify_message_priority("ye bata mere bare mein kya yaad hai") == "skip"
+    assert mem._classify_message_priority("Mere father ka naam kya hai?") == "skip"
+    assert mem._classify_message_priority('nahi bhai ye hai "kaif.ansari.global@gmail.com"') == "force"
+    assert mem._classify_message_priority("Yaad rakhna mera city Muzaffarnagar hai?") == "force"
+
+
+def test_memory_stale_while_revalidate_wifi_never_blocks(isolated_engines):
+    mem = ContextMemory(memory_path=isolated_engines.tmp_path)
+    mem.ltm_client = None
+    mem.summary_client = None
+    mem._net_info_cache["ssid"] = "OldWiFi"
+    mem._net_info_expiry["ssid"] = time.time() - 10.0
+
+    def _slow_probe():
+        time.sleep(0.25)
+        return "FreshWiFi"
+
+    mem._probe_wifi_ssid_sync = _slow_probe
+
+    t0 = time.perf_counter()
+    first_val = mem._get_wifi_ssid()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert first_val == "OldWiFi"
+    assert elapsed_ms < 40.0
+
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if mem._net_info_cache.get("ssid") == "FreshWiFi":
+            break
+        time.sleep(0.05)
+
+    assert mem._get_wifi_ssid() == "FreshWiFi"
+
+
+def test_behavioral_details_global_vs_ctx_telemetry_split(isolated_engines):
+    beh = isolated_engines.beh
+    beh._upsert_pattern({
+        "type": "preference",
+        "scope": "global",
+        "domain": "coding",
+        "topic": "code_comments",
+        "raw_statement": "Code mein comments mat daalna",
+        "meaning": "User wants zero inline comments in code",
+        "trigger_contexts": "python, javascript, coding",
+        "confidence": 0.92,
+    })
+    beh._upsert_pattern({
+        "type": "routine",
+        "scope": "contextual",
+        "domain": "scheduling",
+        "topic": "coding_schedule",
+        "raw_statement": "Main raat ko coding schedule rakhta hoon",
+        "meaning": "User prefers scheduling coding sessions at night",
+        "trigger_contexts": "study timetable, daily schedule, night routine",
+        "confidence": 0.88,
+    })
+
+    fast_det = beh.format_fast_ephemeral_details(current_command="Aaj ka weather batao")
+    assert fast_det["global_count"] == 1
+    assert fast_det["ctx_count"] == 0
+    assert fast_det["total"] == 1
+
+    ag_det = beh.format_ephemeral_details(
+        current_command="Mera night coding schedule timetable banao",
+        english_query="create my night coding schedule timetable",
+        domains=["scheduling"],
+    )
+    assert ag_det["global_count"] == 1
+    assert ag_det["ctx_count"] == 1
+    assert ag_det["total"] == 2
+
+
+def test_cold_session_recall_with_empty_recent_history(isolated_engines):
+    ltm = isolated_engines.ltm
+    beh = isolated_engines.beh
+    mem = isolated_engines.mem
+
+    ltm.record_triplet("User", "HAS_NAME", "Kaif Ansari")
+    ltm.record_triplet("User", "HAS_EMAIL", "kaif.ansari.global@gmail.com")
+    ltm.record_triplet("User", "HAS_FRIEND", "Sahil")
+    ltm.record_triplet("Sahil", "HAS_PHONE", "9876543210")
+    beh._upsert_pattern({
+        "type": "preference",
+        "scope": "global",
+        "domain": "coding",
+        "topic": "code_comments",
+        "raw_statement": "Code mein comments mat daalna",
+        "meaning": "User wants clean production code with zero inline comments",
+        "trigger_contexts": "python, coding",
+        "confidence": 0.95,
+    })
+
+    mem.master_history = []
+    obs = _execute_memory_action_local(
+        {"lifetime_recall": [{"entity": "User", "relation": "ALL"}]},
+        mem,
+    )
+    assert "Kaif Ansari" in obs
+    assert "kaif.ansari.global@gmail.com" in obs
+    assert "Sahil" in obs
+    assert "9876543210" in obs
+
+    ctx = mem.get_ephemeral_context(mode="agentic", current_command="Ek Python script bana do")
+    assert "zero inline comments" in ctx.lower()

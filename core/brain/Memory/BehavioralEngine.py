@@ -780,12 +780,12 @@ class BehavioralPatternEngine:
                 break
         return selected
 
-    def format_fast_ephemeral_block(
+    def format_fast_ephemeral_details(
         self,
         current_command: str = "",
         english_query: str = "",
         domains=None,
-    ) -> tuple:
+    ) -> dict:
         with self._lock:
             globals_list = self._get_active_global_patterns_locked(limit=self.max_global_directives)
 
@@ -803,7 +803,7 @@ class BehavioralPatternEngine:
             )
 
         if not globals_list and not contextual_matches:
-            return "", 0, 0.0
+            return {"block": "", "total": 0, "global_count": 0, "ctx_count": 0, "top_sim": 0.0}
 
         lines = [
             "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]",
@@ -822,10 +822,30 @@ class BehavioralPatternEngine:
                 top_sim = sim
             lines.append(f"- [{p_dom}] {p.get('meaning', '')}")
 
-        total_count = len(globals_list) + len(contextual_matches)
-        return "\n".join(lines).rstrip(), total_count, round(top_sim, 2)
+        g_cnt = len(globals_list)
+        c_cnt = len(contextual_matches)
+        return {
+            "block": "\n".join(lines).rstrip(),
+            "total": g_cnt + c_cnt,
+            "global_count": g_cnt,
+            "ctx_count": c_cnt,
+            "top_sim": round(top_sim, 2),
+        }
 
-    def format_ephemeral_block_with_meta(
+    def format_fast_ephemeral_block(
+        self,
+        current_command: str = "",
+        english_query: str = "",
+        domains=None,
+    ) -> tuple:
+        details = self.format_fast_ephemeral_details(
+            current_command=current_command,
+            english_query=english_query,
+            domains=domains,
+        )
+        return details["block"], details["total"], details["top_sim"]
+
+    def format_ephemeral_details(
         self,
         current_command: str = "",
         mode: str = "agentic",
@@ -833,7 +853,7 @@ class BehavioralPatternEngine:
         english_query: str = "",
         domain: str = "",
         domains=None,
-    ) -> tuple:
+    ) -> dict:
         query_text = (current_command or "").strip()
         active_domains = self._normalize_domain_set(domain=domain, domains=domains)
 
@@ -841,18 +861,28 @@ class BehavioralPatternEngine:
             with self._lock:
                 all_active = [p for p in self.patterns if p.get("active", True)]
             if not all_active:
-                return "", 0, 0.0
+                return {"block": "", "total": 0, "global_count": 0, "ctx_count": 0, "top_sim": 0.0}
+            shown = all_active[:12]
             lines = [
                 "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]",
                 "All verified user preferences and habits currently stored:",
             ]
-            for p in all_active[:12]:
+            g_cnt = 0
+            for p in shown:
                 p_dom = p.get("domain", "general").upper()
                 p_scope = p.get("scope", "contextual").upper()
+                if p_scope == "GLOBAL":
+                    g_cnt += 1
                 lines.append(
                     f"- [{p_scope}/{p_dom}] {p.get('meaning', '')} (User stated: \"{p.get('raw_statement', '')}\")"
                 )
-            return "\n".join(lines).rstrip(), min(len(all_active), 12), 1.0
+            return {
+                "block": "\n".join(lines).rstrip(),
+                "total": len(shown),
+                "global_count": g_cnt,
+                "ctx_count": len(shown) - g_cnt,
+                "top_sim": 1.0,
+            }
 
         with self._lock:
             globals_list = self._get_active_global_patterns_locked(limit=self.max_global_directives)
@@ -873,7 +903,7 @@ class BehavioralPatternEngine:
             )
 
         if not globals_list and not matches:
-            return "", 0, 0.0
+            return {"block": "", "total": 0, "global_count": 0, "ctx_count": 0, "top_sim": 0.0}
 
         lines = [
             "[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]",
@@ -899,8 +929,34 @@ class BehavioralPatternEngine:
                 f'- [{p_dom}] {meaning} (User previously stated: "{raw}" | Match: {sim:.2f})'
             )
 
-        total_count = len(globals_list) + len(matches)
-        return "\n".join(lines).rstrip(), total_count, round(top_sim, 2)
+        g_cnt = len(globals_list)
+        c_cnt = len(matches)
+        return {
+            "block": "\n".join(lines).rstrip(),
+            "total": g_cnt + c_cnt,
+            "global_count": g_cnt,
+            "ctx_count": c_cnt,
+            "top_sim": round(top_sim, 2),
+        }
+
+    def format_ephemeral_block_with_meta(
+        self,
+        current_command: str = "",
+        mode: str = "agentic",
+        recent_context: str = "",
+        english_query: str = "",
+        domain: str = "",
+        domains=None,
+    ) -> tuple:
+        details = self.format_ephemeral_details(
+            current_command=current_command,
+            mode=mode,
+            recent_context=recent_context,
+            english_query=english_query,
+            domain=domain,
+            domains=domains,
+        )
+        return details["block"], details["total"], details["top_sim"]
 
     def format_ephemeral_block(
         self,

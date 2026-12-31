@@ -50,6 +50,13 @@ class ContextMemory:
         re.IGNORECASE,
     )
 
+    _INLINE_QUESTION_PATTERN = re.compile(
+        r"\b(?:kya\s+(?:kya\s+)?(?:hai|hain|tha|thi|yaad|yad|pata|naam|nam|number|email|mail|preferences?|habits?|patterns?)|"
+        r"kaun\s+hai|kahan\s+hai|kab\s+hai|kitna\s+hai|"
+        r"(?:ye|yeh|wo|woh|mujhe)\s+bata(?:o|\s*do)?(?:\s+ki)?)\b",
+        re.IGNORECASE,
+    )
+
     _EXPLICIT_PERMANENT_PATTERN = re.compile(
         r"\b(yaad\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|from\s*now\s*on|aage\s*se|"
         r"hamesha|always|never|kabhi\s*mat|kabhi\s*nahi|roz|rozana|daily|every\s*day|"
@@ -162,6 +169,7 @@ class ContextMemory:
         self._sys_info_expiry = {}
         self._net_info_cache = {}
         self._net_info_expiry = {}
+        self._net_refresh_inflight = set()
         self.live_feedback_queue = []
         self.current_mode = "General Assistant"
         self.mode_timer = datetime.now()
@@ -201,6 +209,8 @@ class ContextMemory:
 
         self._start_retry_drainer()
         self._start_background_pruning()
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            self._start_network_prewarm()
 
     def _classify_message_priority(self, message: str) -> str:
         if self._is_hard_skip(message):
@@ -219,12 +229,24 @@ class ContextMemory:
         if not cleaned:
             return True
 
+        if self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(cleaned):
+            return False
+
+        is_question = (
+            bool(cleaned.endswith("?"))
+            or bool(self._QUESTION_STARTERS.search(cleaned))
+            or bool(self._INLINE_QUESTION_PATTERN.search(cleaned))
+        )
+
+        if is_question:
+            if self._has_contact_value(cleaned) and self._CORRECTION_PATTERN.search(cleaned):
+                return False
+            return True
+
         if self._EXPLICIT_PERMANENT_PATTERN.search(cleaned):
             return False
 
-        is_question = bool(cleaned.endswith("?")) or bool(self._QUESTION_STARTERS.search(cleaned))
-
-        if not is_question and (
+        if (
             self._PREFERENCE_SIGNAL_PATTERN.search(cleaned)
             or self._has_contact_value(cleaned)
             or self._CORRECTION_PATTERN.search(cleaned)
@@ -290,6 +312,12 @@ class ContextMemory:
 
         if not cleaned:
             return False
+
+        if self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(cleaned):
+            return True
+
+        if self._has_contact_value(cleaned) and self._CORRECTION_PATTERN.search(cleaned):
+            return True
 
         is_question = bool(cleaned.endswith("?")) or bool(self._QUESTION_STARTERS.search(cleaned))
         if is_question:
@@ -707,10 +735,55 @@ class ContextMemory:
                 if now >= self._sys_info_expiry[k]:
                     self._sys_info_cache.pop(k, None)
                     self._sys_info_expiry.pop(k, None)
-            for k in list(self._net_info_expiry.keys()):
-                if now >= self._net_info_expiry[k]:
-                    self._net_info_cache.pop(k, None)
-                    self._net_info_expiry.pop(k, None)
+
+    def _start_network_prewarm(self):
+        def _worker():
+            try:
+                ssid = self._probe_wifi_ssid_sync()
+                ip = self._probe_local_ip_sync()
+                now = time.time()
+                with self._lock:
+                    self._net_info_cache["ssid"] = ssid
+                    self._net_info_expiry["ssid"] = now + 120
+                    self._net_info_cache["ip"] = ip
+                    self._net_info_expiry["ip"] = now + 120
+            except Exception as e:
+                logger.debug(f"Network cache prewarm skipped: {e}")
+
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            pass
+
+    def _trigger_net_refresh_async(self, key: str):
+        with self._lock:
+            if key in self._net_refresh_inflight:
+                return
+            self._net_refresh_inflight.add(key)
+
+        def _worker():
+            try:
+                if key == "ssid":
+                    val = self._probe_wifi_ssid_sync()
+                    ttl = 120
+                else:
+                    val = self._probe_local_ip_sync()
+                    ttl = 120
+                now = time.time()
+                with self._lock:
+                    self._net_info_cache[key] = val
+                    self._net_info_expiry[key] = now + ttl
+            except Exception as e:
+                logger.debug(f"Async network refresh failed ({key}): {e}")
+            finally:
+                with self._lock:
+                    self._net_refresh_inflight.discard(key)
+
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            with self._lock:
+                self._net_refresh_inflight.discard(key)
 
     def _gather_system_info(self) -> dict:
         self._prune_expired_sys_net_cache()
@@ -749,12 +822,7 @@ class ContextMemory:
             cached = dict(self._sys_info_cache)
         return cached
 
-    def _get_wifi_ssid(self) -> str:
-        self._prune_expired_sys_net_cache()
-        with self._lock:
-            if "ssid" in self._net_info_cache:
-                return self._net_info_cache["ssid"]
-
+    def _probe_wifi_ssid_sync(self) -> str:
         ssid = None
         try:
             system = platform.system()
@@ -801,20 +869,21 @@ class ContextMemory:
                     pass
         except Exception as e:
             logger.debug(f"WiFi detection failed: {e}")
+        return ssid or "Unknown"
 
-        ssid = ssid or "Unknown"
+    def _get_wifi_ssid(self) -> str:
         now = time.time()
         with self._lock:
-            self._net_info_cache["ssid"] = ssid
-            self._net_info_expiry["ssid"] = now + 120
-        return ssid
+            cached = self._net_info_cache.get("ssid")
+            expiry = self._net_info_expiry.get("ssid", 0.0)
+        if cached is not None:
+            if now >= expiry:
+                self._trigger_net_refresh_async("ssid")
+            return cached
+        self._trigger_net_refresh_async("ssid")
+        return "Unknown"
 
-    def _get_local_ip(self) -> str:
-        self._prune_expired_sys_net_cache()
-        with self._lock:
-            if "ip" in self._net_info_cache:
-                return self._net_info_cache["ip"]
-
+    def _probe_local_ip_sync(self) -> str:
         ip = "Unknown"
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -828,12 +897,19 @@ class ContextMemory:
                 ip = socket.gethostbyname(socket.gethostname())
             except Exception:
                 ip = "Unknown"
+        return ip
 
+    def _get_local_ip(self) -> str:
         now = time.time()
         with self._lock:
-            self._net_info_cache["ip"] = ip
-            self._net_info_expiry["ip"] = now + 60
-        return ip
+            cached = self._net_info_cache.get("ip")
+            expiry = self._net_info_expiry.get("ip", 0.0)
+        if cached is not None:
+            if now >= expiry:
+                self._trigger_net_refresh_async("ip")
+            return cached
+        self._trigger_net_refresh_async("ip")
+        return "Unknown"
 
     def _build_ltm_context_block(
         self,
@@ -945,6 +1021,8 @@ class ContextMemory:
 
             ltm_count = 0
             beh_count = 0
+            beh_global = 0
+            beh_ctx = 0
             beh_top_sim = 0.0
 
             if not is_proactive_reveal:
@@ -958,11 +1036,16 @@ class ContextMemory:
 
                 try:
                     from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-                    beh_block, beh_count, beh_top_sim = behavioral_pattern_engine.format_fast_ephemeral_block(
+                    beh_det = behavioral_pattern_engine.format_fast_ephemeral_details(
                         current_command=current_command,
                         english_query=english_query,
                         domains=active_domains,
                     )
+                    beh_block = beh_det["block"]
+                    beh_count = beh_det["total"]
+                    beh_global = beh_det["global_count"]
+                    beh_ctx = beh_det["ctx_count"]
+                    beh_top_sim = beh_det["top_sim"]
                     if beh_block:
                         blocks.append(beh_block)
                 except Exception as e:
@@ -971,7 +1054,8 @@ class ContextMemory:
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
             logger.info(
                 f"[MEM_TELEMETRY] mode=fast | ltm_injected={ltm_count} | "
-                f"beh_injected={beh_count} (top_sim={beh_top_sim:.2f}) | latency_ms={elapsed_ms:.2f}"
+                f"beh_injected={beh_count} (global={beh_global}, ctx={beh_ctx}, top_sim={beh_top_sim:.2f}) | "
+                f"latency_ms={elapsed_ms:.2f}"
             )
             return "\n\n".join(blocks)
 
@@ -997,16 +1081,23 @@ class ContextMemory:
 
         beh_block = ""
         beh_count = 0
+        beh_global = 0
+        beh_ctx = 0
         beh_top_sim = 0.0
         try:
             from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-            beh_block, beh_count, beh_top_sim = behavioral_pattern_engine.format_ephemeral_block_with_meta(
+            beh_det = behavioral_pattern_engine.format_ephemeral_details(
                 current_command=current_command,
                 mode=mode,
                 english_query=english_query,
                 domain=domain,
                 domains=active_domains,
             )
+            beh_block = beh_det["block"]
+            beh_count = beh_det["total"]
+            beh_global = beh_det["global_count"]
+            beh_ctx = beh_det["ctx_count"]
+            beh_top_sim = beh_det["top_sim"]
         except Exception as e:
             logger.error(f"Behavioral ephemeral inject error ({mode}): {e}")
             beh_block = ""
@@ -1068,7 +1159,8 @@ class ContextMemory:
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         logger.info(
             f"[MEM_TELEMETRY] mode=agentic | domains={active_domains or [domain or 'general_none']} | "
-            f"ltm_injected={ltm_count} | beh_injected={beh_count} (top_sim={beh_top_sim:.2f}) | "
+            f"ltm_injected={ltm_count} | beh_injected={beh_count} "
+            f"(global={beh_global}, ctx={beh_ctx}, top_sim={beh_top_sim:.2f}) | "
             f"latency_ms={elapsed_ms:.2f}"
         )
         return "\n\n".join(blocks)
@@ -1796,7 +1888,7 @@ CRITICAL EXTRACTION RULES:
 - Example 2 (mixed fact): "Mera GhostVault project banao" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_ltm_facts: true` ([User] --(DEVELOPS)--> [GhostVault]).
 - Example 3 (mixed preference): "Mere liye ek dashboard banao, mujhe dark mode pasand hai" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_behavioral_patterns: true` (scope: "global", domain: "ui_design", topic: "ui_theme", action: "ADD").
 - Example 4 (style imperative): "Code mein inline comments mat daalna" -> `is_task_only: false`, `has_behavioral_patterns: true` (scope: "global", domain: "coding", topic: "code_comments", action: "ADD", confidence: 0.90).
-- Example 5 (multi-fact): "Mera naam Kaif Ansari hai, main Muzaffarnagar mein rehta hoon aur dost Sahil ka number 9876543210 hai" -> `is_task_only: false`, `has_ltm_facts: true` with 3 triplets: `[User] --(HAS_NAME)--> [Kaif Ansari]`, `[User] --(LIVES_IN)--> [Muzaffarnagar]`, `[Sahil] --(HAS_PHONE)--> [9876543210]`, `has_behavioral_patterns: false`.
+- Example 5 (multi-fact with relationship link): "Mera naam Kaif Ansari hai, main Muzaffarnagar mein rehta hoon aur dost Sahil ka number 9876543210 hai" -> `is_task_only: false`, `has_ltm_facts: true` with 4 triplets: `[User] --(HAS_NAME)--> [Kaif Ansari]`, `[User] --(LIVES_IN)--> [Muzaffarnagar]`, `[User] --(HAS_FRIEND)--> [Sahil]`, `[Sahil] --(HAS_PHONE)--> [9876543210]`, `has_behavioral_patterns: false`.
 - `is_current_task_instruction`, `is_task_only`, `has_ltm_facts`, and `has_behavioral_patterns` MUST always be JSON booleans `true` or `false` (never `null`).
 - Questions and casual addressing ("bhai", "bro") are NOT facts. Never extract Jarvis as a brother or friend.
 - Skip purely temporary one-off moods or phrasing like "sirf abhi ke liye" / "just this once".
@@ -1804,6 +1896,7 @@ CRITICAL EXTRACTION RULES:
 SYSTEM 1: LTM GRAPH TRIPLETS (`ltm_triplets`) - Static entity facts:
 - Always represent the user as the exact string "User" in `source`.
 - Identity (name, age, city, college, degree, profession), Relationships (family, friends), Assets (laptop model, phone, vehicle), Projects, Contacts (emails, phone numbers of user or friends).
+- RELATIONSHIP LINKING (MANDATORY): Whenever the message mentions a named friend, family member, or colleague (e.g., "mera dost Sahil", "mere papa X", "meri sister Y"), ALWAYS emit BOTH the relationship link from User (e.g., `[User] --(HAS_FRIEND)--> [Sahil]`, `[User] --(FATHER)--> [X]`) AND any attribute edge on that person (e.g., `[Sahil] --(HAS_PHONE)--> [9876543210]`). Never leave a named person disconnected from User.
 - CONTACT INFO: Extract EVERY valid email as `[Entity] --(HAS_EMAIL)--> [actual_email]` and EVERY phone number (digits stripped of spaces/parens if needed) as `[Entity] --(HAS_PHONE)--> [actual_number]`. Emit ONE triplet per value. Skip obviously broken STT emails (leading dot or `@therate`).
 - Set `is_singular: true` ONLY for strictly single-value facts (HAS_NAME, LIVES_IN, HAS_AGE, DOB, FATHER, MOTHER, SPOUSE, WORKS_AT, WORKS_AS, COLLEGE, DEGREE).
 - Set `replace_existing: true` when the user explicitly corrects or replaces an earlier phone/email/device/city/name (e.g., "nahi bhai ye hai X", "mera naya number ab X hai"). Otherwise keep `replace_existing: false`.
