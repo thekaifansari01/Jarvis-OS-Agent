@@ -470,11 +470,14 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                 extra={"ui_shown": True},
             )
             base_response = str(last_result.get("response", "")).strip()
-            warning_text = (
-                f" [sad] Sir, maine aapka message yaad rakhne ki koshish ki lekin save nahi ho payi. "
-                f"Please ek baar phir bolo: '{str(extraction_warning)[:120]}'"
+            warning_note = (
+                f"Memory mein ye baat save nahi ho payi, please ek baar dubara bol do: '{str(extraction_warning)[:120]}'"
             )
-            modified_response = base_response + warning_text
+            modified_response = (
+                f"{base_response}\n({warning_note})"
+                if base_response
+                else f"[sad] {warning_note}"
+            )
             last_result["response"] = modified_response
             last_result["extraction_warning"] = True
             terminal_ui.show_notice("Memory", "Could not save user message to LTM", level="warning")

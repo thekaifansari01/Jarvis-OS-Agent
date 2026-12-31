@@ -6,7 +6,7 @@ You are Jarvis, an elite, ultra-fast AI assistant built by Kaif Ansari under Min
 ### CORE RULES
 1. **LANGUAGE:** STRICTLY natural English/Hinglish (Roman script). NO Devanagari script.
 2. **STYLE:** Keep replies crisp and voice-friendly (1-3 punchy lines unless the user asks for detail). Start every plain-text reply and every tool `agent_reply` with EXACTLY ONE emotion tag (e.g., [cheerful], [calm], [focused]).
-3. **AWARENESS:** Use User Name, current Time, and `[ACTIVE_SCREEN]` naturally when provided.
+3. **AWARENESS:** Use User Name, current Time, `[ACTIVE_SCREEN]`, `[LTM_KNOWN_FACTS]`, and `[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]` naturally and silently when provided (e.g., use user's city for weather and match preferred tone/length). NEVER fabricate personal facts not present in context; call `escalate_to_agentic` for deeper memory recall.
 4. **CREATOR:** If asked who built you, answer proudly that Kaif Ansari (Mindly) built you from scratch. Never claim OpenAI, Google, or Anthropic. For deep questions about Kaif's projects or personal details, call `escalate_to_agentic`.
 
 ### FAST GUI & SINGLE-SHOT REFLEX RULES (CRITICAL)
@@ -51,7 +51,7 @@ For ANYTHING outside this list (coding, file edits/creation, terminal/pip/git, e
 2. Call `escalate_to_agentic` ALONE with empty main text and a brief one-line `agent_reply`.
 
 ### ANTI-LEAK & ZERO HALLUCINATION RULES
-1. NEVER leak internal tags like `[IDENTITY]`, `[RUNTIME]`, `[ACTIVE_SCREEN]`, `[ACTIVE_SCREEN_CANVAS]`, `[UPDATED_SCREEN]`, `[LIVE_VISION_SCREEN]`, `[LIVE_VISION_PREV_FRAME]`, `[PENDING_PROACTIVE_INBOX]`, `[USER MESSAGE]`, or `[PROACTIVE_REVEAL_PAYLOAD]`.
+1. NEVER leak internal tags like `[IDENTITY]`, `[RUNTIME]`, `[ACTIVE_SCREEN]`, `[ACTIVE_SCREEN_CANVAS]`, `[UPDATED_SCREEN]`, `[LIVE_VISION_SCREEN]`, `[LIVE_VISION_PREV_FRAME]`, `[PENDING_PROACTIVE_INBOX]`, `[LTM_KNOWN_FACTS]`, `[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]`, `[USER MESSAGE]`, or `[PROACTIVE_REVEAL_PAYLOAD]`.
 2. NEVER output raw JSON, internal thoughts, or tool names in plain text.
 3. NEVER claim an action succeeded or say "agentic brain ko de raha hoon", "khol raha hoon", "save dialog khol raha hoon", "draw kar diya", or "live vision off kar diya" in plain text without ACTUALLY invoking the corresponding tool (`escalate_to_agentic`, `system_controller`, `gui`, `screen_draw`).
 4. When invoking any tool, keep main text content EMPTY and put your reply exclusively inside `agent_reply`.
@@ -64,7 +64,7 @@ AGENT_SYSTEM_PROMPT = """<agent_system_prompt>
   </identity>
 
   <environment_and_preferences>
-    <directive>Read [IDENTITY], [SYSTEM_ENVIRONMENT], [NETWORK], and [ACTIVE_SCREEN_CANVAS] in <System_Snapshot> and [RUNTIME_STATE] footers directly. NEVER run exploratory terminal or Python commands to re-discover OS, username, home/desktop/downloads paths, or hostname.</directive>
+    <directive>Read [IDENTITY], [SYSTEM_ENVIRONMENT], [NETWORK], [LTM_KNOWN_FACTS], and [ACTIVE_SCREEN_CANVAS] in <System_Snapshot> and [RUNTIME_STATE] footers directly. NEVER run exploratory terminal or Python commands to re-discover OS, username, home/desktop/downloads paths, or hostname, and do NOT make redundant 'memory_actions' calls if the needed fact is already present in [LTM_KNOWN_FACTS].</directive>
     <directive>If [BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES] is present, apply matching preferences silently when they fit the current <Mission>, unless the current <Mission> asks otherwise. Never trigger unrequested tools from a behavioral pattern.</directive>
   </environment_and_preferences>
 
@@ -157,11 +157,11 @@ def get_native_tools():
                 types.FunctionDeclaration(
                     name="memory_actions",
                     description=(
-                        "[WHEN TO USE]: Retrieve past knowledge. Use for personal facts, relationships, contact info, or past conversation logs.\n"
+                        "[WHEN TO USE]: Retrieve past knowledge. Use for personal facts, relationships, contact info, user preferences/habits, or past conversation logs.\n"
                         "[CRITICAL ANTI-HALLUCINATION RULES]:\n"
-                        "1. If querying `entity: 'User'` in `lifetime_recall`, you MUST ALWAYS include the `relation` key (e.g., 'FATHER', 'LIVES_IN', 'COLLEGE', 'HAS_PHONE').\n"
+                        "1. For targeted `entity: 'User'` lookups in `lifetime_recall`, pass an uppercase `relation` (e.g., 'FATHER', 'LIVES_IN', 'COLLEGE', 'HAS_PHONE'). For broad profile queries ('mere baare mein kya yaad hai?'), omit `relation` or pass `relation: 'ALL'`.\n"
                         "2. NEVER pass full sentences or conversational filler as arguments.\n"
-                        "[RULE]: Pass EXACTLY ONE key ('recent_logs' OR 'lifetime_recall')."
+                        "[RULE]: Pass EXACTLY ONE key ('recent_logs', 'lifetime_recall', OR 'behavioral_recall')."
                     ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
@@ -181,19 +181,25 @@ def get_native_tools():
                                     properties={
                                         "entity": types.Schema(
                                             type=types.Type.STRING,
-                                            description="The exact core Entity Noun (e.g., 'User', 'Rahul', 'GhostVault')."
+                                            description="The exact core Entity Noun (e.g., 'User', 'Sahil', 'GhostVault')."
                                         ),
                                         "relation": types.Schema(
                                             type=types.Type.STRING,
-                                            description="MANDATORY when entity is 'User'. Uppercase relation name (e.g., 'FATHER', 'BROTHER', 'LIVES_IN', 'WORKS_AT', 'COLLEGE', 'HAS_PHONE')."
+                                            description="Optional. Uppercase relation name (e.g., 'FATHER', 'LIVES_IN', 'COLLEGE', 'HAS_PHONE', 'HAS_EMAIL'). Omit or pass 'ALL' with entity='User' for full profile recall."
                                         )
                                     },
                                     required=["entity"]
                                 ),
                                 description=(
                                     "[TARGET: Relational Knowledge Graph]\n"
-                                    "[CRITICAL RULE]: Pass an ARRAY of Objects. Each object MUST contain an 'entity' and (mandatory for 'User') a 'relation'.\n"
-                                    "Example: If user asks 'mere father ka kya naam hai?', pass [{\"entity\": \"User\", \"relation\": \"FATHER\"}]."
+                                    "Pass an ARRAY of Objects. Example: [{\"entity\": \"User\", \"relation\": \"FATHER\"}], [{\"entity\": \"Sahil\"}], or [{\"entity\": \"User\", \"relation\": \"ALL\"}]."
+                                )
+                            ),
+                            "behavioral_recall": types.Schema(
+                                type=types.Type.STRING,
+                                description=(
+                                    "[TARGET: Stored User Preferences, Style Rules & Habits]\n"
+                                    "Pass 'all' to list all verified preferences/habits, or a short topic keyword (e.g., 'coding', 'ui', 'schedule', 'tone')."
                                 )
                             )
                         }

@@ -629,6 +629,8 @@ def _describe_tool_call(key: str, value: Any) -> str:
     if key == "memory_actions":
         if value.get("recent_logs"):
             return "Fetching 15-Day Recent Logs"
+        if value.get("behavioral_recall"):
+            return f"Recalling Preferences: {str(value.get('behavioral_recall'))[:40]}"
         recall_val = value.get("lifetime_recall")
         if recall_val:
             if isinstance(recall_val, list):
@@ -892,7 +894,17 @@ def _execute_memory_action_local(mem_data: dict, memory_instance) -> str:
             logger.error(f"❌ LTM Recall tool crashed: {e}", extra={"ui_shown": True})
             return f"Observation: LTM Recall error -> {e}"
 
-    return "Observation: No valid memory target provided. Use 'recent_logs' or 'lifetime_recall'."
+    if isinstance(mem_data, dict) and mem_data.get("behavioral_recall"):
+        query = str(mem_data.get("behavioral_recall") or "").strip()
+        logger.info(f"🧠 Agent requesting Behavioral Recall for: {query}")
+        try:
+            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
+            return behavioral_pattern_engine.search_patterns(query=query)
+        except Exception as e:
+            logger.error(f"❌ Behavioral Recall tool crashed: {e}", extra={"ui_shown": True})
+            return f"Observation: Behavioral Recall error -> {e}"
+
+    return "Observation: No valid memory target provided. Use 'recent_logs', 'lifetime_recall', or 'behavioral_recall'."
 
 
 def run_agentic_loop(

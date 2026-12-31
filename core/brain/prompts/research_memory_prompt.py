@@ -4,10 +4,10 @@ RESEARCH_MEMORY_PROMPT = """<domain_module name="memory_retrieval_and_deep_resea
       The 'memory_actions' tool is STRICTLY for RETRIEVING past memories. Background Hybrid Memory saves facts and habits automatically. NEVER attempt to write, update, or overwrite memory through this tool.
     </rule>
     <rule name="ltm_vs_behavioral_scope">
-      User routines, schedules, and coding/UI preferences are auto-injected in '[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]'. Use 'memory_actions' with 'lifetime_recall' ONLY for static entity facts (people, relationships, phone numbers, emails, hardware specs, named projects) and 'recent_logs' for past conversation logs.
+      First check '[LTM_KNOWN_FACTS]' and '[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]' already injected in <System_Snapshot>. Use 'memory_actions' with 'lifetime_recall' for static entity facts (people, relationships, phone numbers, emails, hardware specs, named projects), 'behavioral_recall' ('all' or topic keyword) to inspect stored user preferences/habits/routines, and 'recent_logs' for past conversation logs.
     </rule>
-    <rule name="user_entity_requires_relation">
-      When querying 'lifetime_recall' with entity="User", you MUST ALWAYS provide a specific UPPERCASE relation (e.g., "FATHER", "MOTHER", "BROTHER", "SISTER", "LIVES_IN", "COLLEGE", "WORKS_AT", "HAS_PHONE", "HAS_EMAIL", "BIRTHDAY"). NEVER pass entity="User" without a relation — the query will fail or return garbage.
+    <rule name="user_entity_relation_handling">
+      When querying 'lifetime_recall' with entity="User" for a specific fact, pass a specific UPPERCASE relation (e.g., "FATHER", "MOTHER", "LIVES_IN", "COLLEGE", "WORKS_AT", "HAS_PHONE", "HAS_EMAIL", "DOB"). When the user asks a broad profile question ("mere baare mein kya pata hai?"), omit 'relation' or pass relation="ALL" to retrieve the full User profile.
     </rule>
     <rule name="recent_logs_short_keyword">
       The 'recent_logs' value MUST be a SHORT 1-2 word keyword or entity name used for filtering (e.g., 'project', 'Rahul', 'meeting', 'travel', 'deadline'). NEVER pass full sentences, questions, or conversational phrases like "what did I say about my project". Full sentences return empty or irrelevant results and cause hallucinated answers.

@@ -12,6 +12,7 @@ import openai
 from core.logger.logger import logger
 from core.brain.Processor.Prompts import SYSTEM_PROMPT
 from core.brain.prompts import (
+    build_fast_system_prompt,
     normalize_domains,
     select_behavioral_domain,
 )
@@ -452,11 +453,24 @@ def clean_json_string(raw_text: str) -> str:
     return re.sub(r'^```json\n|```$', '', raw_text, flags=re.MULTILINE).strip()
 
 
-def build_fast_brain_context(memory_instance=None, ephemeral: dict = None, current_command: str = "") -> str:
+def build_fast_brain_context(
+    memory_instance=None,
+    ephemeral: dict = None,
+    current_command: str = "",
+    is_proactive_reveal: bool = False,
+) -> str:
     if memory_instance and hasattr(memory_instance, "get_ephemeral_context"):
-        ephemeral_block = memory_instance.get_ephemeral_context(
-            mode="fast", current_command=current_command
-        )
+        try:
+            ephemeral_block = memory_instance.get_ephemeral_context(
+                mode="fast",
+                current_command=current_command,
+                is_proactive_reveal=is_proactive_reveal,
+            )
+        except TypeError:
+            ephemeral_block = memory_instance.get_ephemeral_context(
+                mode="fast",
+                current_command=current_command,
+            )
         if ephemeral_block:
             return ephemeral_block.strip()
 
@@ -1768,7 +1782,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         is_proactive_reveal = isinstance(reveal_items, list) and len(reveal_items) > 0
 
         runtime_context = build_fast_brain_context(
-            memory_instance, ephemeral, current_command=raw_command
+            memory_instance,
+            ephemeral,
+            current_command=raw_command,
+            is_proactive_reveal=is_proactive_reveal,
         )
 
         recent_messages: List[Dict[str, str]] = []
@@ -1977,7 +1994,17 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         else:
             first_user_content = user_text_payload
 
-        messages: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT.strip()}]
+        fast_domains = (
+            list(ephemeral.get("active_domains") or [])
+            if isinstance(ephemeral, dict)
+            else []
+        )
+        fast_system_prompt = build_fast_system_prompt(
+            base_system_prompt=SYSTEM_PROMPT,
+            domains=fast_domains,
+            raw_command=raw_command,
+        )
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": fast_system_prompt}]
         messages.extend(recent_messages)
         messages.append({"role": "user", "content": first_user_content})
 

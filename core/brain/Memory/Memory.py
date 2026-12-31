@@ -1,31 +1,33 @@
+import concurrent.futures
+import getpass
 import json
 import os
-import threading
-import time
+import platform
 import re
-import getpass
 import socket
 import subprocess
-import platform
 import sys
-import concurrent.futures
+import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
+
 import openai
-from core.logger.logger import logger
+
 from core.brain.config import (
     LTM_EXTRACTION_API_KEY,
-    LTM_EXTRACTION_MODEL,
     LTM_EXTRACTION_ENDPOINT,
-    MEMORY_SUMMARY_API_KEY,
-    MEMORY_SUMMARY_MODEL,
-    MEMORY_SUMMARY_ENDPOINT,
+    LTM_EXTRACTION_MODEL,
     MEMORY_RAW_RETENTION_DAYS,
-    MEMORY_SUMMARY_RETENTION_DAYS,
-    MEMORY_SUMMARY_MIN_MESSAGES,
-    MEMORY_SUMMARY_MAX_CATCHUP_DAYS,
+    MEMORY_SUMMARY_API_KEY,
     MEMORY_SUMMARY_CATCHUP_ON_STARTUP,
+    MEMORY_SUMMARY_ENDPOINT,
+    MEMORY_SUMMARY_MAX_CATCHUP_DAYS,
+    MEMORY_SUMMARY_MIN_MESSAGES,
+    MEMORY_SUMMARY_MODEL,
+    MEMORY_SUMMARY_RETENTION_DAYS,
 )
+from core.logger.logger import logger
 
 
 class ContextMemory:
@@ -48,15 +50,34 @@ class ContextMemory:
         re.IGNORECASE,
     )
 
-    _ONE_TIME_TASK_PATTERN = re.compile(
-        r"\b(?:mere\s+liye|mujhe\s+ek|mera\s+ek|for\s+me|right\s+now|abhi\s+ke\s+liye|is\s+task\s+me)\b.*"
-        r"\b(?:banao|bana\s+do|create|make|write|likho|likh\s+do|generate|send|bhej\s+do|check\s+karo|fix\s+karo)\b",
+    _EXPLICIT_PERMANENT_PATTERN = re.compile(
+        r"\b(yaad\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|from\s*now\s*on|aage\s*se|"
+        r"hamesha|always|never|kabhi\s*mat|kabhi\s*nahi|roz|rozana|daily|every\s*day|"
+        r"every\s*morning|every\s*night|meri\s*aadat|usually|aksar|by\s*default|strictly)\b",
         re.IGNORECASE,
     )
 
-    _EXPLICIT_PERMANENT_PATTERN = re.compile(
-        r"\b(yaad\s*rakhna|remember\s*that|from\s*now\s*on|aage\s*se|hamesha|always|never|"
-        r"kabhi\s*mat|kabhi\s*nahi|roz|rozana|daily|every\s*day|meri\s*aadat|usually|aksar)\b",
+    _EXPLICIT_REMEMBER_ONLY_PATTERN = re.compile(
+        r"\b(yaad\s*rakhna|remember\s*that|don'?t\s*forget|bhoolna\s*mat|"
+        r"memory\s+mein\s+(?:save|daal|rakh)|save\s+(?:this|it)\s+(?:in|to)\s+memory)\b",
+        re.IGNORECASE,
+    )
+
+    _TEMPORARY_ONE_OFF_PATTERN = re.compile(
+        r"\b(sirf\s+abhi\s+ke\s+liye|abhi\s+ke\s+liye\s+bas|just\s+this\s+once|"
+        r"only\s+for\s+(?:now|this\s+one|today)|is\s+baar\s+ke\s+liye\s+sirf|temporarily)\b",
+        re.IGNORECASE,
+    )
+
+    _PREFERENCE_SIGNAL_PATTERN = re.compile(
+        r"\b(pasand|prefer|prefers|like\s+to|love\s+to|hate|dislike|avoid|aadat|routine|habit|"
+        r"favorite|favourite|dark\s+mode|light\s+mode|glassmorph\w*|vanilla\s+js|zero[- ]dependency|"
+        r"inline\s+comments?|no\s+comments?|without\s+comments?|bina\s+comments?|"
+        r"comments?\s+mat|mat\s+(?:daalna|daal|likhna|likho|use\s+karna|use\s+karo|karna\s+use)|"
+        r"use\s+mat\s+kar(?:na|o)?|hi\s+rakhna|rakhna\s+hamesha|"
+        r"short\s+(?:reply|replies|answer|answers|mein)|concise|crisp\s+replies?|brief\s+answers?|"
+        r"detailed\s+(?:reply|replies|answer|answers)|hinglish\s+mein|english\s+mein|"
+        r"formal\s+tone|casual\s+tone|no\s+sugarcoating|direct\s+answer)\b",
         re.IGNORECASE,
     )
 
@@ -77,15 +98,6 @@ class ContextMemory:
         r"\b(?:mujhe|mujhko)\s+(?:batao|bata|btado|bata\s*do|bata\s+dena|dikhao|dikha|dikha\s*do|sunao|padho|de\s*do)\b",
         re.IGNORECASE,
     )
-
-    _DURABLE_FACT_OR_HABIT_PATTERNS = [
-        r"\b(roz|rozana|hamesha|aksar|usually|always|mostly|daily|every\s*day|every\s*morning|every\s*night|never|kabhi\s*nahi|kabhi\s*mat)\b",
-        r"\b(pasand\s+hai|prefer|like\s+to|love\s+to|hate|dislike|routine|habit|aadat|favorite|favourite)\b",
-        r"\b(yaad\s*rakhna|remember\s*that|from\s*now\s*on|aage\s*se)\b",
-        r"\b(mera\s+naam|my\s+name|mera\s+bhai|meri\s+behen|mera\s+dost|mere\s+father|mere\s+papa|meri\s+mother|meri\s+mummy|my\s+(?:father|mother|sister|brother|friend|boss))\b",
-        r"\b(rehta\s+hu|rehti\s+hu|live\s+in|padhta\s+hu|study\s+at|study\s+in|kaam\s+karta\s+hu|work\s+at|work\s+as|mera\s+number|mera\s+email|my\s+phone|my\s+email|my\s+laptop)\b",
-        r"\b(?:\d{1,2}\s*(?:bje|bajey|baj|o'?clock|pm|am))\b.*\b(?:roz|daily|usually|aksar|hamesha|coding|study|sota|uthta|kaam)\b",
-    ]
 
     def __init__(self, memory_path="Data/jarvis_memory"):
         self.memory_path = Path(memory_path)
@@ -126,8 +138,7 @@ class ContextMemory:
         self._proactive_inbox_max = 10
         self._summary_generation_lock = threading.Lock()
         self._deferred_extract_lock = threading.Lock()
-        self._deferred_extract_state = None
-
+        self._deferred_extract_states = []
 
         try:
             self.ltm_client = openai.OpenAI(
@@ -178,6 +189,11 @@ class ContextMemory:
         if self._EXPLICIT_PERMANENT_PATTERN.search(cleaned):
             return False
 
+        is_question = bool(cleaned.endswith("?")) or bool(self._QUESTION_STARTERS.search(cleaned))
+
+        if not is_question and self._PREFERENCE_SIGNAL_PATTERN.search(cleaned):
+            return False
+
         cleaned_fact_view = self._NON_FACT_SELF_PHRASES.sub(" ", cleaned)
         has_self_ref = bool(
             self._SELF_PRONOUN_PATTERN.search(cleaned_fact_view)
@@ -218,7 +234,7 @@ class ContextMemory:
         if has_self_ref:
             return False
 
-        if self._QUESTION_STARTERS.search(cleaned):
+        if is_question:
             return True
 
         if any(cleaned.startswith(prefix) for prefix in self._COMMAND_PREFIXES):
@@ -244,37 +260,43 @@ class ContextMemory:
 
         profile_pattern = re.compile(
             r"\b(mera|meri|mere|mere\s+paas|my)\s+"
-            r"(naam|age|umar|email|mail|gmail|number|phone|mobile|contact|whatsapp|telegram|"
+            r"(naam|name|age|umar|email|mail|gmail|number|phone|mobile|contact|whatsapp|telegram|"
             r"instagram|handle|username|laptop|computer|pc|device|model|college|school|university|"
-            r"city|shehar|gaon|village|job|kaam|profession|project|bhai|behen|dost|friend|"
+            r"degree|course|city|shehar|gaon|village|job|kaam|profession|project|bhai|behen|dost|friend|"
             r"father|mother|papa|mummy|mom|dad|gf|bf|girlfriend|boyfriend|birthday|janamdin|"
-            r"janmdin|anniversary|wife|husband|address|location|surname|sirname|nickname|"
-            r"roll|aadhar|pan|id)\b",
+            r"janmdin|anniversary|wife|husband|address|location|surname|sirname|nickname|roll|id)\b",
             re.IGNORECASE,
         )
 
         identity_pattern = re.compile(
             r"\b(mai|main|mein|i\s+am|i'?m)\s+"
             r"(?:\d+\s+(?:saal|year|years)|.{0,40}?\b(?:developer|engineer|student|designer|coder|"
-            r"freelancer|teacher|doctor|manager|writer|artist|programmer)\b)",
+            r"freelancer|teacher|doctor|manager|writer|artist|programmer|trader)\b)",
             re.IGNORECASE,
         )
 
         preference_pattern = re.compile(
-            r"\b(mujhe|mujhko|mera|meri)\s+\w+\s+(pasand|nahi\s*pasand|prefer|like|love|hate|dislike)\b",
+            r"\b(mujhe|mujhko|mera|meri|mere)\s+.{1,40}?\b(pasand|nahi\s*pasand|prefer|like|love|hate|dislike)\b|"
+            r"\bi\s+(?:always\s+|usually\s+|strictly\s+)?(?:prefer|like|love|hate|dislike|avoid)\b",
+            re.IGNORECASE,
+        )
+
+        style_imperative_pattern = re.compile(
+            r"\b(?:comments?\s+mat|no\s+inline\s+comments?|without\s+comments?|bina\s+comments?|"
+            r"dark\s+mode\s+(?:hi\s+)?rakhna|light\s+mode\s+(?:hi\s+)?rakhna|"
+            r"short\s+(?:reply|replies|answers?)\s+(?:do|dena|rakhna)|"
+            r"use\s+mat\s+kar(?:na|o)?)\b",
             re.IGNORECASE,
         )
 
         has_profile = bool(profile_pattern.search(cleaned))
         has_identity = bool(identity_pattern.search(cleaned))
         has_preference = bool(preference_pattern.search(cleaned))
-        has_explicit_remember = bool(self._EXPLICIT_PERMANENT_PATTERN.search(cleaned))
+        has_style_imp = bool(style_imperative_pattern.search(cleaned))
+        has_explicit_perm = bool(self._EXPLICIT_PERMANENT_PATTERN.search(cleaned))
 
-        if has_profile or has_identity or has_preference:
+        if has_profile or has_identity or has_preference or has_style_imp or has_explicit_perm:
             return True
-
-        if has_explicit_remember:
-            return False
 
         project_verb = re.search(
             r"\b(mai|main|mein)\s+(\S+)\s+(bana|bana\s+raha|bana\s+rahi|develop|building|build)\b",
@@ -588,7 +610,12 @@ class ContextMemory:
                 details.append(f"free:{sto['free_gb']}GB")
             caps = info.get("capabilities")
             if isinstance(caps, dict) and caps:
-                enabled = [k for k in ("termux_api", "storage", "contacts", "sms", "calls", "notifications", "wallpaper", "open_files") if caps.get(k)]
+                enabled = [
+                    k for k in (
+                        "termux_api", "storage", "contacts", "sms",
+                        "calls", "notifications", "wallpaper", "open_files",
+                    ) if caps.get(k)
+                ]
                 if enabled:
                     details.append("caps:" + "/".join(enabled))
                 else:
@@ -744,18 +771,55 @@ class ContextMemory:
             self._net_info_expiry["ip"] = now + 60
         return ip
 
-    def _get_ltm_facts_block(self) -> str:
+    def _build_ltm_context_block(
+        self,
+        current_command: str = "",
+        english_query: str = "",
+        mode: str = "agentic",
+    ) -> tuple:
         try:
             from core.brain.Memory.LifetimeMemory import ltm_engine
-            top_facts = ltm_engine.get_top_relations_for_user(limit=6)
-            if top_facts:
-                lines = ["[LTM_KNOWN_FACTS]"]
-                for fact in top_facts:
-                    lines.append(f"- {fact}")
-                return "\n".join(lines)
+
+            core_limit = 4 if mode == "fast" else 5
+            query_limit = 3 if mode == "fast" else 5
+
+            core_facts = ltm_engine.get_core_identity_facts(limit=core_limit)
+            combined_query = f"{current_command or ''} {english_query or ''}".strip()
+            query_facts = (
+                ltm_engine.get_query_relevant_facts(combined_query, limit=query_limit)
+                if combined_query
+                else []
+            )
+
+            merged = []
+            seen = set()
+            for fact in core_facts:
+                if fact not in seen:
+                    seen.add(fact)
+                    merged.append(fact)
+            for fact in query_facts:
+                if fact not in seen:
+                    seen.add(fact)
+                    merged.append(fact)
+
+            if not merged:
+                return "", 0
+
+            lines = ["[LTM_KNOWN_FACTS]"]
+            for fact in merged:
+                lines.append(f"- {fact}")
+            return "\n".join(lines), len(merged)
         except Exception as e:
-            logger.warning(f"LTM facts block error: {e}")
-        return ""
+            logger.warning(f"LTM facts block error ({mode}): {e}")
+            return "", 0
+
+    def _get_ltm_facts_block(self, current_command: str = "", english_query: str = "", mode: str = "agentic") -> str:
+        block, _ = self._build_ltm_context_block(
+            current_command=current_command,
+            english_query=english_query,
+            mode=mode,
+        )
+        return block
 
     def _get_active_canvas_block(self) -> str:
         try:
@@ -778,7 +842,13 @@ class ContextMemory:
         except Exception:
             return ""
 
-    def get_ephemeral_context(self, mode: str = "agentic", current_command: str = "") -> str:
+    def get_ephemeral_context(
+        self,
+        mode: str = "agentic",
+        current_command: str = "",
+        is_proactive_reveal: bool = False,
+    ) -> str:
+        t_start = time.perf_counter()
         user_name = os.getenv("USER_NAME", "Sir")
         now = datetime.now()
         time_str = now.strftime("%A, %d %B %Y | %I:%M %p")
@@ -790,6 +860,9 @@ class ContextMemory:
                     dict(item) for item in self._pending_proactive_items
                     if not item.get("revealed", False)
                 ]
+                english_query = self.ephemeral.get("current_english_query", "")
+                active_domains = list(self.ephemeral.get("active_domains") or [])
+
             blocks = [
                 f"[IDENTITY] User Name: {user_name}",
                 f"[RUNTIME] Time: {time_str}",
@@ -805,7 +878,38 @@ class ContextMemory:
             canvas_block = self._get_active_canvas_block()
             if canvas_block:
                 blocks.append(canvas_block)
-            return "\n".join(blocks)
+
+            ltm_count = 0
+            beh_count = 0
+            beh_top_sim = 0.0
+
+            if not is_proactive_reveal:
+                ltm_block, ltm_count = self._build_ltm_context_block(
+                    current_command=current_command,
+                    english_query=english_query,
+                    mode="fast",
+                )
+                if ltm_block:
+                    blocks.append(ltm_block)
+
+                try:
+                    from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
+                    beh_block, beh_count, beh_top_sim = behavioral_pattern_engine.format_fast_ephemeral_block(
+                        current_command=current_command,
+                        english_query=english_query,
+                        domains=active_domains,
+                    )
+                    if beh_block:
+                        blocks.append(beh_block)
+                except Exception as e:
+                    logger.error(f"Behavioral ephemeral inject error (fast): {e}")
+
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            logger.info(
+                f"[MEM_TELEMETRY] mode=fast | ltm_injected={ltm_count} | "
+                f"beh_injected={beh_count} (top_sim={beh_top_sim:.2f}) | latency_ms={elapsed_ms:.2f}"
+            )
+            return "\n\n".join(blocks)
 
         with self._lock:
             self._prune_expired_ephemeral()
@@ -816,6 +920,7 @@ class ContextMemory:
             devices_meta = self.ephemeral.get("connected_devices_meta") or {}
             english_query = self.ephemeral.get("current_english_query", "")
             domain = self.ephemeral.get("current_domain", "")
+            active_domains = list(self.ephemeral.get("active_domains") or [])
             waiting_confirm = bool(self.ephemeral.get("waiting_for_confirmation"))
             confirm_mode = self.ephemeral.get("confirmation_mode", "")
             last_teaser = self.ephemeral.get("last_proactive_teaser", "")
@@ -827,20 +932,26 @@ class ContextMemory:
         local_ip = self._get_local_ip()
 
         beh_block = ""
+        beh_count = 0
+        beh_top_sim = 0.0
         try:
-            if domain and domain != "general_none":
-                from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-                beh_block = behavioral_pattern_engine.format_ephemeral_block(
-                    current_command=current_command,
-                    mode=mode,
-                    english_query=english_query,
-                    domain=domain,
-                )
+            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
+            beh_block, beh_count, beh_top_sim = behavioral_pattern_engine.format_ephemeral_block_with_meta(
+                current_command=current_command,
+                mode=mode,
+                english_query=english_query,
+                domain=domain,
+                domains=active_domains,
+            )
         except Exception as e:
             logger.error(f"Behavioral ephemeral inject error ({mode}): {e}")
             beh_block = ""
 
-        ltm_block = self._get_ltm_facts_block()
+        ltm_block, ltm_count = self._build_ltm_context_block(
+            current_command=current_command,
+            english_query=english_query,
+            mode="agentic",
+        )
 
         tz_str = sys_info.get("timezone", "Unknown")
         os_line = f"{sys_info.get('os_name', 'Unknown')} {sys_info.get('os_release', '')}".strip()
@@ -886,10 +997,16 @@ class ContextMemory:
         if canvas_block:
             blocks.append(canvas_block)
         if beh_block:
-            blocks.append(f"[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]\n{beh_block}")
+            blocks.append(beh_block)
         if ltm_block:
             blocks.append(ltm_block)
 
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        logger.info(
+            f"[MEM_TELEMETRY] mode=agentic | domains={active_domains or [domain or 'general_none']} | "
+            f"ltm_injected={ltm_count} | beh_injected={beh_count} (top_sim={beh_top_sim:.2f}) | "
+            f"latency_ms={elapsed_ms:.2f}"
+        )
         return "\n\n".join(blocks)
 
     def get_static_ephemeral_context(self, current_command: str = "") -> str:
@@ -898,24 +1015,29 @@ class ContextMemory:
             self.sync_connected_devices()
             english_query = self.ephemeral.get("current_english_query", "")
             domain = self.ephemeral.get("current_domain", "")
+            active_domains = list(self.ephemeral.get("active_domains") or [])
 
         sys_info = self._gather_system_info()
 
         beh_block = ""
         try:
-            if domain and domain != "general_none":
-                from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-                beh_block = behavioral_pattern_engine.format_ephemeral_block(
-                    current_command=current_command,
-                    mode="agentic",
-                    english_query=english_query,
-                    domain=domain,
-                )
+            from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
+            beh_block = behavioral_pattern_engine.format_ephemeral_block(
+                current_command=current_command,
+                mode="agentic",
+                english_query=english_query,
+                domain=domain,
+                domains=active_domains,
+            )
         except Exception as e:
             logger.error(f"Behavioral ephemeral inject error (static): {e}")
             beh_block = ""
 
-        ltm_block = self._get_ltm_facts_block()
+        ltm_block = self._get_ltm_facts_block(
+            current_command=current_command,
+            english_query=english_query,
+            mode="agentic",
+        )
 
         os_line = f"{sys_info.get('os_name', 'Unknown')} {sys_info.get('os_release', '')}".strip()
         user_name = os.getenv("USER_NAME", "Sir")
@@ -935,7 +1057,7 @@ class ContextMemory:
             f"- Downloads: {sys_info.get('downloads', 'Unknown')}"
         )
         if beh_block:
-            blocks.append(f"[BEHAVIORAL_PATTERNS — VERIFIED USER PREFERENCES]\n{beh_block}")
+            blocks.append(beh_block)
         if ltm_block:
             blocks.append(ltm_block)
 
@@ -949,6 +1071,7 @@ class ContextMemory:
             devices_meta = self.ephemeral.get("connected_devices_meta") or {}
             waiting_confirm = bool(self.ephemeral.get("waiting_for_confirmation"))
             pending_data = self.ephemeral.get("pending_task_data") or {}
+            english_query = self.ephemeral.get("current_english_query", "")
             current_mode = self.current_mode
 
         wifi_ssid = self._get_wifi_ssid()
@@ -967,7 +1090,11 @@ class ContextMemory:
         now = datetime.now()
         time_str = now.strftime("%A, %d %B %Y | %I:%M %p")
 
-        ltm_block = self._get_ltm_facts_block()
+        ltm_block = self._get_ltm_facts_block(
+            current_command=current_command,
+            english_query=english_query,
+            mode="agentic",
+        )
 
         blocks = []
         blocks.append(
@@ -1307,8 +1434,8 @@ class ContextMemory:
                 result = self._extract_hybrid_memory_ai(message, is_force=True)
                 ltm_saved = int(result.get("ltm_saved", 0)) if result else 0
                 beh_saved = int(result.get("behavioral_saved", 0)) if result else 0
-                if ltm_saved > 0 or beh_saved > 0:
-                    logger.info(f"Retry extraction succeeded: '{message[:80]}'")
+                if ltm_saved > 0 or beh_saved > 0 or bool(result and result.get("is_task_only")):
+                    logger.info(f"Retry extraction resolved: '{message[:80]}'")
                     continue
             except Exception as e:
                 logger.error(f"Retry extraction failed: {e}")
@@ -1338,6 +1465,7 @@ class ContextMemory:
             self._queue_for_retry(message, f"thread_error: {str(e)[:150]}")
 
     def _sync_extract_and_verify(self, message, set_ephemeral_flag: bool = True):
+        is_explicit_rem = bool(self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(message or ""))
         edges_before = -1
         patterns_before = -1
 
@@ -1361,14 +1489,14 @@ class ContextMemory:
             result = future.result(timeout=8.0)
         except concurrent.futures.TimeoutError:
             logger.warning(f"Force extraction timeout after 8s: '{message[:80]}'")
-            if set_ephemeral_flag:
+            if set_ephemeral_flag and is_explicit_rem:
                 self.ephemeral["extraction_failed"] = message
             self._queue_for_retry(message, "force_timeout")
             future.add_done_callback(lambda f: self._on_late_extraction(f, message))
             return False
         except Exception as e:
             logger.error(f"Force extraction raised: {e}")
-            if set_ephemeral_flag:
+            if set_ephemeral_flag and is_explicit_rem:
                 self.ephemeral["extraction_failed"] = message
             self._queue_for_retry(message, f"force_raised: {str(e)[:150]}")
             return False
@@ -1423,7 +1551,7 @@ class ContextMemory:
         else:
             logger.warning(f"Force extraction completed empty: '{message[:80]}'")
 
-        if set_ephemeral_flag:
+        if set_ephemeral_flag and is_explicit_rem:
             self.ephemeral["extraction_failed"] = message
         self._queue_for_retry(message, f"force_empty: {reason}")
         return False
@@ -1433,9 +1561,12 @@ class ContextMemory:
             "event": threading.Event(),
             "message": message,
             "failed": False,
+            "explicit_remember": bool(self._EXPLICIT_REMEMBER_ONLY_PATTERN.search(message or "")),
         }
         with self._deferred_extract_lock:
-            self._deferred_extract_state = state
+            self._deferred_extract_states.append(state)
+            if len(self._deferred_extract_states) > 12:
+                self._deferred_extract_states = self._deferred_extract_states[-12:]
 
         def _worker():
             try:
@@ -1457,13 +1588,18 @@ class ContextMemory:
 
     def consume_deferred_extraction_warning(self, timeout: float = 1.5):
         with self._deferred_extract_lock:
-            state = self._deferred_extract_state
-            self._deferred_extract_state = None
+            states = list(self._deferred_extract_states)
+            self._deferred_extract_states.clear()
 
-        if state is not None:
-            completed = state["event"].wait(timeout=max(0.0, float(timeout)))
-            if completed and state["failed"]:
-                return state["message"]
+        if states:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            for st in states:
+                if not st.get("explicit_remember"):
+                    continue
+                rem = max(0.0, deadline - time.monotonic())
+                completed = st["event"].wait(timeout=rem)
+                if completed and st["failed"]:
+                    return st["message"]
             return None
 
         with self._lock:
@@ -1509,6 +1645,7 @@ class ContextMemory:
 
             existing_nodes_str = "None"
             existing_relations_str = "None"
+            existing_patterns_str = "None"
             try:
                 from core.brain.Memory.LifetimeMemory import ltm_engine
                 top_nodes = ltm_engine.get_all_node_names(limit=100)
@@ -1521,7 +1658,14 @@ class ContextMemory:
             except Exception as e:
                 logger.error(f"Failed to fetch LTM nodes or relations: {e}")
 
-            confidence_gate = 0.60 if is_force else 0.68
+            try:
+                from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
+                existing_patterns_str = behavioral_pattern_engine.get_active_patterns_summary(limit=25)
+            except Exception as e:
+                logger.error(f"Failed to fetch Behavioral patterns summary: {e}")
+
+            ltm_confidence_gate = 0.60 if is_force else 0.66
+            is_temp_only = bool(self._TEMPORARY_ONE_OFF_PATTERN.search(message or ""))
 
             prompt = f"""You are the Unified Hybrid Memory Extractor for Jarvis (an AI assistant).
 Analyze the user's latest message using the recent conversation context and classify durable knowledge into TWO STRICTLY SEPARATE memory systems.
@@ -1529,30 +1673,38 @@ Analyze the user's latest message using the recent conversation context and clas
 CRITICAL EXTRACTION RULES:
 - Report your actual confidence between 0.0 and 1.0. Do NOT pre-filter based on confidence; the caller applies its own threshold.
 - Set `is_task_only: true` ONLY when the message is a PURE action command with ZERO durable personal facts, relationships, preferences, or entities. Example: "Chrome kholo", "Screenshot lo", "Volume badha do". If TRUE, all other extraction fields MUST be false/empty.
-- If the message is BOTH a task instruction AND contains a durable fact (name, relationship, entity, project, preference), STILL extract the durable fact. Set `is_current_task_instruction: true` to indicate immediate intent, but ALSO set `has_ltm_facts` / `has_behavioral_patterns` appropriately and extract the content. In this mixed case, `is_task_only` MUST be false.
+- If the message is BOTH a task instruction AND contains a durable fact or preference (name, relationship, entity, project, UI/coding/reply preference), STILL extract it. Set `is_current_task_instruction: true` AND `is_task_only: false`, and extract the facts/patterns.
 - Example 1 (pure task): "Chrome kholo" -> `is_task_only: true`, `has_ltm_facts: false`, `has_behavioral_patterns: false`.
-- Example 2 (mixed): "Mera GhostVault project banao" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_ltm_facts: true` (triplet: [User] --(DEVELOPS)--> [GhostVault]), `has_behavioral_patterns: false`.
-- Example 3 (mixed with preference): "Mere liye ek dashboard banao, mujhe dark mode pasand hai" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_behavioral_patterns: true` (domain: ui_design, topic: ui_theme).
+- Example 2 (mixed fact): "Mera GhostVault project banao" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_ltm_facts: true` ([User] --(DEVELOPS)--> [GhostVault]).
+- Example 3 (mixed preference): "Mere liye ek dashboard banao, mujhe dark mode pasand hai" -> `is_task_only: false`, `is_current_task_instruction: true`, `has_behavioral_patterns: true` (scope: "global", domain: "ui_design", topic: "ui_theme", action: "ADD").
+- Example 4 (style imperative): "Code mein inline comments mat daalna" -> `is_task_only: false`, `has_behavioral_patterns: true` (scope: "global", domain: "coding", topic: "code_comments", action: "ADD", confidence: 0.90).
 - Questions and casual addressing ("bhai", "bro") are NOT facts. Never extract Jarvis as a brother or friend.
-- Only extract durable knowledge that will still be true 6-12 months from now. Skip temporary moods or one-off plans.
+- Skip purely temporary one-off moods or phrasing like "sirf abhi ke liye" / "just this once".
 
 SYSTEM 1: LTM GRAPH TRIPLETS (`ltm_triplets`) - Static entity facts:
 - Always represent the user as the exact string "User" in `source`.
-- Identity (name, age, city, college, profession), Relationships (family, friends), Assets (laptop model, phone, vehicle), Projects.
-- HIGH PRIORITY — CONTACT INFO: Extract EVERY email address as `[User] --(HAS_EMAIL)--> [actual_email]` (is_singular=true). Extract EVERY phone number as `[User] --(HAS_PHONE)--> [actual_number]` (is_singular=true). If multiple emails or phones appear in the same message, emit ONE triplet per value.
-- DEVICES: Laptop/PC/phone model goes as `[User] --(USES_LAPTOP)--> [Model]` or `[User] --(HAS_DEVICE)--> [Model]` (is_singular=true).
-- Set `is_singular: true` for one-value relations (LIVES_IN, AGE, FATHER, MOTHER, WORKS_AT, HAS_PHONE, HAS_EMAIL, COLLEGE, USES_LAPTOP).
-- If the message contains MULTIPLE distinct durable facts (e.g., device AND email AND phone), you MUST emit MULTIPLE triplets — one per fact. NEVER drop facts.
+- Identity (name, age, city, college, degree, profession), Relationships (family, friends), Assets (laptop model, phone, vehicle), Projects, Contacts (emails, phone numbers of user or friends).
+- CONTACT INFO: Extract EVERY email as `[Entity] --(HAS_EMAIL)--> [actual_email]` and EVERY phone number as `[Entity] --(HAS_PHONE)--> [actual_number]`. Emit ONE triplet per value.
+- Set `is_singular: true` ONLY for strictly single-value facts (HAS_NAME, LIVES_IN, HAS_AGE, DOB, FATHER, MOTHER, SPOUSE, WORKS_AT, WORKS_AS, COLLEGE, DEGREE).
+- Set `replace_existing: true` ONLY when the user explicitly says an old phone/email/device/city was replaced or changed (e.g., "mera naya number ab X hai, purana band ho gaya"). Otherwise keep `replace_existing: false` so multiple emails, phones, projects, and devices are preserved.
+- If the message contains MULTIPLE distinct durable facts, emit MULTIPLE triplets. NEVER drop facts.
 
-SYSTEM 2: BEHAVIORAL PATTERNS (`behavioral_patterns`) - Recurring habits and preferences:
-- Time routines, coding/UI preferences, communication tone, workflow habits.
-- Domain must be exactly one of: coding, scheduling, communication, ui_design, lifestyle.
-- Topic must be normalized snake_case (e.g., ui_theme, code_comments, coding_schedule).
-- Set `is_explicit_permanent: true` ONLY if user used words like "hamesha", "roz", "always", "never", "yaad rakhna".
-- Write `meaning` and `trigger_contexts` in PURE ENGLISH.
+SYSTEM 2: BEHAVIORAL PATTERNS (`behavioral_patterns`) - Recurring habits, style rules, and preferences:
+- Coding rules, UI aesthetics, reply length/tone/language, scheduling/time routines, workflow habits.
+- `domain` must be exactly one of: coding, scheduling, communication, ui_design, lifestyle.
+- `scope` must be `"global"` (applies broadly: reply length, tone, language, no code comments, dark/light theme preference) OR `"contextual"` (specific scenarios: coding time slots, workout routines, specific stack/workflow).
+- `topic` must be normalized snake_case (e.g., ui_theme, code_comments, communication_style, response_language, coding_schedule).
+- CONSOLIDATION: Check [EXISTING BEHAVIORAL PATTERNS] below:
+  - Use `"action": "ADD"` and `"target_id": ""` for a brand new preference.
+  - Use `"action": "REINFORCE"` and `"target_id": "<existing_id>"` if the user restates or confirms an existing pattern.
+  - Use `"action": "SUPERSEDE"` and `"target_id": "<existing_id>"` if the user changes or reverses an existing pattern (e.g., switching from dark mode to light mode).
+- Set `is_explicit_permanent: true` if user used permanent words ("hamesha", "roz", "always", "never", "yaad rakhna", "from now on", "mat daalna", "rakhna", "strictly").
+- Write `meaning` and `trigger_contexts` in PURE ENGLISH. Keep `raw_statement` verbatim.
 
 [EXISTING GRAPH RELATIONS]: {existing_relations_str}
 [EXISTING GRAPH NODES]: {existing_nodes_str}
+[EXISTING BEHAVIORAL PATTERNS]:
+{existing_patterns_str}
 [Recent Conversation Context]:
 {recent_history if recent_history else 'No recent history.'}
 [User's Latest Message]: "{message}"
@@ -1569,6 +1721,7 @@ Return STRICT JSON:
       "relation": "UPPERCASE_RELATION",
       "target": "Entity",
       "is_singular": boolean,
+      "replace_existing": boolean,
       "metadata": {{
         "confidence": 0.0,
         "context": "Brief context",
@@ -1583,7 +1736,10 @@ Return STRICT JSON:
   "has_behavioral_patterns": boolean,
   "behavioral_patterns": [
     {{
+      "action": "ADD|REINFORCE|SUPERSEDE",
+      "target_id": "",
       "type": "routine|preference|habit|dislike",
+      "scope": "global|contextual",
       "domain": "coding|scheduling|communication|ui_design|lifestyle",
       "topic": "snake_case_slot",
       "is_explicit_permanent": boolean,
@@ -1607,7 +1763,7 @@ Return STRICT JSON:
                             {"role": "user", "content": prompt},
                         ],
                         "temperature": 0.0,
-                        "max_tokens": 800,
+                        "max_tokens": 900,
                     }
                     if use_json_mode:
                         req_kwargs["response_format"] = {"type": "json_object"}
@@ -1641,6 +1797,7 @@ Return STRICT JSON:
                                 rel = str(t.get("relation", "")).strip().upper()
                                 tgt = str(t.get("target", "")).strip()
                                 is_singular = bool(t.get("is_singular", False))
+                                replace_existing = bool(t.get("replace_existing", False))
                                 metadata = t.get("metadata", {}) or {}
                                 try:
                                     conf = float(metadata.get("confidence", 0.0))
@@ -1648,8 +1805,8 @@ Return STRICT JSON:
                                     conf = 0.0
                                 inverse = t.get("inverse")
 
-                                if conf < confidence_gate:
-                                    logger.debug(f"LTM Triplet rejected (conf={conf:.2f} < {confidence_gate}): [{src}] --({rel})--> [{tgt}]")
+                                if conf < ltm_confidence_gate:
+                                    logger.debug(f"LTM Triplet rejected (conf={conf:.2f} < {ltm_confidence_gate}): [{src}] --({rel})--> [{tgt}]")
                                     continue
 
                                 if not self._is_valid_triplet(src, rel, tgt):
@@ -1664,46 +1821,44 @@ Return STRICT JSON:
                                         valid_inverse = {"relation": inv_rel, "target": inv_tgt}
 
                                 ltm_engine.record_triplet(
-                                    src, rel, tgt,
+                                    src,
+                                    rel,
+                                    tgt,
                                     metadata=metadata,
                                     inverse=valid_inverse,
                                     is_singular=is_singular,
+                                    replace_existing=replace_existing,
                                 )
                                 result["ltm_saved"] += 1
                                 try:
                                     src_disp = ltm_engine._normalize_entity(src) or "<empty>"
                                     tgt_disp = ltm_engine._normalize_entity(tgt) or "<empty>"
                                     rel_disp = ltm_engine._canonicalize_relation(rel) or "<empty>"
-                                    logger.info(f"LTM Saved: [{src_disp}] --({rel_disp})--> [{tgt_disp}] (conf={conf:.2f}) | raw_tgt_len={len(tgt)}")
+                                    logger.info(
+                                        f"LTM Saved: [{src_disp}] --({rel_disp})--> [{tgt_disp}] "
+                                        f"(conf={conf:.2f}, replace={replace_existing})"
+                                    )
                                 except Exception:
                                     logger.info(f"LTM Saved: [{src}] --({rel})--> [{tgt}] (conf={conf:.2f})")
                         except Exception as e:
                             logger.error(f"LTM Engine Save Error: {e}")
 
-                    if data.get("has_behavioral_patterns") is True:
+                    if data.get("has_behavioral_patterns") is True and not is_temp_only:
                         patterns = data.get("behavioral_patterns", []) or []
                         try:
                             from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
                             for p in patterns:
                                 if not isinstance(p, dict):
                                     continue
-                                try:
-                                    p_conf = float(p.get("confidence", 0.0))
-                                except (ValueError, TypeError):
-                                    p_conf = 0.0
-                                if p_conf < confidence_gate:
-                                    continue
-
-                                is_exp_perm = bool(p.get("is_explicit_permanent", False))
-                                if is_task and not is_exp_perm:
-                                    logger.debug(f"Skipping non-permanent behavioral from task: {p.get('meaning', '')[:60]}")
-                                    continue
-
                                 if not p.get("raw_statement"):
                                     p["raw_statement"] = message.strip()
+                                if self._TEMPORARY_ONE_OFF_PATTERN.search(str(p.get("raw_statement", ""))):
+                                    logger.debug(f"Skipping temporary behavioral statement: {p.get('raw_statement', '')[:60]}")
+                                    continue
 
-                                behavioral_pattern_engine._upsert_pattern(p)
-                                result["behavioral_saved"] += 1
+                                up_res = behavioral_pattern_engine._upsert_pattern(p)
+                                if isinstance(up_res, dict) and up_res.get("status") != "rejected":
+                                    result["behavioral_saved"] += 1
                         except Exception as e:
                             logger.error(f"Behavioral Engine Save Error: {e}")
 
@@ -1849,10 +2004,10 @@ Return STRICT JSON:
                         daemon=True,
                     ).start()
 
-            ignore_words = [
+            ignore_words = {
                 "ok", "okay", "yes", "no", "thanks", "thank you", "clear",
                 "done", "nice", "cool", "hmm", "acha",
-            ]
+            }
 
             if role == "USER" and message.lower().strip() not in ignore_words:
                 self._track_session_state(message)
@@ -1863,14 +2018,14 @@ Return STRICT JSON:
                     logger.error(f"Priority classification failed, defaulting to async: {e}")
                     priority = "llm"
 
+                logger.info(f"[MEM_TELEMETRY] extract={priority} | msg='{message[:80]}'")
+
                 if priority == "skip":
                     logger.debug(f"Memory extraction SKIP (hard filter): '{message[:80]}'")
                 elif priority == "force":
                     if defer_force_verify:
-                        logger.info(f"Memory extraction FORCE (parallel + deferred verify): '{message[:80]}'")
                         self._start_deferred_force_extract(message)
                     else:
-                        logger.info(f"Memory extraction FORCE (sync + verify): '{message[:80]}'")
                         self._sync_extract_and_verify(message)
                 else:
                     self._async_extract_hybrid_memory(message)

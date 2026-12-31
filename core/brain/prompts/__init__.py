@@ -138,7 +138,7 @@ def infer_domains_from_command(command: str) -> List[str]:
 
     if re.search(
         r"\b(memory|yaad|recall|vault|notes|arxiv|research|paper|summarize\s+video|scrape|article|benchmark|father|papa|mother|mummy|brother|sister|behen|birthday|dob)\b|"
-        r"\b(?:mera|meri|mere|my)\s+(?:naam|ba?are|father|papa|mother|mummy|brother|bhai|sister|behen|friend|dost|college|school|number|phone|email|birthday|dob|city|address|laptop|project)\b",
+        r"\b(?:mera|meri|mere|my)\s+(?:naam|ba?are|father|papa|mother|mummy|brother|bhai|sister|behen|friend|dost|college|school|degree|course|number|phone|email|birthday|dob|city|address|laptop|project|profile|preferences?|habits?|aadat|patterns?|coding\s+style)\b",
         cmd,
     ):
         detected.append("research_memory")
