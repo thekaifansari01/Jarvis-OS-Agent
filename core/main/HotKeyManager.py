@@ -1,7 +1,10 @@
 import os
 import sys
+import json
 import time
+import uuid
 import base64
+import ctypes
 import subprocess
 import threading
 import platform
@@ -18,6 +21,7 @@ from core.main.CommandHandler import (
 )
 from core.ui.terminalUi import terminal_ui
 from core.utils.ProcessManager import proc_manager
+from core.utils.shutdown import is_shutdown
 
 _is_popup_open = False
 _is_agent_asking = False
@@ -28,6 +32,258 @@ _last_voice_hotkey_ts = 0.0
 _MARKER_B64 = "JARVIS_CMD_B64:::"
 _MARKER_LEGACY = "JARVIS_CMD:::"
 _POPUP_TIMEOUT_SECONDS = 1800
+
+
+def _allow_foreground_for_pid(pid: int) -> None:
+    if platform.system() != "Windows" or not pid:
+        return
+    try:
+        ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+    except Exception:
+        pass
+
+
+def _build_popup_env(question: str = "", placeholder: str = "", prev_hwnd: int = 0) -> dict:
+    child_env = os.environ.copy()
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUTF8"] = "1"
+    child_env["PYTHONUNBUFFERED"] = "1"
+    child_env["JARVIS_DISABLE_FILE_LOG"] = "1"
+    child_env["JARVIS_PLAIN_CONSOLE"] = "1"
+
+    if question:
+        child_env["JARVIS_ASK_QUESTION"] = question
+    else:
+        child_env.pop("JARVIS_ASK_QUESTION", None)
+
+    if placeholder:
+        child_env["JARVIS_ASK_PLACEHOLDER"] = placeholder
+    else:
+        child_env.pop("JARVIS_ASK_PLACEHOLDER", None)
+
+    if prev_hwnd:
+        child_env["JARVIS_PREV_HWND"] = str(int(prev_hwnd))
+    else:
+        child_env.pop("JARVIS_PREV_HWND", None)
+
+    return child_env
+
+
+def _get_popup_script_path() -> str:
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(base_dir, "core", "ui", "InputPopup", "InputPopup.py")
+
+
+class _InputPopupDaemon:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._proc = None
+        self._ready_event = threading.Event()
+        self._pending = {}
+        self._results = {}
+        self._stopped = False
+
+    def _is_alive_locked(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _fail_all_pending(self, value=None):
+        with self._lock:
+            pending_items = list(self._pending.items())
+            self._pending.clear()
+            for req_id, ev in pending_items:
+                self._results[req_id] = value
+                ev.set()
+
+    def _stdout_reader(self, proc):
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                ev_type = msg.get("event")
+                if ev_type == "ready":
+                    self._ready_event.set()
+                elif ev_type == "result":
+                    req_id = str(msg.get("req_id") or "")
+                    encoded = str(msg.get("command_b64") or "")
+                    decoded = ""
+                    if encoded:
+                        try:
+                            decoded = base64.b64decode(encoded).decode("utf-8", errors="replace")
+                        except Exception as exc:
+                            logging.error("Failed to decode base64 command from popup daemon: %s", exc)
+                    with self._lock:
+                        waiter = self._pending.pop(req_id, None)
+                        if waiter is not None:
+                            self._results[req_id] = decoded
+                            waiter.set()
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                    self._ready_event.clear()
+            self._fail_all_pending(None)
+
+    def _stderr_reader(self, proc):
+        try:
+            for raw_line in proc.stderr:
+                line = raw_line.strip()
+                if line:
+                    logging.warning("InputPopup daemon stderr: %s", line[:500])
+        except Exception:
+            pass
+
+    def ensure_started(self, timeout: float = 6.0) -> bool:
+        if is_shutdown():
+            return False
+        script_path = _get_popup_script_path()
+        if not os.path.exists(script_path):
+            return False
+
+        with self._lock:
+            self._stopped = False
+            if self._is_alive_locked() and self._ready_event.is_set():
+                return True
+            if not self._is_alive_locked():
+                self._ready_event.clear()
+                creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
+                try:
+                    proc = proc_manager.spawn(
+                        [sys.executable, script_path, "--daemon"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        env=_build_popup_env(),
+                        creationflags=creation_flags,
+                    )
+                except Exception as exc:
+                    logging.warning("Failed to start warm InputPopup daemon: %s", exc)
+                    return False
+                self._proc = proc
+                threading.Thread(
+                    target=self._stdout_reader,
+                    args=(proc,),
+                    daemon=True,
+                    name="InputPopupStdout",
+                ).start()
+                threading.Thread(
+                    target=self._stderr_reader,
+                    args=(proc,),
+                    daemon=True,
+                    name="InputPopupStderr",
+                ).start()
+
+        return self._ready_event.wait(timeout=max(0.5, float(timeout)))
+
+    def _send_json_locked(self, payload: dict) -> bool:
+        if not self._is_alive_locked() or self._proc.stdin is None:
+            return False
+        try:
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+            return True
+        except Exception:
+            return False
+
+    def request_input(
+        self,
+        question: str = "",
+        placeholder: str = "",
+        timeout_sec: int = _POPUP_TIMEOUT_SECONDS,
+        prev_hwnd: int = 0,
+    ):
+        if not self.ensure_started(timeout=4.5):
+            return None
+
+        req_id = uuid.uuid4().hex[:12]
+        wait_ev = threading.Event()
+        with self._lock:
+            if not self._is_alive_locked():
+                return None
+            self._pending[req_id] = wait_ev
+            self._results.pop(req_id, None)
+            _allow_foreground_for_pid(self._proc.pid)
+            sent = self._send_json_locked({
+                "cmd": "show",
+                "req_id": req_id,
+                "question": question or "",
+                "placeholder": placeholder or "",
+                "prev_hwnd": int(prev_hwnd or 0),
+            })
+            if not sent:
+                self._pending.pop(req_id, None)
+                return None
+
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        while True:
+            if wait_ev.wait(timeout=0.25):
+                with self._lock:
+                    return self._results.pop(req_id, "")
+            if is_shutdown():
+                with self._lock:
+                    self._pending.pop(req_id, None)
+                    self._send_json_locked({"cmd": "cancel", "req_id": req_id})
+                return ""
+            with self._lock:
+                if not self._is_alive_locked():
+                    self._pending.pop(req_id, None)
+                    return None
+            if time.monotonic() >= deadline:
+                logging.error("InputPopup timed out after %s seconds. Cancelling popup.", timeout_sec)
+                with self._lock:
+                    self._pending.pop(req_id, None)
+                    self._send_json_locked({"cmd": "cancel", "req_id": req_id})
+                return ""
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._stopped = True
+            proc = self._proc
+            self._proc = None
+            self._ready_event.clear()
+            if proc is not None and proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+        self._fail_all_pending("")
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.6)
+            except Exception:
+                try:
+                    proc_manager.kill_process_tree(proc.pid)
+                except Exception:
+                    pass
+
+
+_popup_daemon = _InputPopupDaemon()
+
+
+def warmup_input_popup() -> bool:
+    if is_shutdown():
+        return False
+    ok = _popup_daemon.ensure_started(timeout=6.0)
+    if ok:
+        logging.info("Warm InputPopup daemon ready (<30ms hotkey launch).")
+    return ok
+
+
+def shutdown_input_popup() -> None:
+    _popup_daemon.shutdown()
 
 
 def is_popup_active() -> bool:
@@ -59,49 +315,16 @@ def _decode_command_from_stdout(stdout):
     return ""
 
 
-def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_sec: int = _POPUP_TIMEOUT_SECONDS, prev_hwnd: int = 0) -> str:
+def _spawn_and_capture_oneshot(question: str = "", placeholder: str = "", timeout_sec: int = _POPUP_TIMEOUT_SECONDS, prev_hwnd: int = 0) -> str:
     global _active_popup_proc
 
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    popup_script = os.path.join(base_dir, "core", "ui", "InputPopup", "InputPopup.py")
-
+    popup_script = _get_popup_script_path()
     if not os.path.exists(popup_script):
         logging.warning("InputPopup.py not found at %s", popup_script)
         return ""
 
-    try:
-        from core.voice.stt import close_follow_up_window
-        close_follow_up_window(hide_popup=True)
-    except Exception:
-        pass
-    try:
-        hide_stt_popup()
-    except Exception:
-        pass
-
     creation_flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
-
-    child_env = os.environ.copy()
-    child_env["PYTHONIOENCODING"] = "utf-8"
-    child_env["PYTHONUTF8"] = "1"
-    child_env["PYTHONUNBUFFERED"] = "1"
-    child_env["JARVIS_DISABLE_FILE_LOG"] = "1"
-    child_env["JARVIS_PLAIN_CONSOLE"] = "1"
-
-    if question:
-        child_env["JARVIS_ASK_QUESTION"] = question
-    else:
-        child_env.pop("JARVIS_ASK_QUESTION", None)
-
-    if placeholder:
-        child_env["JARVIS_ASK_PLACEHOLDER"] = placeholder
-    else:
-        child_env.pop("JARVIS_ASK_PLACEHOLDER", None)
-
-    if prev_hwnd:
-        child_env["JARVIS_PREV_HWND"] = str(int(prev_hwnd))
-    else:
-        child_env.pop("JARVIS_PREV_HWND", None)
+    child_env = _build_popup_env(question=question, placeholder=placeholder, prev_hwnd=prev_hwnd)
 
     popup_proc = proc_manager.spawn(
         [sys.executable, popup_script],
@@ -140,6 +363,39 @@ def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_
             logging.warning("InputPopup stderr: %s", cleaned_stderr[:2000])
 
     return _decode_command_from_stdout(stdout)
+
+
+def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_sec: int = _POPUP_TIMEOUT_SECONDS, prev_hwnd: int = 0) -> str:
+    popup_script = _get_popup_script_path()
+    if not os.path.exists(popup_script):
+        logging.warning("InputPopup.py not found at %s", popup_script)
+        return ""
+
+    try:
+        from core.voice.stt import close_follow_up_window
+        close_follow_up_window(hide_popup=True)
+    except Exception:
+        pass
+    try:
+        hide_stt_popup()
+    except Exception:
+        pass
+
+    daemon_res = _popup_daemon.request_input(
+        question=question,
+        placeholder=placeholder,
+        timeout_sec=timeout_sec,
+        prev_hwnd=prev_hwnd,
+    )
+    if daemon_res is not None:
+        return daemon_res
+
+    return _spawn_and_capture_oneshot(
+        question=question,
+        placeholder=placeholder,
+        timeout_sec=timeout_sec,
+        prev_hwnd=prev_hwnd,
+    )
 
 
 def ask_user_via_popup(question: str, placeholder: str = "", timeout_sec: int = _POPUP_TIMEOUT_SECONDS) -> str:

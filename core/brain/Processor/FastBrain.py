@@ -2116,10 +2116,17 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 stripped_reply = final_text.strip()
                 claimed_fake_escalation = bool(stripped_reply) and (_FAKE_ESCALATION_RE.search(stripped_reply) is not None)
                 explicit_fake_exec = bool(stripped_reply) and (_EXPLICIT_FAKE_EXECUTION_RE.search(stripped_reply) is not None)
+                is_degenerate = _has_degenerate_output(stripped_reply)
                 looks_like_fake_or_stall = bool(stripped_reply) and (
                     _HALLUCINATED_ACTION_RE.search(stripped_reply) is not None
                     or _STALLING_ACTION_RE.search(stripped_reply) is not None
-                    or _has_degenerate_output(stripped_reply)
+                    or is_degenerate
+                )
+                is_plain_query = (
+                    intent_type == "query"
+                    and (not is_draw_intent)
+                    and (not is_canvas_studio)
+                    and (not has_explicit_gui_action)
                 )
                 is_stalling_after_error = last_tool_failed and looks_like_fake_or_stall
                 is_unexecuted_hallucination = (
@@ -2127,7 +2134,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     and (not succeeded_any_tool)
                     and (
                         explicit_fake_exec
-                        or (is_action_likely and looks_like_fake_or_stall)
+                        or is_degenerate
+                        or (is_action_likely and (not is_plain_query) and looks_like_fake_or_stall)
                     )
                 )
 
@@ -2152,7 +2160,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     recovery_retries += 1
                     force_tool_next = True
                     ordered_cur = _get_ordered_providers()
-                    should_cooldown = (not use_vision_pool) and (len(ordered_cur) > 1) and ((not last_tool_failed) or recovery_retries >= 2)
+                    should_cooldown = (
+                        (not use_vision_pool)
+                        and (len(ordered_cur) > 1)
+                        and (recovery_retries >= 2)
+                        and (explicit_fake_exec or is_degenerate or last_tool_failed)
+                    )
                     if should_cooldown:
                         _mark_provider_cooldown(ordered_cur[0][1], ordered_cur[0][2], _PROVIDER_COOLDOWN_SECONDS)
                         logger.warning(

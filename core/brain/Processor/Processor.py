@@ -6,6 +6,7 @@ import tempfile
 import threading
 from typing import Any, Dict, List, Optional
 import requests
+from requests.adapters import HTTPAdapter
 from dotenv import load_dotenv
 
 from core.logger.logger import logger
@@ -104,13 +105,30 @@ class GenericSemanticRouter:
         self.api_key = ROUTER_API_KEY
         self.base_url = ROUTER_ENDPOINT
         self.model = ROUTER_MODEL
+        self._tier1_lock = threading.Lock()
+        self._tier1_cooldown_until = 0.0
+
         self.session = requests.Session()
+        adapter1 = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+        self.session.mount("https://", adapter1)
+        self.session.mount("http://", adapter1)
         if self.api_key:
             self.session.headers.update({
                 "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
             })
-        self.timeout = 5.0
+
+        self.fallback_session = requests.Session()
+        adapter2 = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+        self.fallback_session.mount("https://", adapter2)
+        self.fallback_session.mount("http://", adapter2)
+        if FAST_BRAIN_API_KEY:
+            self.fallback_session.headers.update({
+                "Authorization": f"Bearer {FAST_BRAIN_API_KEY}",
+                "Content-Type": "application/json",
+            })
+
+        self.timeout = (2.0, 3.5)
 
     @staticmethod
     def _safe_parse_json(raw_text: str) -> Optional[dict]:
@@ -303,75 +321,85 @@ class GenericSemanticRouter:
                 )
             return resp
 
-        try:
-            start_ts = time.perf_counter()
-            response = _post_router_call(self.session, self.base_url, self.model)
-            latency_ms = (time.perf_counter() - start_ts) * 1000
+        with self._tier1_lock:
+            tier1_cooling = time.monotonic() < self._tier1_cooldown_until
 
-            if response.status_code == 200:
-                message_obj = response.json()["choices"][0]["message"]
-                raw_json = message_obj.get("content") or ""
-                if not raw_json.strip():
-                    raw_json = message_obj.get("reasoning_content") or ""
-                data = self._safe_parse_json(raw_json)
-                if not data:
-                    logger.warning(f"Router Tier1 JSON unparseable | raw_preview='{str(raw_json)[:150]}'")
-                    raise ValueError("Tier1 router JSON parse failed")
-                parsed = self._parse_router_payload(data, command)
-                parsed["latency_ms"] = latency_ms
-                parsed["source"] = "tier1"
-                logger.info(
-                    f"[ROUTER_TELEMETRY] source=tier1 | latency_ms={latency_ms:.1f} | "
-                    f"route={parsed['route']} | intent={parsed['intent_type']} | domains={parsed['domains']} | "
-                    f"behavioral={parsed['domain']} | eng='{parsed['english_query'][:60]}' | "
-                    f"cmd='{command[:80]}'"
-                )
-                return parsed
-            else:
-                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:100]}")
-
-        except Exception as e:
-            logger.warning(f"Router API failed ({e}). Attempting Fast Brain (Tier 2) fallback...")
+        if not tier1_cooling:
             try:
-                from core.brain.Processor.FastBrain import is_provider_in_cooldown, mark_provider_cooldown
-                if FAST_BRAIN_API_KEY and is_provider_in_cooldown(FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL):
-                    logger.info("Skipping Tier 2 Router (Fast Brain provider in cooldown) -> Local Regex Fallback.")
-                elif FAST_BRAIN_API_KEY:
-                    fallback_session = requests.Session()
-                    fallback_session.headers.update({
-                        "Authorization": f"Bearer {FAST_BRAIN_API_KEY}",
-                        "Content-Type": "application/json"
-                    })
+                start_ts = time.perf_counter()
+                response = _post_router_call(self.session, self.base_url, self.model)
+                latency_ms = (time.perf_counter() - start_ts) * 1000
 
-                    start_ts_fb = time.perf_counter()
-                    response_fb = _post_router_call(fallback_session, FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL)
-                    latency_ms_fb = (time.perf_counter() - start_ts_fb) * 1000
+                if response.status_code == 200:
+                    message_obj = response.json()["choices"][0]["message"]
+                    raw_json = message_obj.get("content") or ""
+                    if not raw_json.strip():
+                        raw_json = message_obj.get("reasoning_content") or ""
+                    data = self._safe_parse_json(raw_json)
+                    if not data:
+                        logger.warning(f"Router Tier1 JSON unparseable | raw_preview='{str(raw_json)[:150]}'")
+                        raise ValueError("Tier1 router JSON parse failed")
+                    parsed = self._parse_router_payload(data, command)
+                    parsed["latency_ms"] = latency_ms
+                    parsed["source"] = "tier1"
+                    logger.info(
+                        f"[ROUTER_TELEMETRY] source=tier1 | latency_ms={latency_ms:.1f} | "
+                        f"route={parsed['route']} | intent={parsed['intent_type']} | domains={parsed['domains']} | "
+                        f"behavioral={parsed['domain']} | eng='{parsed['english_query'][:60]}' | "
+                        f"cmd='{command[:80]}'"
+                    )
+                    return parsed
+                else:
+                    if response.status_code in (401, 402, 403):
+                        with self._tier1_lock:
+                            self._tier1_cooldown_until = time.monotonic() + 300.0
+                    elif response.status_code in (429, 500, 502, 503, 504):
+                        with self._tier1_lock:
+                            self._tier1_cooldown_until = time.monotonic() + 45.0
+                    raise RuntimeError(f"HTTP {response.status_code}: {response.text[:100]}")
+
+            except Exception as e:
+                if isinstance(e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+                    with self._tier1_lock:
+                        self._tier1_cooldown_until = max(self._tier1_cooldown_until, time.monotonic() + 45.0)
+                logger.warning(f"Router API failed ({e}). Attempting Fast Brain (Tier 2) fallback...")
+        else:
+            logger.info("Skipping Tier 1 Router (cooldown active) -> Fast Brain (Tier 2) fallback.")
+
+        try:
+            from core.brain.Processor.FastBrain import is_provider_in_cooldown, mark_provider_cooldown
+            if FAST_BRAIN_API_KEY and is_provider_in_cooldown(FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL):
+                logger.info("Skipping Tier 2 Router (Fast Brain provider in cooldown) -> Local Regex Fallback.")
+            elif FAST_BRAIN_API_KEY:
+                start_ts_fb = time.perf_counter()
+                response_fb = _post_router_call(self.fallback_session, FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL)
+                latency_ms_fb = (time.perf_counter() - start_ts_fb) * 1000
 
                     if response_fb.status_code == 200:
-                        message_obj_fb = response_fb.json()["choices"][0]["message"]
-                        raw_json_fb = message_obj_fb.get("content") or ""
-                        if not raw_json_fb.strip():
-                            raw_json_fb = message_obj_fb.get("reasoning_content") or ""
-                        data_fb = self._safe_parse_json(raw_json_fb)
-                        if not data_fb:
-                            logger.warning(f"Router Tier2 JSON unparseable | raw_preview='{str(raw_json_fb)[:150]}'")
-                            raise ValueError("Tier2 router JSON parse failed")
-                        parsed_fb = self._parse_router_payload(data_fb, command)
-                        parsed_fb["latency_ms"] = latency_ms_fb
-                        parsed_fb["source"] = "tier2"
-                        logger.info(
-                            f"[ROUTER_TELEMETRY] source=tier2 | latency_ms={latency_ms_fb:.1f} | "
-                            f"route={parsed_fb['route']} | intent={parsed_fb['intent_type']} | domains={parsed_fb['domains']} | "
-                            f"behavioral={parsed_fb['domain']} | eng='{parsed_fb['english_query'][:60]}' | "
-                            f"cmd='{command[:80]}'"
-                        )
-                        return parsed_fb
-                    else:
-                        if response_fb.status_code == 402 or "daily token limit" in (response_fb.text or "").lower():
-                            mark_provider_cooldown(FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL, 600.0)
-                        logger.warning(f"Tier 2 Router API non-200 status ({response_fb.status_code}): {response_fb.text[:100]}")
-            except Exception as e2:
-                logger.warning(f"Tier 2 Router API failed ({e2}). Switching to Local Regex Fallback (Tier 3).")
+                    message_obj_fb = response_fb.json()["choices"][0]["message"]
+                    raw_json_fb = message_obj_fb.get("content") or ""
+                    if not raw_json_fb.strip():
+                        raw_json_fb = message_obj_fb.get("reasoning_content") or ""
+                    data_fb = self._safe_parse_json(raw_json_fb)
+                    if not data_fb:
+                        logger.warning(f"Router Tier2 JSON unparseable | raw_preview='{str(raw_json_fb)[:150]}'")
+                        raise ValueError("Tier2 router JSON parse failed")
+                    parsed_fb = self._parse_router_payload(data_fb, command)
+                    parsed_fb["latency_ms"] = latency_ms_fb
+                    parsed_fb["source"] = "tier2"
+                    logger.info(
+                        f"[ROUTER_TELEMETRY] source=tier2 | latency_ms={latency_ms_fb:.1f} | "
+                        f"route={parsed_fb['route']} | intent={parsed_fb['intent_type']} | domains={parsed_fb['domains']} | "
+                        f"behavioral={parsed_fb['domain']} | eng='{parsed_fb['english_query'][:60]}' | "
+                        f"cmd='{command[:80]}'"
+                    )
+                    return parsed_fb
+                else:
+                    if response_fb.status_code == 402 or "daily token limit" in (response_fb.text or "").lower():
+                        mark_provider_cooldown(FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL, 600.0)
+                    logger.warning(f"Tier 2 Router API non-200 status ({response_fb.status_code}): {response_fb.text[:100]}")
+        except Exception as e2:
+            logger.warning(f"Tier 2 Router API failed ({e2}). Switching to Local Regex Fallback (Tier 3).")
 
         return None
 

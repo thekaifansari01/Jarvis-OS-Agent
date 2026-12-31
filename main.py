@@ -86,6 +86,11 @@ _instance_mutex_handle = None
 _wake_event_handle = None
 _wake_listener_thread = None
 _start_in_tray = False
+_power_thread = None
+_power_thread_id = 0
+_power_wndproc_ref = None
+_power_lock = threading.Lock()
+_last_resume_ts = 0.0
 
 SW_HIDE = 0
 SW_SHOWNORMAL = 1
@@ -125,6 +130,10 @@ EVENT_MODIFY_STATE = 0x0002
 INFINITE = 0xFFFFFFFF
 WAIT_OBJECT_0 = 0
 ASFW_ANY = 0xFFFFFFFF
+WM_POWERBROADCAST = 0x0218
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+HWND_MESSAGE = wintypes.HWND(-3)
 
 LRESULT = ctypes.c_ssize_t
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -138,6 +147,26 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
         ("flags", wintypes.DWORD),
         ("time", wintypes.DWORD),
         ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HANDLE),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HANDLE),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HANDLE),
     ]
 
 
@@ -179,6 +208,8 @@ if platform.system() == "Windows":
     _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
     _user32.IsWindow.argtypes = [wintypes.HWND]
     _user32.IsWindow.restype = wintypes.BOOL
@@ -262,6 +293,29 @@ if platform.system() == "Windows":
     _user32.GetSystemMetrics.restype = ctypes.c_int
     _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
     _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+    _user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    _user32.RegisterClassExW.restype = wintypes.ATOM
+    _user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    _user32.UnregisterClassW.restype = wintypes.BOOL
+    _user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    _user32.CreateWindowExW.restype = wintypes.HWND
+    _user32.DestroyWindow.argtypes = [wintypes.HWND]
+    _user32.DestroyWindow.restype = wintypes.BOOL
+    _user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.DefWindowProcW.restype = LRESULT
 
     try:
         _set_thread_dpi_ctx = _user32.SetThreadDpiAwarenessContext
@@ -1103,6 +1157,146 @@ def _stop_close_button_hook():
     _close_hook_thread = None
 
 
+def _handle_system_resume():
+    global _last_resume_ts
+    now = time.monotonic()
+    with _power_lock:
+        if (now - _last_resume_ts) < 10.0:
+            return
+        _last_resume_ts = now
+
+    def _recovery_worker():
+        for _ in range(12):
+            if not _is_running or _shutdown_started:
+                return
+            time.sleep(0.25)
+        logger.info("System resume from sleep detected — refreshing audio & background services...")
+        try:
+            from core.voice import stt
+            if hasattr(stt, "recover_after_sleep"):
+                stt.recover_after_sleep()
+        except Exception as exc:
+            logger.warning(f"STT sleep recovery error: {exc}")
+        try:
+            from core.voice import tts
+            if hasattr(tts, "reinit_audio_output"):
+                tts.reinit_audio_output()
+        except Exception as exc:
+            logger.warning(f"TTS sleep recovery error: {exc}")
+        try:
+            from core.main.BackgroundServices import recover_after_sleep
+            recover_after_sleep()
+        except Exception as exc:
+            logger.warning(f"Background services sleep recovery error: {exc}")
+        terminal_ui.show_notice("Power", "System resumed — audio & services refreshed", level="info")
+
+    threading.Thread(target=_recovery_worker, daemon=True, name="JarvisSleepRecovery").start()
+
+
+def _power_event_worker():
+    global _power_thread_id, _power_wndproc_ref
+    if not _user32 or not _kernel32:
+        return
+
+    hinst = _kernel32.GetModuleHandleW(None)
+    cls_name = f"JarvisPowerMonitor_{os.getpid()}"
+
+    def _wnd_proc(hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_POWERBROADCAST and wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+                if _is_running and not _shutdown_started:
+                    _handle_system_resume()
+                return 1
+        except Exception:
+            pass
+        return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    wndproc_ref = WNDPROC(_wnd_proc)
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.lpfnWndProc = wndproc_ref
+    wc.hInstance = hinst
+    wc.lpszClassName = cls_name
+
+    atom = _user32.RegisterClassExW(ctypes.byref(wc))
+    if not atom:
+        return
+
+    hwnd = _user32.CreateWindowExW(
+        0,
+        cls_name,
+        "JarvisPowerMonitor",
+        0,
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE,
+        None,
+        hinst,
+        None,
+    )
+    if not hwnd:
+        try:
+            _user32.UnregisterClassW(cls_name, hinst)
+        except Exception:
+            pass
+        return
+
+    tid = _kernel32.GetCurrentThreadId()
+    with _power_lock:
+        _power_thread_id = tid
+        _power_wndproc_ref = wndproc_ref
+
+    msg = wintypes.MSG()
+    try:
+        while _is_running and not _shutdown_started:
+            ret = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+    except Exception:
+        pass
+    finally:
+        with _power_lock:
+            _power_thread_id = 0
+            _power_wndproc_ref = None
+        try:
+            _user32.DestroyWindow(hwnd)
+        except Exception:
+            pass
+        try:
+            _user32.UnregisterClassW(cls_name, hinst)
+        except Exception:
+            pass
+
+
+def _start_power_event_listener():
+    global _power_thread
+    if platform.system() != "Windows" or not _user32:
+        return
+    with _power_lock:
+        if _power_thread and _power_thread.is_alive():
+            return
+        _power_thread = threading.Thread(target=_power_event_worker, daemon=True, name="JarvisPowerMonitor")
+        _power_thread.start()
+
+
+def _stop_power_event_listener():
+    global _power_thread
+    if platform.system() != "Windows" or not _user32:
+        return
+    with _power_lock:
+        tid = _power_thread_id
+    if tid:
+        try:
+            _user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+    _power_thread = None
+
+
 def render_banner(state="ONLINE", clear=True):
     terminal_ui.render_header(state=state, clear=clear)
 
@@ -1117,6 +1311,7 @@ def shutdown_jarvis(reason="Shutdown signal received", exit_code=0):
         _tray_ready = False
 
     _stop_close_button_hook()
+    _stop_power_event_listener()
     _cleanup_instance_sync_handles()
     if not _hidden_to_tray or _is_shared_terminal_session():
         restore_console()
@@ -1209,6 +1404,12 @@ def shutdown_jarvis(reason="Shutdown signal received", exit_code=0):
         stop_watchdog()
     except Exception as e:
         logger.error(f"Error stopping watchdog: {e}")
+
+    try:
+        from core.main.HotKeyManager import shutdown_input_popup
+        shutdown_input_popup()
+    except Exception as e:
+        logger.error(f"Error stopping InputPopup daemon: {e}")
 
     try:
         from core.main.BackgroundServices import stop_all_services
@@ -1484,7 +1685,7 @@ def run_jarvis():
             enqueue_fast_chain,
             clear_fast_chain_queue,
         )
-        from core.main.HotKeyManager import setup_hotkeys, is_popup_active
+        from core.main.HotKeyManager import setup_hotkeys, is_popup_active, warmup_input_popup
         from core.main.ServiceWatchdog import start_watchdog
         from core.main.TelegramRemoteBot import set_telegram_remote_context
     except ImportError as e:
@@ -1507,6 +1708,8 @@ def run_jarvis():
     except Exception as e:
         logger.error(f"Error resetting agent status: {e}")
 
+    _start_power_event_listener()
+    threading.Thread(target=warmup_input_popup, daemon=True, name="InputPopupWarmup").start()
     start_agent_panel()
     start_stt_popup()
     start_baileys_server()

@@ -553,6 +553,7 @@ class UnifiedVoiceAssistant:
         self._follow_up_popup_visible = False
         self._tts_echo_guard_until = 0.0
         self._manual_wake_event = threading.Event()
+        self._sleep_recovery_event = threading.Event()
 
         self._vosk_silence_frames = 15
         self._vosk_speech_frames = 0
@@ -672,6 +673,8 @@ class UnifiedVoiceAssistant:
             if self.silero_vad.available:
                 self.silero_vad.reset()
             self._preroll_frames.clear()
+            if self.use_azure_wake:
+                self.azure_needs_restart.set()
             logger.info("Microphone stream recovered successfully.")
             return True
         except Exception as e:
@@ -1056,6 +1059,12 @@ class UnifiedVoiceAssistant:
             play_ui_sfx("wake")
         except Exception:
             pass
+
+    def recover_after_sleep(self) -> bool:
+        if not self.mic_available or not self.running:
+            return False
+        self._sleep_recovery_event.set()
+        return True
 
     def trigger_manual_wake(self) -> bool:
         if not self.mic_available or not self.running:
@@ -1499,6 +1508,17 @@ class UnifiedVoiceAssistant:
             self._start_azure_listening()
 
         while self.running:
+            if self._sleep_recovery_event.is_set():
+                self._sleep_recovery_event.clear()
+                self._recover_audio_stream()
+                if self.use_azure_wake:
+                    self._stop_azure_listening(async_stop=False)
+                    with self._state_lock:
+                        can_start_azure = self.running and (not self.is_awake) and (not self._follow_up_active)
+                    if can_start_azure:
+                        self._start_azure_listening()
+                continue
+
             try:
                 if self.stream is None:
                     if not self._recover_audio_stream():
@@ -1568,7 +1588,11 @@ class UnifiedVoiceAssistant:
                         continue
 
                     if tts_speaking:
-                        self._tts_echo_guard_until = time.monotonic() + STT_POST_TTS_GUARD_S
+                        now_tts = time.monotonic()
+                        self._tts_echo_guard_until = now_tts + STT_POST_TTS_GUARD_S
+                        with self._state_lock:
+                            if self._follow_up_active and self._follow_up_deadline < now_tts + 6.5:
+                                self._follow_up_deadline = now_tts + 6.5
                         if self._follow_up_popup_visible:
                             self._follow_up_popup_visible = False
                             self._set_status("idle", "")
@@ -1778,10 +1802,18 @@ class UnifiedVoiceAssistant:
                         has_transcript=has_meaningful_text,
                     )
 
-                    if wake_source == "follow_up" and vad_state["voiced_frames"] < 8 and self._is_tts_speaking():
-                        logger.info("🔇 TTS started during brief follow-up noise. Aborting.")
-                        self._handoff_active_session(abort_only=True)
-                    elif (now_mono - wake_mono) > STT_MAX_DURATION_S:
+                    if wake_source == "follow_up" and self._is_tts_speaking():
+                        if vad_state["voiced_frames"] < 8:
+                            logger.info("🔇 TTS started during brief follow-up noise. Aborting.")
+                            self._handoff_active_session(abort_only=True)
+                            continue
+                        try:
+                            from core.voice import tts
+                            tts.stop_speaking()
+                        except Exception:
+                            pass
+
+                    if (now_mono - wake_mono) > STT_MAX_DURATION_S:
                         logger.info("⏱️ Max command duration reached. Finalizing Deepgram stream.")
                         self._handoff_active_session(
                             abort_only=False,
@@ -1913,6 +1945,9 @@ except Exception as e:
         def is_capturing_speech(self):
             return False
 
+        def recover_after_sleep(self):
+            return False
+
     engine = _DummyEngine()
 
 
@@ -1952,6 +1987,14 @@ def is_capturing_speech() -> bool:
     if not getattr(engine, "mic_available", False):
         return False
     return bool(engine.is_capturing_speech())
+
+
+def recover_after_sleep() -> bool:
+    if not getattr(engine, "mic_available", False):
+        return False
+    if hasattr(engine, "recover_after_sleep"):
+        return bool(engine.recover_after_sleep())
+    return False
 
 
 if __name__ == "__main__":

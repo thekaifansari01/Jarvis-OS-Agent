@@ -513,6 +513,7 @@ LIVE LOG VIEWER (Works While Jarvis Is Running):
 
 UPDATE & SYSTEM MAINTENANCE:
     jarvis startup --on | --off | --status               Manage silent tray auto-start on Windows login
+    jarvis doctor                                        Run local system, API, audio & port diagnostics
     jarvis update                                        Check and apply updates
     jarvis update --check                                Check for updates without installing
     jarvis update --channel <stable|edge|pinned>         Switch release channel
@@ -1228,6 +1229,234 @@ def _handle_startup_command(non_dev_args: list[str]) -> None:
     logger.warning("Usage: jarvis startup --on | jarvis startup --off | jarvis startup --status")
 
 
+def _handle_doctor_command() -> None:
+    import socket
+    import struct
+    from rich.table import Table
+    from rich.text import Text
+    from core.logger.logger import console as rich_console
+
+    rows = []
+    counts = {"OK": 0, "WARN": 0, "FAIL": 0}
+
+    def _add(section: str, check: str, status: str, detail: str) -> None:
+        st = status.upper()
+        counts[st] = counts.get(st, 0) + 1
+        rows.append((section, check, st, detail))
+
+    def _is_placeholder(val: str) -> bool:
+        v = str(val or "").strip().lower()
+        return not v or v in ("your_key_here", "your_key") or (v.startswith("your_") and v.endswith("_here"))
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_bits = struct.calcsize("P") * 8
+    in_venv = (sys.prefix != sys.base_prefix) or ("VIRTUAL_ENV" in os.environ)
+    if sys.version_info[:2] == (3, 11) and py_bits == 64:
+        _add("Runtime", "Python", "OK", f"{py_ver} ({py_bits}-bit, venv={'yes' if in_venv else 'no'})")
+    else:
+        _add("Runtime", "Python", "WARN", f"{py_ver} ({py_bits}-bit; recommended 3.11 64-bit)")
+
+    running_now = is_jarvis_running()
+    lock_pid = ""
+    if running_now and os.path.exists(LOCK_FILE):
+        try:
+            with open(LOCK_FILE, "r", encoding="utf-8") as lf:
+                lock_pid = lf.read().strip().splitlines()[0].strip()
+        except Exception:
+            lock_pid = ""
+    _add("Runtime", "Instance", "OK", f"RUNNING (PID {lock_pid})" if running_now else "STOPPED")
+
+    native_exe = os.path.join(PROJECT_ROOT, "Data", "bin", "jarvis.exe")
+    launcher_cs = os.path.join(PROJECT_ROOT, "launcher", "JarvisLauncher.cs")
+    ico_file = os.path.join(PROJECT_ROOT, "Data", "icons", "jarvis.ico")
+    if os.path.exists(native_exe):
+        stale = False
+        exe_m = os.path.getmtime(native_exe)
+        for dep in (launcher_cs, ico_file):
+            if os.path.exists(dep) and os.path.getmtime(dep) > exe_m:
+                stale = True
+                break
+        _add(
+            "Runtime",
+            "Launcher",
+            "WARN" if stale else "OK",
+            "Data\\bin\\jarvis.exe outdated (run SetupRegistry.py)" if stale else "Data\\bin\\jarvis.exe up to date",
+        )
+    else:
+        _add("Runtime", "Launcher", "WARN", "Data\\bin\\jarvis.exe missing (run SetupRegistry.py)")
+
+    if platform.system() == "Windows":
+        import winreg
+        lnk_path = os.path.join(
+            os.environ.get("APPDATA", ""),
+            "Microsoft",
+            "Windows",
+            "Start Menu",
+            "Programs",
+            "Jarvis.lnk",
+        )
+        _add("Runtime", "Start Menu", "OK" if os.path.exists(lnk_path) else "WARN", "Jarvis.lnk present" if os.path.exists(lnk_path) else "Jarvis.lnk missing")
+
+        auto_val = ""
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as k:
+                auto_val, _ = winreg.QueryValueEx(k, "Jarvis")
+        except Exception:
+            auto_val = ""
+        _add("Runtime", "Auto-Start", "OK", "ENABLED (--tray)" if auto_val else "DISABLED (opt-in)")
+
+    env_path = os.path.join(PROJECT_ROOT, ".env")
+    if os.path.exists(env_path):
+        _add("Config", ".env File", "OK", env_path)
+    else:
+        _add("Config", ".env File", "FAIL", ".env file missing in project root")
+
+    try:
+        import core.brain.config as cfg
+        required_keys = [
+            ("FAST_BRAIN_API_KEY", cfg.FAST_BRAIN_API_KEY),
+            ("ROUTER_API_KEY", cfg.ROUTER_API_KEY),
+            ("PRIMARY_API_KEY", cfg.PRIMARY_API_KEY),
+            ("FALLBACK_API_KEY", cfg.FALLBACK_API_KEY),
+            ("LTM_EXTRACTION_API_KEY", cfg.LTM_EXTRACTION_API_KEY),
+            ("PROACTIVE_API_KEY", cfg.PROACTIVE_API_KEY),
+        ]
+        missing_req = [k for k, v in required_keys if _is_placeholder(v)]
+        if missing_req:
+            _add("Config", "Core API Keys", "FAIL", f"Missing/placeholder: {', '.join(missing_req)}")
+        else:
+            _add("Config", "Core API Keys", "OK", f"All {len(required_keys)} core keys configured")
+
+        mismatches = []
+        pairs = [
+            ("FAST_BRAIN", cfg.FAST_BRAIN_API_KEY, cfg.FAST_BRAIN_ENDPOINT),
+            ("ROUTER", cfg.ROUTER_API_KEY, cfg.ROUTER_ENDPOINT),
+            ("PRIMARY", cfg.PRIMARY_API_KEY, cfg.PRIMARY_BASE_URL),
+            ("FALLBACK", cfg.FALLBACK_API_KEY, cfg.FALLBACK_BASE_URL),
+        ]
+        for label, key_v, url_v in pairs:
+            if str(key_v or "").startswith("gsk_") and "openai.com" in str(url_v or "").lower():
+                mismatches.append(label)
+        if mismatches:
+            _add("Config", "Endpoint Match", "WARN", f"Groq key paired with OpenAI URL: {', '.join(mismatches)}")
+        else:
+            _add("Config", "Endpoint Match", "OK", f"Fast={cfg.FAST_BRAIN_MODEL} | Primary={cfg.PRIMARY_MODEL}")
+
+        opt_items = [
+            ("Deepgram", not _is_placeholder(cfg.DEEPGRAM_API_KEY)),
+            ("Tavily", not _is_placeholder(cfg.TAVILY_API_KEY)),
+            ("Gemini", not _is_placeholder(cfg.GEMINI_API_KEY)),
+            ("CustomTTS", not _is_placeholder(os.getenv("TTS_API_KEY", ""))),
+            ("ImageGen", not _is_placeholder(cfg.IMAGE_GEN_API_KEY)),
+        ]
+        opt_summary = ", ".join(f"{name}:{'on' if ok else 'off'}" for name, ok in opt_items)
+        _add("Config", "Optional Keys", "OK", opt_summary)
+    except Exception as exc:
+        _add("Config", "Config Load", "FAIL", str(exc)[:120])
+
+    try:
+        import pyaudio
+        pa = pyaudio.PyAudio()
+        try:
+            try:
+                in_dev = pa.get_default_input_device_info()
+                _add("Audio", "Microphone", "OK", str(in_dev.get("name", "Default Input"))[:55])
+            except Exception:
+                _add("Audio", "Microphone", "WARN", "No default input device (text-only mode)")
+            try:
+                out_dev = pa.get_default_output_device_info()
+                _add("Audio", "Speaker", "OK", str(out_dev.get("name", "Default Output"))[:55])
+            except Exception:
+                _add("Audio", "Speaker", "WARN", "No default output device")
+        finally:
+            pa.terminate()
+    except Exception as exc:
+        _add("Audio", "PyAudio", "WARN", f"Probe unavailable: {str(exc)[:80]}")
+
+    azure_tbl = os.path.join(PROJECT_ROOT, "Data", "model", "azure", "jarvis.table")
+    vosk_dir = os.path.join(PROJECT_ROOT, "Data", "model", "vosk-model-small")
+    silero_onnx = os.path.join(PROJECT_ROOT, "Data", "model", "vad", "silero_vad.onnx")
+    wake_lbl = "Azure (jarvis.table)" if os.path.exists(azure_tbl) else ("Vosk fallback" if os.path.isdir(vosk_dir) else "Missing (auto-downloads Vosk)")
+    vad_lbl = "Silero ONNX" if os.path.exists(silero_onnx) else "WebRTC fallback (auto-downloads Silero)"
+    _add("Audio", "Voice Models", "OK" if (os.path.exists(azure_tbl) or os.path.isdir(vosk_dir)) else "WARN", f"Wake={wake_lbl} | VAD={vad_lbl}")
+
+    port_specs = [
+        (8000, "Unified Portal"),
+        (8090, "Mobile Bridge"),
+        (5556, "AgentPanel ZMQ"),
+        (5557, "Confirm ZMQ"),
+    ]
+    for port_num, port_label in port_specs:
+        is_open = False
+        try:
+            with socket.create_connection(("127.0.0.1", port_num), timeout=0.15):
+                is_open = True
+        except Exception:
+            is_open = False
+        if running_now:
+            _add("Ports", f":{port_num} {port_label}", "OK" if is_open else "WARN", "Listening" if is_open else "Not listening yet")
+        else:
+            _add("Ports", f":{port_num} {port_label}", "WARN" if is_open else "OK", "Port busy (another app using it)" if is_open else "Free")
+
+    node_bin = shutil.which("node")
+    baileys_nm = os.path.join(PROJECT_ROOT, "tools", "Messanger", "whatsapp", "BaileysServer", "node_modules")
+    if node_bin and os.path.isdir(baileys_nm):
+        _add("Integrations", "Node / Baileys", "OK", "Node.js + Baileys packages ready")
+    elif node_bin:
+        _add("Integrations", "Node / Baileys", "WARN", "Node.js found, Baileys node_modules missing")
+    else:
+        _add("Integrations", "Node / Baileys", "WARN", "Node.js not found in PATH")
+
+    mcp_file = os.path.join(PROJECT_ROOT, "Data", "mcp_servers.json")
+    if os.path.exists(mcp_file):
+        try:
+            with open(mcp_file, "r", encoding="utf-8") as mf:
+                mcp_data = json.load(mf)
+            servers = mcp_data.get("mcpServers", {}) if isinstance(mcp_data, dict) else {}
+            enabled_cnt = sum(1 for v in servers.values() if isinstance(v, dict) and not (v.get("disabled") is True or v.get("enabled") is False))
+            _add("Integrations", "MCP Config", "OK", f"Valid JSON ({enabled_cnt}/{len(servers)} enabled)")
+        except Exception as exc:
+            _add("Integrations", "MCP Config", "FAIL", f"Invalid JSON: {str(exc)[:80]}")
+    else:
+        _add("Integrations", "MCP Config", "OK", "No servers configured yet")
+
+    auth_states = []
+    for svc_k, svc_p in CRED_PATHS.items():
+        auth_states.append(f"{SERVICE_LABELS.get(svc_k, svc_k)}:{'on' if os.path.exists(svc_p) else 'off'}")
+    bot_tok = os.path.join(SESSION_DIR, "telegram_bot_token.enc")
+    auth_states.append(f"RemoteBot:{'on' if os.path.exists(bot_tok) else 'off'}")
+    _add("Integrations", "Sessions", "OK", ", ".join(auth_states))
+
+    fault_log = os.path.join(PROJECT_ROOT, "Data", "logs", "faulthandler.log")
+    if os.path.exists(fault_log) and os.path.getsize(fault_log) > 0:
+        _add("Logs", "Crash Log", "WARN", f"faulthandler.log has {os.path.getsize(fault_log)} bytes (run 'jarvis logs --source fault')")
+    else:
+        _add("Logs", "Crash Log", "OK", "No native crashes recorded")
+
+    table = Table(title="J.A.R.V.I.S. Doctor Diagnostics", show_header=True, header_style="bold #38BDF8")
+    table.add_column("Category", style="#94A3B8", width=13)
+    table.add_column("Check", style="bold #E2E8F0", width=20)
+    table.add_column("Status", width=8)
+    table.add_column("Details", style="#CBD5E1")
+
+    style_map = {
+        "OK": "bold #34D399",
+        "WARN": "bold #FBBF24",
+        "FAIL": "bold #F87171",
+    }
+    for sec, chk, st, det in rows:
+        table.add_row(sec, chk, Text(st, style=style_map.get(st, "#E2E8F0")), det)
+
+    rich_console.print(table)
+    summary = Text()
+    summary.append(f"Summary: {counts['OK']} OK", style="bold #34D399")
+    summary.append(" · ", style="#64748B")
+    summary.append(f"{counts['WARN']} WARN", style="bold #FBBF24")
+    summary.append(" · ", style="#64748B")
+    summary.append(f"{counts['FAIL']} FAIL", style="bold #F87171")
+    rich_console.print(summary)
+
+
 def _handle_uninstall_command(raw_args: list[str]) -> None:
     if platform.system() != "Windows":
         logger.error("Automated PowerShell uninstaller is only supported on Windows.")
@@ -1578,7 +1807,7 @@ def handle_cli_commands() -> bool:
         show_help_menu()
         return True
 
-    subcommands = {"login", "logout", "memory", "reset", "bot", "mcp", "update", "uninstall", "logs", "startup"}
+    subcommands = {"login", "logout", "memory", "reset", "bot", "mcp", "update", "uninstall", "logs", "startup", "doctor"}
     matched_subcommands = [cmd for cmd in non_dev_args if cmd in subcommands]
 
     if not matched_subcommands:
@@ -1604,6 +1833,10 @@ def handle_cli_commands() -> bool:
             "--startup": "jarvis startup --status",
             "autostart": "jarvis startup --on",
             "--autostart": "jarvis startup --on",
+            "--doctor": "jarvis doctor",
+            "diag": "jarvis doctor",
+            "diagnose": "jarvis doctor",
+            "health": "jarvis doctor",
         }
         logger.error("Invalid command. Type 'jarvis --help' to view the available commands.")
         for arg in non_dev_args:
@@ -1641,6 +1874,10 @@ def handle_cli_commands() -> bool:
 
     if primary_cmd == "startup":
         _handle_startup_command(non_dev_args)
+        return True
+
+    if primary_cmd == "doctor":
+        _handle_doctor_command()
         return True
 
     if is_jarvis_running():

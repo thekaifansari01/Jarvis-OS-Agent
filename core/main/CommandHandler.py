@@ -204,18 +204,23 @@ def _schedule_follow_up_reopen(has_speech: bool, duration_s: float = 6.5) -> Non
             if not getattr(stt.engine, "mic_available", False):
                 return
             if has_speech:
+                try:
+                    from core.brain.config import STT_POST_TTS_GUARD_S
+                    post_guard_s = max(0.18, float(STT_POST_TTS_GUARD_S))
+                except Exception:
+                    post_guard_s = 0.26
                 start_wait = time.monotonic()
-                while (time.monotonic() - start_wait) < 0.70:
+                while (time.monotonic() - start_wait) < 1.35:
                     if is_shutting_down() or is_jarvis_busy():
                         return
                     if tts.is_currently_speaking():
                         break
-                    time.sleep(0.03)
+                    time.sleep(0.025)
                 while tts.is_currently_speaking():
                     if is_shutting_down() or is_jarvis_busy():
                         return
-                    time.sleep(0.04)
-                time.sleep(0.14)
+                    time.sleep(0.035)
+                time.sleep(post_guard_s)
             else:
                 time.sleep(0.12)
 

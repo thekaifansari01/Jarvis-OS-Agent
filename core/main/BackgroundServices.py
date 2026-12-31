@@ -600,6 +600,31 @@ def is_mcp_ready() -> bool:
         return True
 
 
+def recover_after_sleep():
+    if is_shutdown():
+        return
+    base_dir = _get_base_dir()
+    try:
+        if has_mcp_servers():
+            recover_mcp_service()
+    except Exception as e:
+        logging.warning(f"MCP sleep recovery skipped: {e}")
+
+    try:
+        creds_path = os.path.join(base_dir, "Data", "SessionCookies", "auth_info_baileys", "creds.json")
+        if os.path.exists(creds_path) and not is_baileys_running():
+            start_baileys_server()
+    except Exception as e:
+        logging.warning(f"Baileys sleep recovery skipped: {e}")
+
+    try:
+        token_path = os.path.join(base_dir, "Data", "SessionCookies", "telegram_bot_token.enc")
+        if os.path.exists(token_path) and not is_telegram_remote_service_running():
+            start_telegram_remote_service()
+    except Exception as e:
+        logging.warning(f"Telegram remote sleep recovery skipped: {e}")
+
+
 def stop_all_services():
     logging.info("Initiating shutdown of all background services.")
     stop_tasks = [

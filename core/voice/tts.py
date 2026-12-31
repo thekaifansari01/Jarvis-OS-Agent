@@ -1309,6 +1309,24 @@ def speak(text: str):
                 _clear_word_sync()
 
 
+def reinit_audio_output() -> bool:
+    if is_currently_speaking():
+        return True
+    acquired = _speak_lock.acquire(blocking=False)
+    if not acquired:
+        return True
+    try:
+        if is_currently_speaking():
+            return True
+        _close_shared_http_session()
+        ok = _reinit_mixer()
+        if ok:
+            logger.info("TTS audio output and HTTP session refreshed after system resume.")
+        return ok
+    finally:
+        _speak_lock.release()
+
+
 def cleanup_temp():
     global _tts_command_watcher_running, _audio_output_available
     _tts_command_watcher_running = False

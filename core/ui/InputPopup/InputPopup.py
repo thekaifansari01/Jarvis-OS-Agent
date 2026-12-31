@@ -13,10 +13,13 @@ if hasattr(sys.stderr, "reconfigure"):
         pass
 
 import os
+import json
 import math
 import base64
 import platform
 import ctypes
+import threading
+from ctypes import wintypes
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QFrame, QTextEdit, QLabel, QWidget,
     QVBoxLayout, QHBoxLayout, QSizePolicy
@@ -24,7 +27,8 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import (
     Qt, QTimer, QPropertyAnimation, QParallelAnimationGroup,
     QSequentialAnimationGroup, QEasingCurve, QPoint, QRect, QRectF,
-    QPointF, pyqtProperty, QAbstractAnimation, QSize, qInstallMessageHandler
+    QPointF, pyqtProperty, pyqtSignal, QAbstractAnimation, QSize,
+    qInstallMessageHandler
 )
 from PyQt5.QtGui import (
     QColor, QPainter, QLinearGradient, QRadialGradient, QPainterPath,
@@ -46,6 +50,34 @@ def _input_qt_message_handler(mode, context, message):
 
 qInstallMessageHandler(_input_qt_message_handler)
 
+_user32 = None
+_kernel32 = None
+if platform.system() == "Windows":
+    try:
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _kernel32.GetCurrentThreadId.argtypes = []
+        _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        _user32.GetForegroundWindow.argtypes = []
+        _user32.GetForegroundWindow.restype = wintypes.HWND
+        _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        _user32.AttachThreadInput.restype = wintypes.BOOL
+        _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        _user32.ShowWindow.restype = wintypes.BOOL
+        _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        _user32.SetForegroundWindow.restype = wintypes.BOOL
+        _user32.SetFocus.argtypes = [wintypes.HWND]
+        _user32.SetFocus.restype = wintypes.HWND
+        _user32.IsWindow.argtypes = [wintypes.HWND]
+        _user32.IsWindow.restype = wintypes.BOOL
+        _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        _user32.IsWindowVisible.restype = wintypes.BOOL
+    except Exception:
+        _user32 = None
+        _kernel32 = None
+
 
 class GlassContainer(QFrame):
     def __init__(self, initial_rgb=None, secondary_rgb=None, is_ask_mode=False, parent=None):
@@ -63,6 +95,12 @@ class GlassContainer(QFrame):
 
     def minimumSizeHint(self):
         return QSize(0, 0)
+
+    def set_ask_mode(self, is_ask_mode):
+        self.is_ask_mode = bool(is_ask_mode)
+        if not self.is_ask_mode:
+            self.header_bottom_y = 0.0
+        self.update()
 
     def update_visuals(self, rgb, rgb2, phase, error_flash=0.0, header_bottom_y=0.0):
         self.rgb = rgb
@@ -421,6 +459,8 @@ class SmartInput(QTextEdit):
 
 
 class InputPopup(QDialog):
+    _ipc_command_received = pyqtSignal(dict)
+
     WIDTH = 720
     OUTER_MARGINS = (14, 10, 14, 14)
     CONTAINER_MARGINS = (26, 18, 26, 18)
@@ -433,16 +473,22 @@ class InputPopup(QDialog):
     VERTICAL_OVERHEAD = 68
     GLOW_INTERVAL_MS = 32
     GLOW_PHASE_STEP = 0.045
-    ENTRY_FADE_MS = 260
-    ENTRY_SLIDE_MS = 340
+    ENTRY_FADE_MS = 220
+    ENTRY_SLIDE_MS = 280
     EXIT_FADE_MS = 70
     EXIT_SLIDE_MS = 80
     RESIZE_MS = 300
     PULSE_PERIOD_MS = 1200
-    FOCUS_DELAY_MS = 110
+    FOCUS_DELAY_MS = 45
 
-    def __init__(self, question_text="", placeholder_text="", prev_hwnd=0, parent=None):
+    def __init__(self, question_text="", placeholder_text="", prev_hwnd=0, daemon_mode=False, parent=None):
         super().__init__(parent)
+
+        self.daemon_mode = bool(daemon_mode)
+        self._daemon_quitting = False
+        self._active_req_id = None
+        self._stdout_lock = threading.Lock()
+        self._has_icon_pixmap = False
 
         self.ask_question = (question_text or "").strip()
         self.ask_placeholder = (placeholder_text or "").strip()
@@ -455,13 +501,99 @@ class InputPopup(QDialog):
         self.isClosing = False
         self.isTypingMode = False
         self.commandText = ""
+        self.entry_anim_group = None
         self.resizeAnimGroup = None
         self.outAnimGroup = None
         self.shakeAnim = None
         self.question_overhead = 0
         self.error_flash = 0.0
-
         self.gradient_phase = 0.0
+
+        self.idle_rgb = [180.0, 86.0, 235.0]
+        self.active_rgb = [216.0, 110.0, 255.0]
+        self.idle_rgb2 = [99.0, 102.0, 241.0]
+        self.active_rgb2 = [244.0, 114.0, 182.0]
+        self.current_rgb = list(self.idle_rgb)
+        self.target_rgb = list(self.idle_rgb)
+        self.current_rgb2 = list(self.idle_rgb2)
+        self.target_rgb2 = list(self.idle_rgb2)
+
+        self._load_fonts()
+        self.initUI()
+
+        self.glow_timer = QTimer(self)
+        self.glow_timer.timeout.connect(self.update_glow_effect)
+
+        if self.daemon_mode:
+            self._ipc_command_received.connect(self._handle_ipc_command)
+            self.hide()
+            self._start_stdin_listener()
+            self._emit_ipc({"event": "ready"})
+        else:
+            self._configure_session(
+                question_text=self.ask_question,
+                placeholder_text=self.ask_placeholder,
+                prev_hwnd=self.prev_hwnd,
+            )
+            self.glow_timer.start(self.GLOW_INTERVAL_MS)
+            self._start_entry_animation()
+
+    def _emit_ipc(self, payload):
+        try:
+            line = json.dumps(payload, ensure_ascii=False) + "\n"
+            with self._stdout_lock:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _start_stdin_listener(self):
+        def _reader():
+            try:
+                for raw_line in sys.stdin:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(msg, dict):
+                        self._ipc_command_received.emit(msg)
+            except Exception:
+                pass
+            finally:
+                self._ipc_command_received.emit({"cmd": "quit"})
+
+        threading.Thread(target=_reader, daemon=True, name="InputPopupIPC").start()
+
+    def _stop_all_animations(self):
+        for anim_attr in ("entry_anim_group", "outAnimGroup", "resizeAnimGroup", "shakeAnim"):
+            anim = getattr(self, anim_attr, None)
+            if anim is not None:
+                try:
+                    if anim.state() == QAbstractAnimation.Running:
+                        anim.stop()
+                except Exception:
+                    pass
+                try:
+                    anim.deleteLater()
+                except Exception:
+                    pass
+                setattr(self, anim_attr, None)
+
+        try:
+            if self.pulse_anim and self.pulse_anim.state() == QAbstractAnimation.Running:
+                self.pulse_anim.stop()
+        except Exception:
+            pass
+        try:
+            if self.indicator_anim and self.indicator_anim.state() == QAbstractAnimation.Running:
+                self.indicator_anim.stop()
+        except Exception:
+            pass
+
+    def _apply_mode_palette(self):
         if self.is_ask_mode:
             self.idle_rgb = [56.0, 189.0, 248.0]
             self.active_rgb = [96.0, 218.0, 255.0]
@@ -478,12 +610,191 @@ class InputPopup(QDialog):
         self.current_rgb2 = list(self.idle_rgb2)
         self.target_rgb2 = list(self.idle_rgb2)
 
-        self._load_fonts()
-        self.initUI()
+        self.container.set_ask_mode(self.is_ask_mode)
+        self.container.pulseIntensity = 0.0
+        self.container_vlayout.setSpacing(12 if self.is_ask_mode else 0)
 
-        self.glow_timer = QTimer(self)
-        self.glow_timer.timeout.connect(self.update_glow_effect)
-        self.glow_timer.start(self.GLOW_INTERVAL_MS)
+        if self.is_ask_mode:
+            self.question_view.setPlainText(self.ask_question)
+            self.question_banner.set_visuals(self.current_rgb)
+            self.radar_dot.set_visuals(self.current_rgb, self.gradient_phase)
+            self.question_banner.show()
+        else:
+            self.question_view.setPlainText("")
+            self.question_banner.hide()
+
+        default_ph = "Type your response..." if self.is_ask_mode else "What do you need?"
+        self.inputField.setPlaceholderText(self.ask_placeholder or default_ph)
+
+        sel_bg = "rgba(56, 189, 248, 0.42)" if self.is_ask_mode else "rgba(191, 90, 242, 0.45)"
+        scroll_hover = "rgba(56, 189, 248, 0.65)" if self.is_ask_mode else "rgba(191, 90, 242, 0.65)"
+        self.inputField.setStyleSheet(f"""
+            QTextEdit {{
+                background: transparent;
+                color: rgba(255, 255, 255, 0.98);
+                border: none;
+                font-family: "{self.font_eng.family()}", "{self.font_hin.family()}", "Segoe UI", sans-serif;
+                font-size: 13.5pt;
+                letter-spacing: 0.3px;
+                selection-background-color: {sel_bg};
+                selection-color: #FFFFFF;
+            }}
+            QScrollBar:vertical {{
+                border: none;
+                background: transparent;
+                width: 5px;
+                margin: 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba(255, 255, 255, 0.20);
+                border-radius: 2px;
+                min-height: 20px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {scroll_hover};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                border: none;
+                background: none;
+                height: 0px;
+            }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: none;
+            }}
+        """)
+
+        if not self._has_icon_pixmap:
+            accent_css = "rgba(56, 189, 248, 0.95)" if self.is_ask_mode else "rgba(191, 90, 242, 0.95)"
+            self.icon_label.setStyleSheet(
+                f"color: {accent_css}; background: transparent; border: none;"
+            )
+
+        self.enter_indicator.set_visuals(self.current_rgb)
+        self.enter_indicator.indicatorOpacity = 0.0
+
+    def _update_screen_anchor(self):
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.targetX = screen.left() + (screen.width() - self.width()) // 2
+        self.baseBottomY = screen.top() + screen.height() - self.WINDOW_BOTTOM_OFFSET
+
+    def _configure_session(self, question_text="", placeholder_text="", prev_hwnd=0):
+        self._stop_all_animations()
+
+        self.ask_question = (question_text or "").strip()
+        self.ask_placeholder = (placeholder_text or "").strip()
+        self.is_ask_mode = bool(self.ask_question)
+        try:
+            self.prev_hwnd = int(prev_hwnd or 0)
+        except (ValueError, TypeError):
+            self.prev_hwnd = 0
+
+        self.isClosing = False
+        self.isTypingMode = False
+        self.commandText = ""
+        self.error_flash = 0.0
+
+        self.inputField.blockSignals(True)
+        self.inputField.clear()
+        self.inputField.blockSignals(False)
+
+        self._apply_mode_palette()
+        self._update_screen_anchor()
+        self._computeQuestionGeometry()
+        self.adjustHeight(False)
+        self.setWindowOpacity(0.0)
+
+        header_bottom = float(self.CONTAINER_MARGINS[1] + self.question_banner.height()) if self.is_ask_mode else 0.0
+        self.container.update_visuals(
+            self.current_rgb,
+            self.current_rgb2,
+            self.gradient_phase,
+            0.0,
+            header_bottom,
+        )
+
+    def _start_entry_animation(self):
+        if self.entry_anim_group is not None:
+            try:
+                self.entry_anim_group.stop()
+                self.entry_anim_group.deleteLater()
+            except Exception:
+                pass
+            self.entry_anim_group = None
+
+        self.entry_anim_group = QParallelAnimationGroup(self)
+        fade_in = QPropertyAnimation(self, b"windowOpacity")
+        fade_in.setDuration(self.ENTRY_FADE_MS)
+        fade_in.setStartValue(0.0)
+        fade_in.setEndValue(1.0)
+        fade_in.setEasingCurve(QEasingCurve.OutCubic)
+
+        slide_up = QPropertyAnimation(self, b"pos")
+        slide_up.setDuration(self.ENTRY_SLIDE_MS)
+        slide_up.setStartValue(QPoint(self.targetX, self.y() + 22))
+        slide_up.setEndValue(QPoint(self.targetX, self.y()))
+        slide_up.setEasingCurve(QEasingCurve.OutQuint)
+
+        self.entry_anim_group.addAnimation(fade_in)
+        self.entry_anim_group.addAnimation(slide_up)
+        self.entry_anim_group.start()
+
+    def _finish_daemon_session(self, is_accepting, restore_prev=True):
+        req_id = self._active_req_id
+        self._active_req_id = None
+        cmd = self.commandText if is_accepting else ""
+        self.commandText = ""
+        self.isClosing = True
+
+        self._stop_all_animations()
+        try:
+            if self.glow_timer and self.glow_timer.isActive():
+                self.glow_timer.stop()
+        except Exception:
+            pass
+
+        self.hide()
+
+        if restore_prev:
+            self._restore_prev_window()
+
+        if req_id is not None:
+            encoded = base64.b64encode(cmd.encode("utf-8")).decode("ascii") if cmd else ""
+            self._emit_ipc({
+                "event": "result",
+                "req_id": req_id,
+                "command_b64": encoded,
+                "accepted": bool(is_accepting),
+            })
+
+    def _handle_ipc_command(self, msg):
+        cmd = str(msg.get("cmd") or "").strip().lower()
+        if cmd == "quit":
+            self._daemon_quitting = True
+            if self._active_req_id is not None:
+                self._finish_daemon_session(False, restore_prev=False)
+            QApplication.quit()
+            return
+
+        if cmd == "cancel":
+            target_id = msg.get("req_id")
+            if self._active_req_id is not None and (not target_id or target_id == self._active_req_id):
+                self._finish_daemon_session(False, restore_prev=False)
+            return
+
+        if cmd == "show":
+            if self._active_req_id is not None:
+                self._finish_daemon_session(False, restore_prev=False)
+            self._active_req_id = str(msg.get("req_id") or "")
+            self._configure_session(
+                question_text=str(msg.get("question") or ""),
+                placeholder_text=str(msg.get("placeholder") or ""),
+                prev_hwnd=msg.get("prev_hwnd") or 0,
+            )
+            self.glow_timer.start(self.GLOW_INTERVAL_MS)
+            self.show()
+            self._start_entry_animation()
+            QTimer.singleShot(self.FOCUS_DELAY_MS, self.forceFocus)
+            QTimer.singleShot(120, self.forceFocus)
 
     def _load_fonts(self):
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(
@@ -525,6 +836,14 @@ class InputPopup(QDialog):
         except Exception:
             dpr = 1.0
         px = max(size, int(round(size * dpr)))
+
+        primary_png = os.path.join(self.base_dir, "Data", "icons", "jarvis.png")
+        if os.path.exists(primary_png):
+            pm = QPixmap(primary_png)
+            if not pm.isNull():
+                scaled = pm.scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                scaled.setDevicePixelRatio(dpr)
+                return scaled
 
         svg_candidates = (
             os.path.join(self.base_dir, "Data", "jarvis.svg"),
@@ -595,81 +914,75 @@ class InputPopup(QDialog):
         self.container.setObjectName("Island")
         self.container.setMinimumSize(0, 0)
 
-        container_vlayout = QVBoxLayout(self.container)
-        container_vlayout.setContentsMargins(*self.CONTAINER_MARGINS)
-        container_vlayout.setSpacing(12 if self.is_ask_mode else 0)
+        self.container_vlayout = QVBoxLayout(self.container)
+        self.container_vlayout.setContentsMargins(*self.CONTAINER_MARGINS)
+        self.container_vlayout.setSpacing(0)
 
-        self.question_banner = None
-        self.question_view = None
-        self.radar_dot = None
-        self.esc_badge = None
+        self.question_banner = QuestionBanner(self.current_rgb, self.container)
+        banner_layout = QVBoxLayout(self.question_banner)
+        banner_layout.setContentsMargins(2, 0, 2, 12)
+        banner_layout.setSpacing(6)
 
-        if self.is_ask_mode:
-            self.question_banner = QuestionBanner(self.current_rgb, self.container)
-            banner_layout = QVBoxLayout(self.question_banner)
-            banner_layout.setContentsMargins(2, 0, 2, 12)
-            banner_layout.setSpacing(6)
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 0, 0, 0)
+        badge_row.setSpacing(8)
 
-            badge_row = QHBoxLayout()
-            badge_row.setContentsMargins(0, 0, 0, 0)
-            badge_row.setSpacing(8)
+        self.radar_dot = RadarDot(self.current_rgb, self.question_banner)
+        badge_title = QLabel("JARVIS  •  AWAITING INPUT", self.question_banner)
+        badge_title.setStyleSheet(f"""
+            color: rgba(125, 211, 252, 0.92);
+            font-family: "{self.font_eng.family()}", "Segoe UI", sans-serif;
+            font-size: 8pt;
+            font-weight: 700;
+            letter-spacing: 1.4px;
+            background: transparent;
+            border: none;
+        """)
+        self.esc_badge = KeycapHint(
+            "ESC", "Skip", self.font_eng.family(),
+            on_click=self.triggerReject, parent=self.question_banner
+        )
 
-            self.radar_dot = RadarDot(self.current_rgb, self.question_banner)
-            badge_title = QLabel("JARVIS  •  AWAITING INPUT", self.question_banner)
-            badge_title.setStyleSheet(f"""
-                color: rgba(125, 211, 252, 0.92);
-                font-family: "{self.font_eng.family()}", "Segoe UI", sans-serif;
-                font-size: 8pt;
-                font-weight: 700;
-                letter-spacing: 1.4px;
+        badge_row.addWidget(self.radar_dot, 0, Qt.AlignVCenter)
+        badge_row.addWidget(badge_title, 0, Qt.AlignVCenter)
+        badge_row.addStretch(1)
+        badge_row.addWidget(self.esc_badge, 0, Qt.AlignVCenter)
+        banner_layout.addLayout(badge_row)
+
+        self.question_view = QTextEdit(self.question_banner)
+        self.question_view.setReadOnly(True)
+        self.question_view.setFrameShape(QFrame.NoFrame)
+        self.question_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.question_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.question_view.document().setDocumentMargin(0.0)
+        self.question_view.setStyleSheet(f"""
+            QTextEdit {{
                 background: transparent;
+                color: rgba(241, 245, 249, 0.95);
                 border: none;
-            """)
-            self.esc_badge = KeycapHint(
-                "ESC", "Skip", self.font_eng.family(),
-                on_click=self.triggerReject, parent=self.question_banner
-            )
-
-            badge_row.addWidget(self.radar_dot, 0, Qt.AlignVCenter)
-            badge_row.addWidget(badge_title, 0, Qt.AlignVCenter)
-            badge_row.addStretch(1)
-            badge_row.addWidget(self.esc_badge, 0, Qt.AlignVCenter)
-            banner_layout.addLayout(badge_row)
-
-            self.question_view = QTextEdit(self.question_banner)
-            self.question_view.setReadOnly(True)
-            self.question_view.setFrameShape(QFrame.NoFrame)
-            self.question_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            self.question_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            self.question_view.document().setDocumentMargin(0.0)
-            self.question_view.setPlainText(self.ask_question)
-            self.question_view.setStyleSheet(f"""
-                QTextEdit {{
-                    background: transparent;
-                    color: rgba(241, 245, 249, 0.95);
-                    border: none;
-                    font-family: "{self.font_eng.family()}", "{self.font_hin.family()}", "Segoe UI", sans-serif;
-                    font-size: 11.5pt;
-                    selection-background-color: rgba(56, 189, 248, 0.38);
-                    selection-color: #FFFFFF;
-                }}
-                QScrollBar:vertical {{
-                    border: none;
-                    background: transparent;
-                    width: 4px;
-                    margin: 0px;
-                }}
-                QScrollBar::handle:vertical {{
-                    background: rgba(56, 189, 248, 0.35);
-                    border-radius: 2px;
-                    min-height: 16px;
-                }}
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-                    height: 0px;
-                }}
-            """)
-            banner_layout.addWidget(self.question_view)
-            container_vlayout.addWidget(self.question_banner)
+                font-family: "{self.font_eng.family()}", "{self.font_hin.family()}", "Segoe UI", sans-serif;
+                font-size: 11.5pt;
+                selection-background-color: rgba(56, 189, 248, 0.38);
+                selection-color: #FFFFFF;
+            }}
+            QScrollBar:vertical {{
+                border: none;
+                background: transparent;
+                width: 4px;
+                margin: 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba(56, 189, 248, 0.35);
+                border-radius: 2px;
+                min-height: 16px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+        """)
+        banner_layout.addWidget(self.question_view)
+        self.question_banner.hide()
+        self.container_vlayout.addWidget(self.question_banner)
 
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
@@ -681,61 +994,22 @@ class InputPopup(QDialog):
 
         pixmap = self._load_jarvis_icon_pixmap(26)
         if not pixmap.isNull():
+            self._has_icon_pixmap = True
             self.icon_label.setPixmap(pixmap)
-            self.icon_label.setStyleSheet(
-                "background: transparent; border: none;"
-            )
+            self.icon_label.setStyleSheet("background: transparent; border: none;")
             self.setWindowIcon(QIcon(pixmap))
         else:
+            self._has_icon_pixmap = False
             self.icon_label.setText("J")
             self.icon_label.setFont(QFont(self.font_eng.family(), 16, QFont.Black))
-            accent_css = "rgba(56, 189, 248, 0.95)" if self.is_ask_mode else "rgba(191, 90, 242, 0.95)"
             self.icon_label.setStyleSheet(
-                f"color: {accent_css}; background: transparent; border: none;"
+                "color: rgba(191, 90, 242, 0.95); background: transparent; border: none;"
             )
 
         input_row.addWidget(self.icon_label, 0, Qt.AlignTop)
 
         self.inputField = SmartInput(self, self.container)
         self.inputField.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        default_ph = "Type your response..." if self.is_ask_mode else "What do you need?"
-        self.inputField.setPlaceholderText(self.ask_placeholder or default_ph)
-        sel_bg = "rgba(56, 189, 248, 0.42)" if self.is_ask_mode else "rgba(191, 90, 242, 0.45)"
-        scroll_hover = "rgba(56, 189, 248, 0.65)" if self.is_ask_mode else "rgba(191, 90, 242, 0.65)"
-        self.inputField.setStyleSheet(f"""
-            QTextEdit {{
-                background: transparent;
-                color: rgba(255, 255, 255, 0.98);
-                border: none;
-                font-family: "{self.font_eng.family()}", "{self.font_hin.family()}", "Segoe UI", sans-serif;
-                font-size: 13.5pt;
-                letter-spacing: 0.3px;
-                selection-background-color: {sel_bg};
-                selection-color: #FFFFFF;
-            }}
-            QScrollBar:vertical {{
-                border: none;
-                background: transparent;
-                width: 5px;
-                margin: 0px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: rgba(255, 255, 255, 0.20);
-                border-radius: 2px;
-                min-height: 20px;
-            }}
-            QScrollBar::handle:vertical:hover {{
-                background: {scroll_hover};
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-                border: none;
-                background: none;
-                height: 0px;
-            }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background: none;
-            }}
-        """)
 
         try:
             pal = self.inputField.palette()
@@ -752,7 +1026,7 @@ class InputPopup(QDialog):
         self.enter_indicator.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         input_row.addWidget(self.enter_indicator, 0, Qt.AlignBottom)
 
-        container_vlayout.addLayout(input_row)
+        self.container_vlayout.addLayout(input_row)
         self.outer_layout.addWidget(self.container)
 
         self.inputField.textChanged.connect(self.onTextChanged)
@@ -777,30 +1051,7 @@ class InputPopup(QDialog):
         self.pulse_anim.addAnimation(pulse_down)
         self.pulse_anim.setLoopCount(-1)
 
-        self.setWindowOpacity(0.0)
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.targetX = (screen.width() - self.width()) // 2
-        self.baseBottomY = screen.height() - self.WINDOW_BOTTOM_OFFSET
-
-        self._computeQuestionGeometry()
-        self.adjustHeight(False)
-
-        self.entry_anim_group = QParallelAnimationGroup(self)
-        fade_in = QPropertyAnimation(self, b"windowOpacity")
-        fade_in.setDuration(self.ENTRY_FADE_MS)
-        fade_in.setStartValue(0.0)
-        fade_in.setEndValue(1.0)
-        fade_in.setEasingCurve(QEasingCurve.OutCubic)
-
-        slide_up = QPropertyAnimation(self, b"pos")
-        slide_up.setDuration(self.ENTRY_SLIDE_MS)
-        slide_up.setStartValue(QPoint(self.targetX, self.y() + 24))
-        slide_up.setEndValue(QPoint(self.targetX, self.y()))
-        slide_up.setEasingCurve(QEasingCurve.OutQuint)
-
-        self.entry_anim_group.addAnimation(fade_in)
-        self.entry_anim_group.addAnimation(slide_up)
-        self.entry_anim_group.start(QAbstractAnimation.DeleteWhenStopped)
+        self._update_screen_anchor()
 
     def _computeQuestionGeometry(self):
         if not self.is_ask_mode or not self.question_view or not self.question_banner:
@@ -827,11 +1078,23 @@ class InputPopup(QDialog):
         self.question_banner.setFixedHeight(banner_h)
         self.question_overhead = banner_h + 12
 
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.triggerReject()
+            return
+        super().keyPressEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
-        QTimer.singleShot(self.FOCUS_DELAY_MS, self.forceFocus)
+        if not self.daemon_mode:
+            QTimer.singleShot(self.FOCUS_DELAY_MS, self.forceFocus)
 
     def closeEvent(self, event):
+        if self.daemon_mode and not self._daemon_quitting:
+            event.ignore()
+            self._finish_daemon_session(False, restore_prev=True)
+            return
+
         if not self.isClosing:
             self.isClosing = True
             self.commandText = ""
@@ -840,16 +1103,7 @@ class InputPopup(QDialog):
                     self.glow_timer.stop()
             except Exception:
                 pass
-            try:
-                if self.pulse_anim and self.pulse_anim.state() == QAbstractAnimation.Running:
-                    self.pulse_anim.stop()
-            except Exception:
-                pass
-            try:
-                if self.indicator_anim:
-                    self.indicator_anim.stop()
-            except Exception:
-                pass
+            self._stop_all_animations()
         event.accept()
 
     def update_glow_effect(self):
@@ -867,12 +1121,11 @@ class InputPopup(QDialog):
             self.current_rgb2[i] += (self.target_rgb2[i] - self.current_rgb2[i]) * 0.16
 
         header_bottom = 0.0
-        if self.question_banner is not None:
+        if self.is_ask_mode and self.question_banner is not None:
             header_bottom = float(self.CONTAINER_MARGINS[1] + self.question_banner.height())
             self.question_banner.set_visuals(self.current_rgb)
-
-        if self.radar_dot is not None:
-            self.radar_dot.set_visuals(self.current_rgb, self.gradient_phase)
+            if self.radar_dot is not None:
+                self.radar_dot.set_visuals(self.current_rgb, self.gradient_phase)
 
         self.container.update_visuals(
             self.current_rgb,
@@ -884,25 +1137,26 @@ class InputPopup(QDialog):
         self.enter_indicator.set_visuals(self.current_rgb)
 
     def forceFocus(self):
-        if self.isClosing:
+        if self.isClosing or not self.isVisible():
             return
         try:
-            if platform.system() == "Windows":
+            if platform.system() == "Windows" and _user32 and _kernel32:
                 hwnd = int(self.winId())
-                user32 = ctypes.windll.user32
-                kernel32 = ctypes.windll.kernel32
-                fg_hwnd = user32.GetForegroundWindow()
-                fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-                cur_tid = kernel32.GetCurrentThreadId()
+                fg_hwnd = _user32.GetForegroundWindow()
+                fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                cur_tid = _kernel32.GetCurrentThreadId()
                 if fg_tid and fg_tid != cur_tid:
-                    user32.AttachThreadInput(fg_tid, cur_tid, True)
-                    user32.ShowWindow(hwnd, 9)
-                    user32.SetForegroundWindow(hwnd)
-                    user32.SetFocus(hwnd)
-                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+                    attached = bool(_user32.AttachThreadInput(fg_tid, cur_tid, True))
+                    try:
+                        _user32.ShowWindow(hwnd, 9)
+                        _user32.SetForegroundWindow(hwnd)
+                        _user32.SetFocus(hwnd)
+                    finally:
+                        if attached:
+                            _user32.AttachThreadInput(fg_tid, cur_tid, False)
                 else:
-                    user32.ShowWindow(hwnd, 9)
-                    user32.SetForegroundWindow(hwnd)
+                    _user32.ShowWindow(hwnd, 9)
+                    _user32.SetForegroundWindow(hwnd)
             self.activateWindow()
             self.raise_()
             self.inputField.setFocus()
@@ -947,7 +1201,7 @@ class InputPopup(QDialog):
 
         new_window_height = new_text_height + self.VERTICAL_OVERHEAD + self.question_overhead
 
-        if self.height() == new_window_height:
+        if self.height() == new_window_height and animate:
             return
 
         new_y = self.baseBottomY - new_window_height
@@ -1030,6 +1284,22 @@ class InputPopup(QDialog):
         self.indicator_anim.stop()
         self.glow_timer.stop()
 
+        if self.entry_anim_group is not None:
+            try:
+                if self.entry_anim_group.state() == QAbstractAnimation.Running:
+                    self.entry_anim_group.stop()
+            except Exception:
+                pass
+
+        if self.outAnimGroup is not None:
+            try:
+                if self.outAnimGroup.state() == QAbstractAnimation.Running:
+                    self.outAnimGroup.stop()
+                self.outAnimGroup.deleteLater()
+            except Exception:
+                pass
+            self.outAnimGroup = None
+
         self.outAnimGroup = QParallelAnimationGroup(self)
 
         fade_out = QPropertyAnimation(self, b"windowOpacity")
@@ -1046,19 +1316,23 @@ class InputPopup(QDialog):
 
         self.outAnimGroup.addAnimation(fade_out)
         self.outAnimGroup.addAnimation(slide_down)
-        self.outAnimGroup.finished.connect(
-            self.acceptDialog if is_accepting else self.rejectDialog
-        )
+        if self.daemon_mode:
+            self.outAnimGroup.finished.connect(
+                lambda acc=is_accepting: self._finish_daemon_session(acc, restore_prev=True)
+            )
+        else:
+            self.outAnimGroup.finished.connect(
+                self.acceptDialog if is_accepting else self.rejectDialog
+            )
         self.outAnimGroup.start()
 
     def _restore_prev_window(self):
-        if platform.system() != "Windows" or not self.prev_hwnd:
+        if platform.system() != "Windows" or not self.prev_hwnd or not _user32:
             return
         try:
-            user32 = ctypes.windll.user32
             hwnd = int(self.prev_hwnd)
-            if user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd):
-                user32.SetForegroundWindow(hwnd)
+            if _user32.IsWindow(hwnd) and _user32.IsWindowVisible(hwnd):
+                _user32.SetForegroundWindow(hwnd)
         except Exception:
             pass
 
@@ -1076,14 +1350,21 @@ class InputPopup(QDialog):
 
 if __name__ == "__main__":
     try:
+        is_daemon = "--daemon" in [a.strip().lower() for a in sys.argv[1:]]
         app = QApplication(sys.argv)
+        if is_daemon:
+            app.setQuitOnLastWindowClosed(False)
+            popup = InputPopup(daemon_mode=True)
+            sys.exit(app.exec_())
+
         question_env = os.environ.get("JARVIS_ASK_QUESTION", "").strip()
         placeholder_env = os.environ.get("JARVIS_ASK_PLACEHOLDER", "").strip()
         prev_hwnd_env = os.environ.get("JARVIS_PREV_HWND", "0").strip()
         popup = InputPopup(
             question_text=question_env,
             placeholder_text=placeholder_env,
-            prev_hwnd=prev_hwnd_env
+            prev_hwnd=prev_hwnd_env,
+            daemon_mode=False,
         )
         popup.exec_()
         command = popup.getCommandText()
