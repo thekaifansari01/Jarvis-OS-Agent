@@ -375,7 +375,7 @@ class GenericSemanticRouter:
                 response_fb = _post_router_call(self.fallback_session, FAST_BRAIN_ENDPOINT, FAST_BRAIN_MODEL)
                 latency_ms_fb = (time.perf_counter() - start_ts_fb) * 1000
 
-                    if response_fb.status_code == 200:
+                if response_fb.status_code == 200:
                     message_obj_fb = response_fb.json()["choices"][0]["message"]
                     raw_json_fb = message_obj_fb.get("content") or ""
                     if not raw_json_fb.strip():
