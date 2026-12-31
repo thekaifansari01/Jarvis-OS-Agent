@@ -1134,6 +1134,36 @@ function Install-Jarvis {
                 Update-SessionPath
                 Broadcast-EnvironmentChange
                 Write-Success "Global 'jarvis' CLI command registered via SetupRegistry.py and activated."
+
+                if ([Environment]::UserInteractive) {
+                    $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+                    $existingRun = $null
+                    try {
+                        if (Test-Path $runKeyPath) {
+                            $existingRun = (Get-ItemProperty -Path $runKeyPath -Name "Jarvis" -ErrorAction SilentlyContinue).Jarvis
+                        }
+                    } catch {}
+
+                    if (-not [string]::IsNullOrWhiteSpace($existingRun)) {
+                        Write-Success "Windows auto-start is already enabled."
+                    } else {
+                        Write-Host ""
+                        $enableStartup = Read-YesNo "Start J.A.R.V.I.S. silently in system tray when Windows starts?" "N"
+                        if ($enableStartup -eq "Y") {
+                            $mainPyScript = Join-Path $installPath "main.py"
+                            if (Test-Path $mainPyScript) {
+                                & $venvPython $mainPyScript startup --on 2>&1 | Out-Null
+                                if ($LASTEXITCODE -eq 0) {
+                                    Write-Success "Windows auto-start enabled (silent tray mode). Manage anytime via 'jarvis startup --off'."
+                                } else {
+                                    Write-Warn "Could not enable Windows auto-start automatically. Run 'jarvis startup --on' later."
+                                }
+                            }
+                        } else {
+                            Write-Warn "Windows auto-start skipped (enable anytime with 'jarvis startup --on')."
+                        }
+                    }
+                }
             }
         } else {
             Write-Fail "SetupRegistry.py not found in $installPath."

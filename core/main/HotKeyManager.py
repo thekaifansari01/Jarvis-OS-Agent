@@ -17,6 +17,7 @@ from core.main.CommandHandler import (
     enqueue_fast_chain,
 )
 from core.ui.terminalUi import terminal_ui
+from core.utils.ProcessManager import proc_manager
 
 _is_popup_open = False
 _is_agent_asking = False
@@ -102,7 +103,7 @@ def _spawn_and_capture_popup(question: str = "", placeholder: str = "", timeout_
     else:
         child_env.pop("JARVIS_PREV_HWND", None)
 
-    popup_proc = subprocess.Popen(
+    popup_proc = proc_manager.spawn(
         [sys.executable, popup_script],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

@@ -91,7 +91,23 @@ def is_native_launcher_fresh(current_dir):
     return True
 
 
+def cleanup_stale_launcher_binaries(current_dir):
+    bin_dir = os.path.dirname(get_native_launcher_path(current_dir))
+    if not os.path.isdir(bin_dir):
+        return
+    try:
+        for name in os.listdir(bin_dir):
+            if name.lower().startswith("jarvis.exe.old"):
+                try:
+                    os.remove(os.path.join(bin_dir, name))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def build_native_launcher(current_dir):
+    cleanup_stale_launcher_binaries(current_dir)
     src_path = get_launcher_source_path(current_dir)
     if not os.path.exists(src_path):
         logger.warning(f"Launcher source not found at {src_path}.")
@@ -145,12 +161,27 @@ def build_native_launcher(current_dir):
         try:
             os.replace(temp_exe, target_exe)
         except PermissionError:
-            logger.warning("Could not replace Data\\bin\\jarvis.exe because Jarvis is currently running. Close Jarvis and re-run SetupRegistry.py.")
-            try:
-                os.remove(temp_exe)
-            except Exception:
-                pass
-            return os.path.exists(target_exe)
+            swapped = False
+            for old_candidate in (target_exe + ".old", f"{target_exe}.old.{os.getpid()}"):
+                try:
+                    if os.path.exists(old_candidate):
+                        os.remove(old_candidate)
+                except Exception:
+                    continue
+                try:
+                    os.replace(target_exe, old_candidate)
+                    os.replace(temp_exe, target_exe)
+                    swapped = True
+                    break
+                except Exception:
+                    continue
+            if not swapped:
+                logger.warning("Could not replace Data\\bin\\jarvis.exe because Jarvis is currently running. Close Jarvis and re-run SetupRegistry.py.")
+                try:
+                    os.remove(temp_exe)
+                except Exception:
+                    pass
+                return os.path.exists(target_exe)
 
         logger.info(f"SUCCESS: Built native launcher -> {target_exe}")
         return True
@@ -370,6 +401,68 @@ def register_app_paths(current_dir, exe_path):
         return False
 
 
+def create_start_menu_shortcut(current_dir, exe_path, use_embedded_icon=True):
+    if not exe_path or not os.path.exists(exe_path):
+        return False
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return False
+    programs_dir = os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs")
+    if not os.path.isdir(programs_dir):
+        try:
+            os.makedirs(programs_dir, exist_ok=True)
+        except Exception:
+            return False
+
+    lnk_path = os.path.join(programs_dir, "Jarvis.lnk")
+    _, ico_path = get_icon_paths(current_dir)
+    if use_embedded_icon:
+        icon_loc = f"{exe_path},0"
+    elif os.path.exists(ico_path):
+        icon_loc = f"{ico_path},0"
+    else:
+        icon_loc = f"{exe_path},0"
+
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    ps_exe = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.exists(ps_exe):
+        ps_exe = "powershell.exe"
+
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut($env:JARVIS_LNK_PATH); "
+        "$sc.TargetPath = $env:JARVIS_LNK_TARGET; "
+        "$sc.WorkingDirectory = $env:JARVIS_LNK_WORKDIR; "
+        "$sc.IconLocation = $env:JARVIS_LNK_ICON; "
+        "$sc.Description = 'J.A.R.V.I.S. OS Agent'; "
+        "$sc.Save()"
+    )
+
+    child_env = os.environ.copy()
+    child_env["JARVIS_LNK_PATH"] = lnk_path
+    child_env["JARVIS_LNK_TARGET"] = exe_path
+    child_env["JARVIS_LNK_WORKDIR"] = current_dir
+    child_env["JARVIS_LNK_ICON"] = icon_loc
+
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=creationflags,
+            check=False,
+        )
+        if res.returncode == 0 and os.path.exists(lnk_path):
+            logger.info(f"SUCCESS: Start Menu shortcut configured -> {lnk_path}")
+            return True
+    except Exception as e:
+        logger.warning(f"Could not create Start Menu shortcut: {e}")
+    return False
+
+
 def main():
     non_interactive = "--non-interactive" in [a.lower() for a in sys.argv[1:]] or not sys.stdin.isatty()
     logger.info("Initializing Smart Jarvis Setup System...")
@@ -408,6 +501,7 @@ def main():
             remove_legacy_pip_stub(root_dir)
             ensure_user_path(root_dir, native_bin_dir, before_dir=venv_scripts_path)
             register_app_paths(root_dir, native_exe)
+            create_start_menu_shortcut(root_dir, native_exe, use_embedded_icon=True)
         else:
             if not is_cli_already_installed(root_dir):
                 if create_setup_file(root_dir):
@@ -417,6 +511,7 @@ def main():
             ensure_user_path(root_dir, venv_scripts_path)
             fallback_exe = os.path.join(venv_scripts_path, "jarvis.exe")
             register_app_paths(root_dir, fallback_exe)
+            create_start_menu_shortcut(root_dir, fallback_exe, use_embedded_icon=False)
 
         logger.info("=" * 50)
         logger.info("SETUP COMPLETED! Open a NEW Terminal window and type: jarvis")

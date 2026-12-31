@@ -6,6 +6,7 @@ import threading
 import warnings
 import logging
 import signal
+import hashlib
 import time
 import ctypes
 from ctypes import wintypes
@@ -81,6 +82,10 @@ _console_hicon_big = None
 _prev_hicon_small = None
 _prev_hicon_big = None
 _console_icon_hwnd = None
+_instance_mutex_handle = None
+_wake_event_handle = None
+_wake_listener_thread = None
+_start_in_tray = False
 
 SW_HIDE = 0
 SW_SHOWNORMAL = 1
@@ -115,6 +120,11 @@ SM_CXICON = 11
 SM_CYICON = 12
 SM_CXSMICON = 49
 SM_CYSMICON = 50
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+INFINITE = 0xFFFFFFFF
+WAIT_OBJECT_0 = 0
+ASFW_ANY = 0xFFFFFFFF
 
 LRESULT = ctypes.c_ssize_t
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -157,6 +167,18 @@ if platform.system() == "Windows":
     _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     _kernel32.SetConsoleTitleW.argtypes = [wintypes.LPCWSTR]
     _kernel32.SetConsoleTitleW.restype = wintypes.BOOL
+    _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateEventW.restype = wintypes.HANDLE
+    _kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.OpenEventW.restype = wintypes.HANDLE
+    _kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    _kernel32.SetEvent.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
 
     _user32.IsWindow.argtypes = [wintypes.HWND]
     _user32.IsWindow.restype = wintypes.BOOL
@@ -238,6 +260,8 @@ if platform.system() == "Windows":
     _user32.DestroyIcon.restype = wintypes.BOOL
     _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
 
     try:
         _set_thread_dpi_ctx = _user32.SetThreadDpiAwarenessContext
@@ -432,9 +456,9 @@ def _resolve_console_hwnd(allow_probe=False):
         if raw_hwnd and _user32.IsWindow(raw_hwnd):
             root = _user32.GetAncestor(raw_hwnd, GA_ROOTOWNER)
             candidate = root if (root and _user32.IsWindow(root)) else raw_hwnd
-            if _is_real_visible_window(candidate):
-                cls = _get_window_class(candidate)
-                if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+            cls = _get_window_class(candidate)
+            if cls in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"):
+                if _is_real_visible_window(candidate) or (_hidden_to_tray and cls == "ConsoleWindowClass"):
                     return candidate
 
         wt_pids = _get_ancestor_wt_pids()
@@ -631,6 +655,134 @@ def cleanup_console_icon():
         _prev_hicon_small = None
         _prev_hicon_big = None
         _console_icon_hwnd = None
+
+
+def _compute_instance_hash():
+    normalized = os.path.abspath(PROJECT_ROOT).replace("/", "\\").rstrip("\\").lower()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def _get_instance_sync_names():
+    h = _compute_instance_hash()
+    return f"Local\\JarvisOSAgent_Mutex_{h}", f"Local\\JarvisOSAgent_Wake_{h}"
+
+
+def _signal_existing_instance_wake():
+    if platform.system() != "Windows" or not _kernel32 or not _user32:
+        return False
+    _, wake_name = _get_instance_sync_names()
+    h_ev = None
+    try:
+        h_ev = _kernel32.OpenEventW(EVENT_MODIFY_STATE, False, wake_name)
+        if not h_ev:
+            return False
+        _user32.AllowSetForegroundWindow(ASFW_ANY)
+        return bool(_kernel32.SetEvent(h_ev))
+    except Exception:
+        return False
+    finally:
+        if h_ev:
+            try:
+                _kernel32.CloseHandle(h_ev)
+            except Exception:
+                pass
+
+
+def _acquire_single_instance_mutex(silent_wake=False):
+    global _instance_mutex_handle
+    if platform.system() != "Windows" or not _kernel32:
+        return True
+    mutex_name, _ = _get_instance_sync_names()
+    try:
+        h_mutex = _kernel32.CreateMutexW(None, False, mutex_name)
+        if not h_mutex:
+            return True
+        last_err = ctypes.get_last_error()
+        if last_err == ERROR_ALREADY_EXISTS:
+            try:
+                _kernel32.CloseHandle(h_mutex)
+            except Exception:
+                pass
+            if not silent_wake:
+                _signal_existing_instance_wake()
+            return False
+        _instance_mutex_handle = h_mutex
+        return True
+    except Exception:
+        return True
+
+
+def _start_wake_event_listener():
+    global _wake_event_handle, _wake_listener_thread
+    if platform.system() != "Windows" or not _kernel32:
+        return
+    if _wake_event_handle:
+        return
+    _, wake_name = _get_instance_sync_names()
+    try:
+        h_ev = _kernel32.CreateEventW(None, False, False, wake_name)
+        if not h_ev:
+            return
+        _wake_event_handle = h_ev
+
+        def _wake_worker():
+            while _is_running and not _shutdown_started and _wake_event_handle:
+                res = _kernel32.WaitForSingleObject(_wake_event_handle, INFINITE)
+                if not _is_running or _shutdown_started:
+                    break
+                if res == WAIT_OBJECT_0:
+                    try:
+                        restore_console()
+                    except Exception:
+                        pass
+                else:
+                    break
+
+        _wake_listener_thread = threading.Thread(target=_wake_worker, daemon=True, name="JarvisWakeListener")
+        _wake_listener_thread.start()
+    except Exception:
+        pass
+
+
+def _cleanup_instance_sync_handles():
+    global _instance_mutex_handle, _wake_event_handle, _wake_listener_thread
+    if platform.system() != "Windows" or not _kernel32:
+        return
+    h_ev = _wake_event_handle
+    _wake_event_handle = None
+    if h_ev:
+        try:
+            _kernel32.SetEvent(h_ev)
+        except Exception:
+            pass
+        try:
+            _kernel32.CloseHandle(h_ev)
+        except Exception:
+            pass
+    h_mutex = _instance_mutex_handle
+    _instance_mutex_handle = None
+    if h_mutex:
+        try:
+            _kernel32.CloseHandle(h_mutex)
+        except Exception:
+            pass
+    _wake_listener_thread = None
+
+
+def _is_shared_terminal_session():
+    try:
+        import psutil
+        proc = psutil.Process(os.getpid())
+        for parent in proc.parents():
+            try:
+                name = (parent.name() or "").lower()
+                if name in ("cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe"):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
 
 
 def disable_quickedit():
@@ -965,7 +1117,9 @@ def shutdown_jarvis(reason="Shutdown signal received", exit_code=0):
         _tray_ready = False
 
     _stop_close_button_hook()
-    restore_console()
+    _cleanup_instance_sync_handles()
+    if not _hidden_to_tray or _is_shared_terminal_session():
+        restore_console()
     cleanup_console_icon()
     terminal_ui.show_shutdown(reason)
     logger.info(f"{reason}. Initiating graceful shutdown...")
@@ -1271,6 +1425,10 @@ def start_tray_icon():
         global _tray_ready
         icon.visible = True
         _tray_ready = True
+        if _start_in_tray:
+            target = get_console_hwnd(allow_probe=False)
+            if target and _user32 and _user32.IsWindowVisible(target):
+                hide_console_to_tray(target)
         threading.Thread(target=monitor, daemon=True).start()
         _start_close_button_hook()
 
@@ -1331,6 +1489,7 @@ def run_jarvis():
         from core.main.TelegramRemoteBot import set_telegram_remote_context
     except ImportError as e:
         logger.error(f"Critical module missing: {e}. Please ensure all dependencies are installed.")
+        _cleanup_instance_sync_handles()
         remove_lock_file()
         sys.exit(1)
 
@@ -1522,6 +1681,7 @@ def run_jarvis():
 
 
 def main() -> None:
+    global _start_in_tray, _hidden_to_tray, _console_hwnd, _last_hidden_hwnd
     try:
         if handle_cli_commands():
             sys.exit(0)
@@ -1529,23 +1689,40 @@ def main() -> None:
         logger.info("Operation cancelled by user.")
         sys.exit(0)
 
+    cli_args = [arg.strip().lower() for arg in sys.argv[1:]]
+    _start_in_tray = "--tray" in cli_args
+
+    if not _acquire_single_instance_mutex(silent_wake=_start_in_tray):
+        sys.exit(0)
+
     if is_jarvis_running():
-        logger.error("Jarvis is ALREADY running in another terminal window!")
-        logger.error("Please close the existing Jarvis instance before starting a new one.")
+        _cleanup_instance_sync_handles()
+        if not _start_in_tray:
+            logger.error("Jarvis is ALREADY running in another terminal window!")
+            logger.error("Please close the existing Jarvis instance before starting a new one.")
         sys.exit(1)
 
     lock_console_window()
     create_lock_file()
+    _start_wake_event_listener()
 
     set_terminal_title("Jarvis")
     if platform.system() == "Windows":
-        hwnd = get_console_hwnd(allow_probe=True)
+        if _start_in_tray:
+            _hidden_to_tray = True
+        hwnd = get_console_hwnd(allow_probe=not _start_in_tray)
+        if _start_in_tray and hwnd:
+            _console_hwnd = hwnd
+            _last_hidden_hwnd = hwnd
         apply_console_icon(hwnd)
         try:
             import pystray
             from PIL import Image
             threading.Thread(target=start_tray_icon, daemon=True).start()
         except ImportError:
+            if _start_in_tray:
+                _start_in_tray = False
+                restore_console()
             logger.warning("System tray disabled: 'pystray' or 'Pillow' is not installed. Run 'pip install pystray pillow'.")
             terminal_ui.show_notice("System Tray", "pystray/Pillow missing — run pip install pystray pillow", level="warning")
 

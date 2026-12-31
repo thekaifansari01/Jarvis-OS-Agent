@@ -491,6 +491,7 @@ def show_help_menu() -> None:
 
 USAGE:
     jarvis                     Start Jarvis AI Voice Assistant
+    jarvis --tray              Start Jarvis silently minimized to system tray
     jarvis --verbose | -v      Start with curated telemetry (thoughts, timings, retries)
     jarvis --debug             Start with full raw logger output in console
     jarvis no_wake             Start in text-only / hotkey mode without wake word
@@ -511,6 +512,7 @@ LIVE LOG VIEWER (Works While Jarvis Is Running):
     jarvis logs --grep <keyword> -n <lines>              Search logs with custom tail count
 
 UPDATE & SYSTEM MAINTENANCE:
+    jarvis startup --on | --off | --status               Manage silent tray auto-start on Windows login
     jarvis update                                        Check and apply updates
     jarvis update --check                                Check for updates without installing
     jarvis update --channel <stable|edge|pinned>         Switch release channel
@@ -1166,6 +1168,66 @@ def _handle_update_command(raw_args: list[str]) -> None:
         sys.exit(1)
 
 
+def _handle_startup_command(non_dev_args: list[str]) -> None:
+    if platform.system() != "Windows":
+        logger.error("Windows auto-start management is only supported on Windows.")
+        return
+
+    import winreg
+
+    run_key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    value_name = "Jarvis"
+    action_flags = [a for a in non_dev_args if a != "startup"]
+
+    if not action_flags or any(k in action_flags for k in ("--status", "status")):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key_path, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, value_name)
+                if val:
+                    logger.info("Windows Auto-Start : ENABLED")
+                    logger.info(f"Command            : {val}")
+                    return
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.error(f"Could not read Windows startup status: {e}")
+            return
+        logger.info("Windows Auto-Start : DISABLED")
+        return
+
+    if any(k in action_flags for k in ("--on", "on", "--enable", "enable")):
+        candidates = [
+            os.path.join(PROJECT_ROOT, "Data", "bin", "jarvis.exe"),
+            os.path.join(PROJECT_ROOT, ".venv", "Scripts", "jarvis.exe"),
+        ]
+        launcher_exe = next((p for p in candidates if os.path.exists(p)), None)
+        if not launcher_exe:
+            logger.error("Launcher 'jarvis.exe' not found. Run 'SetupRegistry.py' first.")
+            return
+        cmd_value = f'"{launcher_exe}" --tray'
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key_path) as key:
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, cmd_value)
+            logger.info("SUCCESS: Windows Auto-Start ENABLED (Jarvis will start silently in system tray on login).")
+            logger.info(f"Registered command: {cmd_value}")
+        except Exception as e:
+            logger.error(f"Failed to enable Windows Auto-Start: {e}")
+        return
+
+    if any(k in action_flags for k in ("--off", "off", "--disable", "disable")):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key_path, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, value_name)
+            logger.info("SUCCESS: Windows Auto-Start DISABLED.")
+        except FileNotFoundError:
+            logger.info("Windows Auto-Start is already DISABLED.")
+        except Exception as e:
+            logger.error(f"Failed to disable Windows Auto-Start: {e}")
+        return
+
+    logger.warning("Usage: jarvis startup --on | jarvis startup --off | jarvis startup --status")
+
+
 def _handle_uninstall_command(raw_args: list[str]) -> None:
     if platform.system() != "Windows":
         logger.error("Automated PowerShell uninstaller is only supported on Windows.")
@@ -1188,14 +1250,18 @@ def _handle_uninstall_command(raw_args: list[str]) -> None:
     except Exception:
         temp_script = script_path
 
+    home_dir = os.path.expanduser("~")
+    try:
+        os.chdir(home_dir)
+    except Exception:
+        pass
+
     cmd = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", temp_script, "-InstallPath", PROJECT_ROOT]
     try:
-        res = subprocess.run(cmd, cwd=os.path.expanduser("~"))
-        os._exit(res.returncode)
-    except KeyboardInterrupt:
-        print()
-        logger.info("Uninstallation cancelled by user.")
-        os._exit(130)
+        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        subprocess.Popen(cmd, cwd=home_dir, creationflags=creationflags)
+        logger.info("Uninstaller launched in a separate window.")
+        os._exit(0)
     except Exception as e:
         logger.error(f"Failed to execute uninstaller: {e}")
         os._exit(1)
@@ -1491,7 +1557,7 @@ def handle_cli_commands() -> bool:
         _handle_mcp_command(raw_args)
         return True
 
-    dev_flags = {"test_jarvis", "no_wake", "--debug", "debug", "--verbose", "-v"}
+    dev_flags = {"test_jarvis", "no_wake", "--debug", "debug", "--verbose", "-v", "--tray"}
     non_dev_raw = [
         a for a in raw_args if a.lower() not in dev_flags and not a.lower().startswith("voice=")
     ]
@@ -1512,7 +1578,7 @@ def handle_cli_commands() -> bool:
         show_help_menu()
         return True
 
-    subcommands = {"login", "logout", "memory", "reset", "bot", "mcp", "update", "uninstall", "logs"}
+    subcommands = {"login", "logout", "memory", "reset", "bot", "mcp", "update", "uninstall", "logs", "startup"}
     matched_subcommands = [cmd for cmd in non_dev_args if cmd in subcommands]
 
     if not matched_subcommands:
@@ -1535,6 +1601,9 @@ def handle_cli_commands() -> bool:
             "--rollback": "jarvis update --rollback",
             "rollback": "jarvis update --rollback",
             "--uninstall": "jarvis uninstall",
+            "--startup": "jarvis startup --status",
+            "autostart": "jarvis startup --on",
+            "--autostart": "jarvis startup --on",
         }
         logger.error("Invalid command. Type 'jarvis --help' to view the available commands.")
         for arg in non_dev_args:
@@ -1568,6 +1637,10 @@ def handle_cli_commands() -> bool:
 
     if primary_cmd == "logs":
         _handle_logs_command(non_dev_raw)
+        return True
+
+    if primary_cmd == "startup":
+        _handle_startup_command(non_dev_args)
         return True
 
     if is_jarvis_running():

@@ -139,7 +139,7 @@ function Update-SessionPath {
                 if ($normalizedExclude -and ($expanded -eq $normalizedExclude -or $expanded.StartsWith($normalizedExclude + '\'))) {
                     continue
                 }
-                if ($expanded -match '\\\.venv\\scripts$' -and $expanded -match 'jarvis') {
+                if (($expanded -match '\\\.venv\\scripts$' -or $expanded -match '\\data\\bin$') -and $expanded -match 'jarvis') {
                     continue
                 }
                 if (-not $seen.ContainsKey($expanded)) {
@@ -439,6 +439,8 @@ function Remove-GlobalCliRegistration {
 
     if ($TargetDir) {
         $shimLocations += @(
+            (Join-Path $TargetDir "Data\bin\jarvis.exe"),
+            (Join-Path $TargetDir "Data\bin\jarvis.exe.old"),
             (Join-Path $TargetDir ".venv\Scripts\jarvis.exe"),
             (Join-Path $TargetDir ".venv\Scripts\jarvis-script.py"),
             (Join-Path $TargetDir ".venv\Scripts\jarvis.cmd"),
@@ -488,6 +490,27 @@ function Remove-GlobalCliRegistration {
             }
         }
     }
+
+    $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (Test-Path $runKeyPath) {
+        try {
+            $runProps = Get-ItemProperty -Path $runKeyPath -Name "Jarvis" -ErrorAction SilentlyContinue
+            if ($null -ne $runProps) {
+                Remove-ItemProperty -Path $runKeyPath -Name "Jarvis" -Force -ErrorAction SilentlyContinue
+                Write-Success "Removed Windows Auto-Start entry (Run\\Jarvis)."
+            }
+        } catch {}
+    }
+
+    $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Jarvis.lnk"
+    if (Test-Path $startMenuLnk) {
+        Remove-Item -Path $startMenuLnk -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path $startMenuLnk)) {
+            Write-Success "Removed Start Menu shortcut: $startMenuLnk"
+        } else {
+            Write-Fail "Could not remove Start Menu shortcut: $startMenuLnk"
+        }
+    }
 }
 
 function Remove-PathEntries {
@@ -520,14 +543,13 @@ function Remove-PathEntries {
             }
         }
 
-        if (-not $shouldRemove -and $expanded -match '\\\.venv\\scripts$' -and $expanded -match 'jarvis') {
+        if (-not $shouldRemove -and ($expanded -match '\\\.venv\\scripts$' -or $expanded -match '\\data\\bin$') -and $expanded -match 'jarvis') {
             $shouldRemove = $true
         }
 
-        if (-not $shouldRemove -and $expanded -match '\\\.venv\\scripts$') {
-            $grandParent = $expanded.Substring(0, $expanded.Length - '\scripts'.Length)
-            $grandParent = $grandParent.Substring(0, $grandParent.Length - '\.venv'.Length)
-            if ($grandParent -and (Test-Path (Join-Path $grandParent "JarvisProtocol.py") -ErrorAction SilentlyContinue)) {
+        if (-not $shouldRemove -and ($expanded -match '\\\.venv\\scripts$' -or $expanded -match '\\data\\bin$')) {
+            $grandParent = Split-Path -Parent (Split-Path -Parent $expanded)
+            if ($grandParent -and ((Test-Path (Join-Path $grandParent "JarvisProtocol.py") -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $grandParent "SetupRegistry.py") -ErrorAction SilentlyContinue))) {
                 $shouldRemove = $true
             }
         }
@@ -553,6 +575,7 @@ function Remove-PathEntries {
 }
 
 $script:DeferredCleanupScheduled = $false
+$script:PendingDeferredDeletePath = $null
 
 function Remove-DirectoryTreeForce {
     param([string]$PathToRemove, [switch]$AllowDeferred)
@@ -585,11 +608,9 @@ function Remove-DirectoryTreeForce {
     }
 
     if ((Test-Path $fullPath) -and $AllowDeferred) {
-        try {
-            Start-Process -FilePath "cmd.exe" -ArgumentList "/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q `"$fullPath`" 2>nul & rmdir /s /q `"\\?\$fullPath`" 2>nul" -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-            $script:DeferredCleanupScheduled = $true
-            return $true
-        } catch {}
+        $script:DeferredCleanupScheduled = $true
+        $script:PendingDeferredDeletePath = $fullPath
+        return $true
     }
 
     return (-not (Test-Path $fullPath))
@@ -601,6 +622,25 @@ function Test-UninstallComplete {
 
     if (Test-Path "HKCU:\Software\Classes\jarvis") {
         $issues += "URL protocol 'jarvis://' is still registered in the registry."
+    }
+
+    if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\jarvis.exe") {
+        $issues += "App Paths entry for 'jarvis.exe' is still registered."
+    }
+
+    $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (Test-Path $runKeyPath) {
+        try {
+            $runProps = Get-ItemProperty -Path $runKeyPath -Name "Jarvis" -ErrorAction SilentlyContinue
+            if ($null -ne $runProps) {
+                $issues += "Windows Auto-Start entry (Run\\Jarvis) is still present."
+            }
+        } catch {}
+    }
+
+    $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Jarvis.lnk"
+    if (Test-Path $startMenuLnk) {
+        $issues += "Start Menu shortcut still exists: $startMenuLnk"
     }
 
     if ($InstallPath -and (Test-Path $InstallPath) -and -not $script:DeferredCleanupScheduled) {
@@ -765,6 +805,14 @@ function Uninstall-Jarvis {
     Write-Host "     J.A.R.V.I.S. OS Agent Uninstalled Successfully!      " -ForegroundColor Green
     Write-Host "==========================================================" -ForegroundColor Green
     Write-Host ""
+    if ($script:DeferredCleanupScheduled -and $script:PendingDeferredDeletePath -and (Test-Path $script:PendingDeferredDeletePath)) {
+        Write-Warn "Deferred cleanup queued for $($script:PendingDeferredDeletePath) once this window closes."
+        try {
+            $deferredTarget = $script:PendingDeferredDeletePath
+            Start-Process -FilePath "cmd.exe" -ArgumentList "/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q `"$deferredTarget`" 2>nul & rmdir /s /q `"\\?\$deferredTarget`" 2>nul" -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+    }
+
     Write-Host "  Please open a NEW terminal window to apply PATH changes." -ForegroundColor Cyan
     Write-Host ""
 }

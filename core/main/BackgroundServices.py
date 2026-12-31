@@ -9,6 +9,7 @@ import threading
 import urllib.request
 from dotenv import load_dotenv
 from core.utils.ProcessManager import proc_manager
+from core.utils.shutdown import is_shutdown
 from core.voice.stt_status import exit_stt_popup
 from core.ui.terminalUi import terminal_ui
 from core.main.TelegramRemoteBot import (
@@ -30,6 +31,7 @@ _rag_dashboard_active = False
 _rag_engine_init_started = False
 _telegram_remote_init_started = False
 _portal_process = None
+_portal_lock = threading.Lock()
 
 
 def _get_base_dir() -> str:
@@ -305,57 +307,72 @@ def is_mobile_bridge_running() -> bool:
 
 def start_unified_portal():
     global _portal_process
-    if is_unified_portal_running():
+    if is_shutdown():
         return
-
-    stop_unified_portal()
-
-    rag_port = None
-    deadline = time.time() + 20.0
-    while time.time() < deadline:
-        try:
-            from core.brain.Indexer.dashboard import get_dashboard_port
-            p = get_dashboard_port()
-            if p:
-                rag_port = p
-                break
-        except Exception:
-            pass
-        time.sleep(0.5)
-
-    if not rag_port:
-        logging.warning("Unified portal: RAG dashboard port unavailable — skipping start.")
-        terminal_ui.set_service_status("unified_portal", "skipped", "rag unavailable")
+    if not _portal_lock.acquire(blocking=False):
         return
-
-    mobile_port = 8090
-    terminal_ui.set_service_status("unified_portal", "starting", "binding :8000")
-
     try:
-        base_dir = _get_base_dir()
-        portal_module_file = os.path.join(base_dir, "core", "ui", "UnifiedPortal", "portal.py")
-        if not os.path.exists(portal_module_file):
-            logging.warning(f"Unified portal: portal.py not found at {portal_module_file}")
-            terminal_ui.set_service_status("unified_portal", "skipped", "missing")
+        if is_unified_portal_running():
             return
 
-        _portal_process = _spawn_with_log(
-            [
-                sys.executable, "-m", "core.ui.UnifiedPortal.portal",
-                "--rag-port", str(rag_port),
-                "--mobile-port", str(mobile_port),
-                "--portal-port", "8000",
-            ],
-            "portal.log",
-            cwd=base_dir,
-            use_python_env=True,
-        )
-        logging.info(f"Unified portal started at http://127.0.0.1:8000 (RAG: {rag_port}, Mobile: {mobile_port})")
-        terminal_ui.set_portal_url("http://127.0.0.1:8000")
-        terminal_ui.set_service_status("unified_portal", "ready", "http://127.0.0.1:8000")
-    except Exception as e:
-        logging.error(f"Unified portal start failed: {e}", extra={"ui_shown": True})
-        terminal_ui.set_service_status("unified_portal", "failed", "start error")
+        stop_unified_portal()
+
+        rag_port = None
+        deadline = time.time() + 20.0
+        while time.time() < deadline:
+            if is_shutdown():
+                return
+            try:
+                from core.brain.Indexer.dashboard import get_dashboard_port
+                p = get_dashboard_port()
+                if p:
+                    rag_port = p
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        if is_shutdown():
+            return
+
+        if not rag_port:
+            logging.warning("Unified portal: RAG dashboard port unavailable — skipping start.")
+            terminal_ui.set_service_status("unified_portal", "skipped", "rag unavailable")
+            return
+
+        mobile_port = 8090
+        terminal_ui.set_service_status("unified_portal", "starting", "binding :8000")
+
+        try:
+            base_dir = _get_base_dir()
+            portal_module_file = os.path.join(base_dir, "core", "ui", "UnifiedPortal", "portal.py")
+            if not os.path.exists(portal_module_file):
+                logging.warning(f"Unified portal: portal.py not found at {portal_module_file}")
+                terminal_ui.set_service_status("unified_portal", "skipped", "missing")
+                return
+
+            if is_shutdown():
+                return
+
+            _portal_process = _spawn_with_log(
+                [
+                    sys.executable, "-m", "core.ui.UnifiedPortal.portal",
+                    "--rag-port", str(rag_port),
+                    "--mobile-port", str(mobile_port),
+                    "--portal-port", "8000",
+                ],
+                "portal.log",
+                cwd=base_dir,
+                use_python_env=True,
+            )
+            logging.info(f"Unified portal started at http://127.0.0.1:8000 (RAG: {rag_port}, Mobile: {mobile_port})")
+            terminal_ui.set_portal_url("http://127.0.0.1:8000")
+            terminal_ui.set_service_status("unified_portal", "ready", "http://127.0.0.1:8000")
+        except Exception as e:
+            logging.error(f"Unified portal start failed: {e}", extra={"ui_shown": True})
+            terminal_ui.set_service_status("unified_portal", "failed", "start error")
+    finally:
+        _portal_lock.release()
 
 
 def stop_unified_portal():
@@ -385,15 +402,20 @@ def is_unified_portal_running() -> bool:
 
 def start_rag_engine():
     global _rag_engine_init_started, _rag_engine_initialized
+    if is_shutdown():
+        return
     terminal_ui.set_service_status("rag_engine", "starting", "indexing")
     try:
         from core.brain.RagEngine import rag_engine
+        if is_shutdown():
+            return
         _rag_engine_initialized = True
-        _rag_engine_init_started = True
         logging.info("RAG Engine initialized successfully.")
         terminal_ui.set_service_status("rag_engine", "ready", "loaded")
         start_indexer_dashboard()
         start_unified_portal()
+        if not is_shutdown():
+            _rag_engine_init_started = True
     except Exception as e:
         _rag_engine_init_started = False
         _rag_engine_initialized = False

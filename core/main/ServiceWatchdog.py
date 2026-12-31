@@ -4,6 +4,7 @@ import threading
 import os
 import platform
 from core.ui.terminalUi import terminal_ui
+from core.utils.shutdown import is_shutdown
 from core.main.BackgroundServices import (
     start_agent_panel,
     start_baileys_server,
@@ -128,12 +129,12 @@ class ServiceWatchdog:
         logging.info("Service Watchdog stopped.")
 
     def _monitor_loop(self):
-        if self._stop_event.wait(timeout=10):
+        if self._stop_event.wait(timeout=10) or is_shutdown():
             return
-        while self._is_running and not self._stop_event.is_set():
+        while self._is_running and not self._stop_event.is_set() and not is_shutdown():
             current_time = time.time()
             for service_name, service_data in self.services.items():
-                if not self._is_running or self._stop_event.is_set():
+                if not self._is_running or self._stop_event.is_set() or is_shutdown():
                     break
                 if current_time < service_data["next_retry_time"]:
                     continue
@@ -149,6 +150,8 @@ class ServiceWatchdog:
                             self._skip_log_times[service_name] = current_time
                         continue
                     is_active = service_data["is_running_check"]()
+                    if not self._is_running or self._stop_event.is_set() or is_shutdown():
+                        break
                     if not is_active:
                         if service_data["retries"] >= self.max_retries:
                             logging.warning(

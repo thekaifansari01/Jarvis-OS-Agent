@@ -818,10 +818,28 @@ function Test-Health {
 }
 
 function Test-CliRegistration {
+    param([string]$TargetDir = "")
     try {
         $found = @(& where.exe jarvis 2>$null)
-        return ($found.Count -gt 0)
+        if ($found.Count -eq 0) { return $false }
     } catch { return $false }
+
+    if ($TargetDir -and (Test-Path $TargetDir)) {
+        $srcCs = Join-Path $TargetDir "launcher\JarvisLauncher.cs"
+        $nativeExe = Join-Path $TargetDir "Data\bin\jarvis.exe"
+        if (Test-Path $srcCs) {
+            if (-not (Test-Path $nativeExe)) { return $false }
+            $exeTime = (Get-Item $nativeExe).LastWriteTimeUtc
+            foreach ($dep in @($srcCs, (Join-Path $TargetDir "Data\icons\jarvis.ico"), (Join-Path $TargetDir "Data\icons\jarvis.png"), (Join-Path $TargetDir "SetupRegistry.py"))) {
+                if ((Test-Path $dep) -and ((Get-Item $dep).LastWriteTimeUtc -gt $exeTime)) {
+                    return $false
+                }
+            }
+        }
+        $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Jarvis.lnk"
+        if (-not (Test-Path $startMenuLnk)) { return $false }
+    }
+    return $true
 }
 
 function Register-Cli {
@@ -838,7 +856,7 @@ function Register-Cli {
     }
     Push-Location $TargetDir
     try {
-        & $venvPython $registryScript 2>&1 | Out-Null
+        & $venvPython $registryScript --non-interactive 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Write-Warn "SetupRegistry.py returned exit code $LASTEXITCODE."
             return $false
@@ -848,7 +866,7 @@ function Register-Cli {
     }
     Update-SessionPath
     Broadcast-EnvironmentChange
-    Write-Success "CLI registration refreshed."
+    Write-Success "CLI registration and launcher refreshed."
     return $true
 }
 
@@ -898,6 +916,9 @@ function Invoke-Rollback {
         $StateToRestore.npm_hash = $npmSync.NewHash
         $StateToRestore.last_rollback_at = (Get-Date).ToUniversalTime().ToString("o")
         [void](Write-StateFile -TargetDir $TargetDir -State $StateToRestore)
+    }
+    if (-not (Test-CliRegistration -TargetDir $TargetDir)) {
+        [void](Register-Cli -TargetDir $TargetDir)
     }
     Write-Success "Rollback completed."
     return $true
@@ -1360,8 +1381,8 @@ function Update-Jarvis {
         }
         Write-Success "Health check passed."
 
-        if (-not (Test-CliRegistration)) {
-            Write-Info "Global CLI shim missing; re-registering..."
+        if (-not (Test-CliRegistration -TargetDir $installPath)) {
+            Write-Info "Launcher or CLI registration outdated; refreshing..."
             [void](Register-Cli -TargetDir $installPath)
         }
 
