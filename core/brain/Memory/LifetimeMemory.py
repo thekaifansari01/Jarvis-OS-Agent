@@ -77,6 +77,8 @@ class LifetimeMemoryEngine:
     ):
         if store is not None:
             self._store = store
+            if store is memory_store:
+                self._store.preload_embedder()
         elif db_path is not None or embedder is not None:
             target = Path(db_path).with_name("memories.jsonl") if db_path else "Data/jarvis_memory/memories.jsonl"
             self._store = UnifiedMemoryStore(store_path=target, embedder=embedder)

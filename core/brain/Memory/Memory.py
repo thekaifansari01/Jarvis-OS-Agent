@@ -333,12 +333,26 @@ class ContextMemory:
                         {"role": "user", "content": user_prompt},
                     ],
                     "temperature": 0.0,
-                    "max_tokens": max_tokens,
+                    "max_tokens": max(max_tokens, 1400),
                 }
+                ep_low = str(LTM_EXTRACTION_ENDPOINT or "").lower()
+                mod_low = str(LTM_EXTRACTION_MODEL or "").lower()
+                if "api.groq.com" in ep_low:
+                    if "gpt-oss" in mod_low:
+                        req_kwargs["extra_body"] = {"reasoning_effort": "low"}
+                    elif "qwen" in mod_low:
+                        req_kwargs["extra_body"] = {"reasoning_effort": "none"}
                 if use_json_mode:
                     req_kwargs["response_format"] = {"type": "json_object"}
                 response = self.ltm_client.chat.completions.create(**req_kwargs)
-                raw_text = (response.choices[0].message.content or "").strip()
+                msg_obj = response.choices[0].message
+                raw_text = (getattr(msg_obj, "content", None) or "").strip()
+                if not raw_text:
+                    raw_text = (
+                        getattr(msg_obj, "reasoning_content", None)
+                        or getattr(msg_obj, "reasoning", None)
+                        or ""
+                    ).strip()
                 logger.info(f"Memory LLM output (first 600 chars): {raw_text[:600]}")
                 try:
                     return self._safe_parse_extraction_json(raw_text)

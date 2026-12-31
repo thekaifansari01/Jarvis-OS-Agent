@@ -428,9 +428,9 @@ class UnifiedMemoryStore:
 
                 include = False
                 if rec_kind == norm_kind:
-                    if sim >= 0.62:
+                    if sim >= 0.72:
                         include = True
-                    elif shared_entity and sim >= 0.48:
+                    elif shared_entity and sim >= 0.56:
                         include = True
                     elif norm_kind == "fact" and has_email and bool(_EMAIL_RE.search(rec_text)):
                         if not non_user_entities or shared_entity:
@@ -488,53 +488,58 @@ class UnifiedMemoryStore:
         else:
             vec = _to_unit_vector(embedding)
 
+        result = None
         with self._lock:
             for ex in self.records:
                 if ex.get("status") != "active":
                     continue
                 if ex.get("text", "").strip().lower() == clean_text.lower():
-                    return self._reinforce_locked(
+                    result = self._reinforce_locked(
                         ex,
                         confidence=conf_val,
                         tier=norm_tier,
                         entities=norm_entities,
                         source_message=source_message,
                     )
+                    break
                 if vec is not None and ex.get("_embedding") is not None and ex.get("kind") == norm_kind:
                     if _cosine_sim(vec, ex["_embedding"]) >= 0.96:
-                        return self._reinforce_locked(
+                        result = self._reinforce_locked(
                             ex,
                             confidence=conf_val,
                             tier=norm_tier,
                             entities=norm_entities,
                             source_message=source_message,
                         )
+                        break
 
-            now_iso = datetime.now().isoformat()
-            new_id = f"mem_{uuid.uuid4().hex[:8]}"
-            entry = {
-                "id": new_id,
-                "text": clean_text,
-                "kind": norm_kind,
-                "tier": norm_tier,
-                "entities": norm_entities,
-                "confidence": conf_val,
-                "evidence_count": 1,
-                "status": "active",
-                "superseded_by": "",
-                "source_message": str(source_message or "").strip()[:300],
-                "created_at": now_iso,
-                "updated_at": now_iso,
-                "_embedding": vec,
-            }
-            self.records.append(entry)
-            self._rebuild_indexes_locked()
-            logger.info(
-                f"MemoryStore ADDED [id={new_id} | {norm_kind}/{norm_tier}]: '{clean_text[:80]}'"
-            )
+            if result is None:
+                now_iso = datetime.now().isoformat()
+                new_id = f"mem_{uuid.uuid4().hex[:8]}"
+                entry = {
+                    "id": new_id,
+                    "text": clean_text,
+                    "kind": norm_kind,
+                    "tier": norm_tier,
+                    "entities": norm_entities,
+                    "confidence": conf_val,
+                    "evidence_count": 1,
+                    "status": "active",
+                    "superseded_by": "",
+                    "source_message": str(source_message or "").strip()[:300],
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                    "_embedding": vec,
+                }
+                self.records.append(entry)
+                self._rebuild_indexes_locked()
+                logger.info(
+                    f"MemoryStore ADDED [id={new_id} | {norm_kind}/{norm_tier}]: '{clean_text[:80]}'"
+                )
+                result = {k: v for k, v in entry.items() if not k.startswith("_")}
 
         self.save()
-        return {k: v for k, v in entry.items() if not k.startswith("_")}
+        return result
 
     def _reinforce_locked(
         self,

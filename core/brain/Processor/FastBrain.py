@@ -1868,6 +1868,13 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             and (not is_proactive_reveal)
             and (not is_canvas_studio)
         )
+        if is_pure_statement:
+            stmt_hist = list(recent_messages[-2:])
+            while stmt_hist and stmt_hist[0].get("role") != "user":
+                stmt_hist.pop(0)
+            while stmt_hist and stmt_hist[-1].get("role") != "assistant":
+                stmt_hist.pop()
+            recent_messages = stmt_hist
         is_draw_only_snapshot = (
             is_draw_intent
             and (not _needs_screen_context(combined_query))
@@ -1973,6 +1980,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             user_block_parts.append(initial_screen_block)
         if english_query and english_query.lower() != raw_command.strip().lower() and (not raw_command.isascii()):
             user_block_parts.append(f"[CLEAN_INTENT]\nInterpreted user intent: {english_query}")
+        if is_pure_statement:
+            user_block_parts.append(
+                "[STATEMENT_MODE]\n"
+                "The user is only sharing or updating a personal fact or preference. "
+                "Acknowledge concisely in 1 short sentence. Do NOT generate code, HTML, or repeat earlier tasks."
+            )
         user_block_parts.append(f"[USER MESSAGE]\n{raw_command}")
 
         if is_visual_qa and has_vision_provider():
