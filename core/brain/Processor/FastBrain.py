@@ -26,6 +26,7 @@ from core.brain.config import (
     FAST_GUI_MAX_STEPS,
     FAST_GUI_VISION_MODE,
     FAST_PREWARM_ENABLED,
+    DEEPGRAM_TTS_STREAMING_ENABLED,
     LIVE_VISION_ENABLED,
     LIVE_VISION_TTL_SECONDS,
     PRIMARY_API_KEY,
@@ -60,9 +61,9 @@ FAST_SEARCH_SUMMARY_PROMPT = (
     "You are Jarvis, an ultra-fast, sharp, witty AI assistant built by Kaif Ansari (Mindly). "
     "Answer the user's query using ONLY the provided [LIVE FACTS] and current time context. "
     "RULES: "
-    "1. Strictly natural Hinglish/English (Roman script, NO Devanagari). "
+    "1. Match the user's language naturally: for Hindi/Hinglish, write Hindi words in Devanagari and keep English words, names, units, and numbers in English (never Romanized Hindi, never bookish Hindi); for pure English, reply in pure English. "
     "2. Start with EXACTLY ONE emotion tag (e.g., [cheerful], [calm], [focused]). "
-    "3. Keep it ultra-crisp: strictly 2-3 short, voice-friendly lines with the exact key numbers/facts. "
+    "3. Keep it ultra-crisp: strictly 2-3 short, conversational, voice-friendly lines with the exact key numbers/facts. "
     "4. No URLs, no markdown tables, no source tags, and never say you searched the web."
 )
 
@@ -116,7 +117,7 @@ _DRAW_INTENT_RE = re.compile(
 )
 
 _HALLUCINATED_ACTION_RE = re.compile(
-    r"\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|kar\s+raha|kar\s+rahi|maar\s+diy[ae]|de\s+diy[ae]|"
+    r"(?:\b(ho\s+gay[aei]|kar\s+diy[ae]|kardiy[ae]|kar\s+di|kar\s+raha|kar\s+rahi|maar\s+diy[ae]|de\s+diy[ae]|"
     r"laga\s+diy[ae]|laga\s+di|hata\s+diy[ae]|hata\s+di|bana\s+diy[ae]|bana\s+di|bna\s+diy[ae]|"
     r"khol\s+diy[ae]|khol\s+di|khol\s+raha|khol\s+rahi|band\s+kar\s+diy[ae]|band\s+kar\s+di|band\s+kar\s+raha|"
     r"chala\s+diy[ae]|chala\s+raha|set\s+kar\s+diy[ae]|set\s+kar\s+raha|badha\s+diy[ae]|badha\s+raha|"
@@ -128,32 +129,42 @@ _HALLUCINATED_ACTION_RE = re.compile(
     r"clicked|clicking|typed|typing|pressed|pressing|scrolled|scrolling|"
     r"launched|launching|opening|opened|closing|closed|muted|muting|unmuted|unmuting|"
     r"switched|switching|navigating|submitted|locked|locking|saved|captured|capturing|"
-    r"playing|done\s+bhai|done\s+sir)\b",
+    r"playing|done\s+bhai|done\s+sir)\b|"
+    r"(?:हो\s+गय[ाेई]|कर\s+दिय[ाे]|कर\s+दी|कर\s+रह[ाेई]|लगा\s+दिय[ाे]|हटा\s+दिय[ाे]|बना\s+दिय[ाे]|"
+    r"खोल\s+दिय[ाे]|खोल\s+रह[ाेई]|बंद\s+कर\s+दिय[ाे]|बंद\s+कर\s+रह[ाेई]|चला\s+दिय[ाे]|"
+    r"बढ़ा\s+दिय[ाे]|कम\s+कर\s+दिय[ाे]|भेज\s+रह[ाेई]|handoff\s+कर\s+रह[ाेई]|done\s+भाई))",
     re.IGNORECASE,
 )
 
 _EXPLICIT_FAKE_EXECUTION_RE = re.compile(
-    r"\b(agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|handoff\s+kar\s+rah[aei]|"
+    r"(?:\b(agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|handoff\s+kar\s+rah[aei]|"
     r"live\s+(?:screen\s+)?vision\s+(?:off|on|band|chalu)\s+kar\s+diy[ae]|"
     r"save\s+(?:as\s+)?dialog\s+khol\s+rah[aei]|"
     r"(?:notepad|chrome|brave|vscode|spotify|calculator|paint|cmd|terminal)\s+(?:khol|band\s+kar)\s+(?:rah[aei]|diy[ae])|"
     r"(?:rectangle|circle|box|arrow|highlight|spotlight)\s+(?:draw|mark|laga|bana)\s+(?:kar\s+)?diy[ae]|"
-    r"draw\s+kar\s+diy[ae]|mark\s+kar\s+diy[ae]|click\s+kar\s+diy[ae]|type\s+kar\s+diy[ae])\b",
+    r"draw\s+kar\s+diy[ae]|mark\s+kar\s+diy[ae]|click\s+kar\s+diy[ae]|type\s+kar\s+diy[ae])\b|"
+    r"(?:agentic\s+(?:brain\s+)?को\s+(?:दे|भेज)\s+रह[ाेई]|handoff\s+कर\s+रह[ाेई]|"
+    r"live\s+(?:screen\s+)?vision\s+(?:off|on|बंद|चालू)\s+कर\s+दिय[ाे]|"
+    r"save\s+(?:as\s+)?dialog\s+खोल\s+रह[ाेई]|"
+    r"(?:notepad|chrome|brave|vscode|spotify|calculator|paint|cmd|terminal)\s+(?:खोल|बंद\s+कर)\s+(?:रह[ाेई]|दिय[ाे])|"
+    r"(?:draw|mark|click|type)\s+कर\s+दिय[ाे]))",
     re.IGNORECASE,
 )
 
 _FAKE_ESCALATION_RE = re.compile(
-    r"\b(agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|"
-    r"handoff\s+kar\s+rah[aei]|fast\s+brain\s+ke\s+scope\s+se\s+bahar)\b",
+    r"(?:\b(agentic\s+(?:brain\s+)?ko\s+(?:de|bhej)\s+rah[aei]|hand(?:ing)?\s+off\s+to\s+agentic|"
+    r"handoff\s+kar\s+rah[aei]|fast\s+brain\s+ke\s+scope\s+se\s+bahar)\b|"
+    r"(?:agentic\s+(?:brain\s+)?को\s+(?:दे|भेज)\s+रह[ाेई]|handoff\s+कर\s+रह[ाेई]|fast\s+brain\s+के\s+scope\s+से\s+बाहर))",
     re.IGNORECASE,
 )
 
 _STALLING_ACTION_RE = re.compile(
-    r"\b(let\s+me\s+(?:fix|click|try|do|tap|press|type|unstar|star|open|close|scroll|select|retry)|"
+    r"(?:\b(let\s+me\s+(?:fix|click|try|do|tap|press|type|unstar|star|open|close|scroll|select|retry)|"
     r"i(?:'ll|\s+will)\s+(?:fix|click|try|do|tap|press|type|unstar|star|open|close|scroll|select|retry)|"
     r"missed\s+the\s+(?:coordinates|element|button|target)|"
     r"abhi\s+(?:kar|fix|click|unstar|star|type)\s+rah[aei]|"
-    r"right\s+now\s*[.!]*$|ek\s+second\s+ruk(?:na|o)?|one\s+second\s*[.!]*$)\b",
+    r"right\s+now\s*[.!]*$|ek\s+second\s+ruk(?:na|o)?|one\s+second\s*[.!]*$)\b|"
+    r"(?:अभी\s+(?:कर|fix|click|unstar|star|type)\s+रह[ाेई]|एक\s+second\s+रुक(?:ना|ो)?))",
     re.IGNORECASE,
 )
 
@@ -807,7 +818,7 @@ def _build_fast_draw_tool() -> dict:
                     },
                     "agent_reply": {
                         "type": "string",
-                        "description": "Crisp reply starting with one emotion tag (e.g. '[cheerful] Settings button circle kar diya.').",
+                        "description": "Crisp reply starting with one emotion tag (e.g. '[cheerful] Settings button circle कर दिया।').",
                     },
                 },
                 "required": ["action"],
@@ -828,7 +839,7 @@ def _build_fast_brain_tools() -> list:
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "Crisp reply starting with one emotion tag (e.g., '[cheerful] Chrome khol raha hoon.').",
+                            "description": "Crisp reply starting with one emotion tag (e.g., '[cheerful] Chrome खोल रहा हूँ।').",
                         },
                         "is_final": {
                             "type": "boolean",
@@ -868,7 +879,7 @@ def _build_fast_brain_tools() -> list:
                     "properties": {
                         "agent_reply": {
                             "type": "string",
-                            "description": "Short acknowledgment (e.g., '[focused] Ek second, weather check kar raha hoon...').",
+                            "description": "Short acknowledgment (e.g., '[focused] एक second, weather check कर रहा हूँ...').",
                         },
                         "query": {
                             "type": "string",
@@ -1029,11 +1040,13 @@ def _stream_completion(
     allow_live_popup: bool = True,
     reply_prefix: str = "",
     check_abort: bool = False,
+    tts_stream=None,
 ) -> Tuple[str, Dict[int, Dict[str, str]], bool]:
     buffer = ""
     tool_calls_map: Dict[int, Dict[str, str]] = {}
     last_ui_update = time.time()
     aborted = False
+    active_tts = tts_stream
 
     if check_abort:
         from tools.SystemTools.GuiTools import is_fast_gui_aborted
@@ -1043,6 +1056,9 @@ def _stream_completion(
     for chunk in completion:
         if is_fast_gui_aborted is not None and is_fast_gui_aborted():
             aborted = True
+            if active_tts is not None:
+                active_tts.cancel()
+                active_tts = None
             try:
                 if hasattr(completion, "close"):
                     completion.close()
@@ -1055,26 +1071,10 @@ def _stream_completion(
 
         delta = chunk.choices[0].delta
 
-        if delta.content:
-            buffer += delta.content
-            if _has_degenerate_output(buffer) and not tool_calls_map:
-                try:
-                    if hasattr(completion, "close"):
-                        completion.close()
-                except Exception:
-                    pass
-                break
-            if not is_remote_silent and allow_live_popup:
-                display_text = f"{reply_prefix}\n\n{buffer}" if reply_prefix else buffer
-                if not _has_incomplete_emotion_tag(display_text):
-                    now = time.time()
-                    if (now - last_ui_update) >= 0.075 or len(buffer) < 16:
-                        safe_display = _sanitize_fast_reply(display_text)
-                        if safe_display:
-                            update_fast_reply(safe_display, streaming=True)
-                        last_ui_update = now
-
         if delta.tool_calls:
+            if active_tts is not None:
+                active_tts.cancel()
+                active_tts = None
             for tc in delta.tool_calls:
                 idx = tc.index
                 if idx not in tool_calls_map:
@@ -1086,6 +1086,30 @@ def _stream_completion(
                         tool_calls_map[idx]["name"] = tc.function.name
                     if tc.function.arguments:
                         tool_calls_map[idx]["arguments"] += tc.function.arguments
+
+        if delta.content:
+            buffer += delta.content
+            if _has_degenerate_output(buffer) and not tool_calls_map:
+                if active_tts is not None:
+                    active_tts.cancel()
+                    active_tts = None
+                try:
+                    if hasattr(completion, "close"):
+                        completion.close()
+                except Exception:
+                    pass
+                break
+            if active_tts is not None and not tool_calls_map:
+                active_tts.push_token(delta.content)
+            if not is_remote_silent and allow_live_popup:
+                display_text = f"{reply_prefix}\n\n{buffer}" if reply_prefix else buffer
+                if not _has_incomplete_emotion_tag(display_text):
+                    now = time.time()
+                    if (now - last_ui_update) >= 0.075 or len(buffer) < 16:
+                        safe_display = _sanitize_fast_reply(display_text)
+                        if safe_display:
+                            update_fast_reply(safe_display, streaming=True)
+                        last_ui_update = now
 
     for tc in tool_calls_map.values():
         if tc.get("name"):
@@ -1119,6 +1143,7 @@ def _invoke_fast_llm(
     check_abort: bool = False,
     tool_choice: str = "auto",
     prefer_vision_pool: bool = False,
+    tts_stream=None,
 ) -> Tuple[str, Dict[int, Dict[str, str]], bool]:
     if prefer_vision_pool:
         ordered_specs = _get_ordered_vision_providers()
@@ -1184,6 +1209,7 @@ def _invoke_fast_llm(
                         allow_live_popup=allow_live_popup,
                         reply_prefix=reply_prefix,
                         check_abort=check_abort,
+                        tts_stream=tts_stream,
                     )
                     return text, tcs, aborted
 
@@ -1194,6 +1220,9 @@ def _invoke_fast_llm(
                 return text, tcs, False
 
             except Exception as e:
+                if tts_stream is not None:
+                    tts_stream.cancel()
+                    tts_stream = None
                 if is_fast_gui_aborted is not None and is_fast_gui_aborted():
                     return "", {}, True
 
@@ -1411,7 +1440,7 @@ def _execute_system_controller_live(
     if pending_save_apps:
         p_str = ", ".join(pending_save_apps)
         obs_parts.append(f"Close requested for {p_str}, but it is still open waiting on an unsaved changes dialog.")
-        agent_reply = f"[calm] {p_str} mein unsaved changes hain — Save ya Don't Save dialog khul gaya hai, batao kya click karun?"
+        agent_reply = f"[calm] {p_str} में unsaved changes हैं — Save या Don't Save dialog खुल गया है, बताओ क्या click करूँ?"
     observation = " | ".join(obs_parts) if obs_parts else f"Executed: {detail_str}"
     obs_low = observation.strip().lower()
     is_err = (
@@ -1437,18 +1466,20 @@ def _handle_quick_web_search(
     recent_messages: Optional[List[Dict[str, str]]] = None,
     reply_prefix: str = "",
     is_remote_silent: bool = False,
-) -> Tuple[str, bool]:
+    mute_voice: bool = False,
+    can_stream_tts: bool = False,
+) -> Tuple[str, bool, bool]:
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
         logger.error(f"❌ Failed to parse quick_web_search arguments: {e}\n{traceback.format_exc()}")
-        return "[sad] Sorry bhai, search request parse nahi ho payi.", False
+        return "[sad] Sorry bhai, search request parse nahi ho payi.", False, False
 
     query = str(args.get("query") or "").strip()
 
     if not query:
         logger.warning("⚠️ quick_web_search invoked with empty query")
-        return "[sad] Sorry bhai, search query empty tha.", False
+        return "[sad] Sorry bhai, search query empty tha.", False, False
 
     t_search = time.perf_counter()
     logger.info(f"🔍 Quick web search initiated | query='{query}'")
@@ -1471,7 +1502,7 @@ def _handle_quick_web_search(
             duration_s=time.perf_counter() - t_search,
             error_detail=str(e)[:140],
         )
-        return "[sad] Sorry bhai, abhi live data fetch karne mein dikkat aa rahi hai.", False
+        return "[sad] Sorry bhai, abhi live data fetch karne mein dikkat aa rahi hai.", False, False
 
     search_elapsed = time.perf_counter() - t_search
     search_text = str(search_data or "").strip()
@@ -1493,12 +1524,12 @@ def _handle_quick_web_search(
             error_detail=err_line,
         )
         if "TAVILY_API_KEY" in search_text:
-            return "[sad] Bhai, TAVILY_API_KEY missing hai .env mein. https://tavily.com se free key add karke Jarvis restart karo.", False
-        return "[sad] Sorry bhai, abhi live search response nahi aaya. Thodi der baad try karo.", False
+            return "[sad] Bhai, TAVILY_API_KEY missing hai .env mein. https://tavily.com se free key add karke Jarvis restart karo.", False, False
+        return "[sad] Sorry bhai, abhi live search response nahi aaya. Thodi der baad try karo.", False, False
 
     if search_text.startswith("Observation: Info"):
         terminal_ui.show_tool_event("quick_web_search", query, status="ok", duration_s=search_elapsed)
-        return "[calm] Bhai, is query ke liye koi fresh live result nahi mila. Thoda specific pooch lo.", True
+        return "[calm] Bhai, is query ke liye koi fresh live result nahi mila. Thoda specific pooch lo.", True, False
 
     logger.info(f"✅ Snippets fetched | chars={len(search_text)}")
     terminal_ui.show_tool_event("quick_web_search", query, status="ok", duration_s=search_elapsed)
@@ -1518,6 +1549,20 @@ def _handle_quick_web_search(
         "content": f"{context_part}[USER QUERY]\n{raw_command}\n\n[LIVE FACTS]\n{search_text}",
     })
 
+    search_tts_stream = None
+    if (
+        can_stream_tts
+        and DEEPGRAM_TTS_STREAMING_ENABLED
+        and not is_remote_silent
+        and not mute_voice
+        and not reply_prefix
+    ):
+        try:
+            from core.voice.tts import create_stream_session
+            search_tts_stream = create_stream_session(context=raw_command)
+        except Exception:
+            search_tts_stream = None
+
     try:
         final_answer, _, _ = _invoke_fast_llm(
             messages=summary_messages,
@@ -1529,14 +1574,24 @@ def _handle_quick_web_search(
             allow_live_popup=True,
             reply_prefix=reply_prefix,
             check_abort=False,
+            tts_stream=search_tts_stream,
         )
     except Exception as e:
+        if search_tts_stream is not None:
+            search_tts_stream.cancel()
         logger.error(f"❌ Quick search final completion failed: {e}\n{traceback.format_exc()}")
-        return "[sad] Sorry bhai, search result summarize nahi ho paya.", False
+        return "[sad] Sorry bhai, search result summarize nahi ho paya.", False, False
 
     clean_answer = _sanitize_fast_reply(final_answer)
+    spoken_live = False
+    if search_tts_stream is not None:
+        if clean_answer and not _has_degenerate_output(final_answer):
+            search_tts_stream.finish(wait=False)
+            spoken_live = search_tts_stream.was_spoken()
+        else:
+            search_tts_stream.cancel()
     logger.info(f"✅ Quick web search completed | query='{query}' | answer_chars={len(clean_answer)}")
-    return clean_answer, bool(clean_answer)
+    return clean_answer, bool(clean_answer), spoken_live
 
 
 def _handle_escalate_to_agentic(
@@ -1700,7 +1755,7 @@ def _build_proactive_reveal_block(reveal_items: list) -> str:
         "The user just asked to hear/read their pending incoming message(s) below.\n"
         "RULES:\n"
         "1. Answer ONLY using [PROACTIVE_REVEAL_PAYLOAD] below. Do NOT fabricate any detail.\n"
-        "2. Present the message cleanly, concisely, and naturally in Hinglish/English (Roman script, NO Devanagari), starting with ONE emotion tag (e.g. [calm]).\n"
+        "2. Present the message cleanly, concisely, and naturally (Hindi in Devanagari + English tech terms, names, and OTPs in English), starting with ONE emotion tag (e.g. [calm]).\n"
         "3. Clearly mention who sent it, via which platform, and the core message/OTP/alert details.\n"
         "4. If attachments were saved, mention that the file/media is saved.\n"
         "5. If multiple messages are listed and the user asked about a specific sender/channel, focus on that one.\n"
@@ -1755,7 +1810,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         response_tags.append("silent")
 
     if isinstance(ephemeral, dict) and ephemeral.pop("proactive_declined", False):
-        decline_msg = "[calm] Theek hai bhai, jab sunna ho bata dena."
+        decline_msg = "[calm] ठीक है भाई, जब सुनना हो बता देना।"
         if not is_remote_silent:
             update_fast_reply(decline_msg, streaming=False, auto_hide_ms=3600)
         terminal_ui.show_response(
@@ -2095,6 +2150,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         executed_any_tool = False
         succeeded_any_tool = False
         used_quick_search = False
+        streamed_tts_spoken = False
         last_tool_failed = False
         recovery_retries = 0
         force_tool_next = False
@@ -2107,7 +2163,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     if not is_remote_silent:
                         update_fast_status("aborted", "Stopped", "User override", show_esc=False, aura=False, auto_hide_ms=1200)
                         hud_terminal_emitted = True
-                    final_response_text = "[calm] Theek hai bhai, rok diya."
+                    final_response_text = "[calm] ठीक है भाई, रोक दिया।"
                     break
 
             use_stream = is_proactive_reveal or (not is_action_likely and step_idx == 1)
@@ -2115,6 +2171,21 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
             step_temp = 0.0 if (force_tool_next or last_tool_failed) else (0.2 if is_proactive_reveal else (0.15 if not use_stream else 0.35))
             step_tool_choice = "required" if (force_tool_next and tools is not None) else "auto"
             force_tool_next = False
+
+            step_tts_stream = None
+            if (
+                use_stream
+                and DEEPGRAM_TTS_STREAMING_ENABLED
+                and not is_remote_silent
+                and not mute_voice
+                and not chain_defer_hud
+                and not streamed_tts_spoken
+            ):
+                try:
+                    from core.voice.tts import create_stream_session
+                    step_tts_stream = create_stream_session(context=raw_command)
+                except Exception:
+                    step_tts_stream = None
 
             final_text, tool_calls_map, stream_aborted = _invoke_fast_llm(
                 messages=messages,
@@ -2127,9 +2198,12 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 check_abort=guard_started,
                 tool_choice=step_tool_choice,
                 prefer_vision_pool=use_vision_pool,
+                tts_stream=step_tts_stream,
             )
 
             if stream_aborted:
+                if step_tts_stream is not None:
+                    step_tts_stream.cancel()
                 if not is_remote_silent:
                     update_fast_status("aborted", "Stopped", "User override", show_esc=False, aura=False, auto_hide_ms=1200)
                     hud_terminal_emitted = True
@@ -2169,6 +2243,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                 )
 
                 if claimed_fake_escalation and not succeeded_any_tool:
+                    if step_tts_stream is not None:
+                        step_tts_stream.cancel()
                     logger.info("🔀 Fast Brain claimed escalation in plain text — auto-invoking Agentic Brain handoff.")
                     if guard_started:
                         from tools.SystemTools.GuiTools import stop_fast_gui_guard
@@ -2187,6 +2263,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     )
 
                 if (is_stalling_after_error or is_unexecuted_hallucination) and recovery_retries < 2 and step_idx < max_reflex_steps:
+                    if step_tts_stream is not None:
+                        step_tts_stream.cancel()
                     recovery_retries += 1
                     force_tool_next = True
                     ordered_cur = _get_ordered_providers()
@@ -2232,6 +2310,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     continue
 
                 if is_stalling_after_error and is_gui_likely:
+                    if step_tts_stream is not None:
+                        step_tts_stream.cancel()
                     logger.info("🔀 Fast Brain stalled after GUI tool failure — warm-escalating to Agentic Brain.")
                     if guard_started:
                         from tools.SystemTools.GuiTools import stop_fast_gui_guard
@@ -2249,8 +2329,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         fast_metadata=metadata_tracker,
                     )
 
-                final_response_text = _sanitize_fast_reply(stripped_reply) or "[calm] Done bhai."
+                final_response_text = _sanitize_fast_reply(stripped_reply) or "[calm] हो गया भाई।"
+                if step_tts_stream is not None:
+                    if stripped_reply and not is_degenerate:
+                        step_tts_stream.finish(wait=False)
+                        if step_tts_stream.was_spoken():
+                            streamed_tts_spoken = True
+                    else:
+                        step_tts_stream.cancel()
                 break
+
+            if step_tts_stream is not None:
+                step_tts_stream.cancel()
 
             ordered_calls = [tool_calls_map[idx] for idx in sorted(tool_calls_map.keys())]
 
@@ -2363,14 +2453,18 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     executed_any_tool = True
                     used_quick_search = True
                     prefix = "\n\n".join(response_parts)
-                    search_response, search_ok = _handle_quick_web_search(
+                    search_response, search_ok, search_spoken = _handle_quick_web_search(
                         tool_args_str=tool_args_str,
                         raw_command=raw_command,
                         runtime_context=runtime_context,
                         recent_messages=recent_messages,
                         reply_prefix=prefix,
                         is_remote_silent=is_remote_silent,
+                        mute_voice=mute_voice,
+                        can_stream_tts=(not chain_defer_hud and not streamed_tts_spoken and len(execution_order) == 1),
                     )
+                    if search_spoken:
+                        streamed_tts_spoken = True
                     if search_ok:
                         succeeded_any_tool = True
                     else:
@@ -2471,7 +2565,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                             update_fast_status("warning", "Safety Brake", f"Confirm '{s_label}'", show_esc=False, aura=None, auto_hide_ms=4500)
                             sync_gui_aura_for_foreground(active=True, mode="warning", owner="fast")
                             hud_terminal_emitted = True
-                        safety_reply = f"[focused] Bhai, '{s_label}' risky action lag raha hai — pakka click kar doon?"
+                        safety_reply = f"[focused] भाई, '{s_label}' risky action लग रहा है — पक्का click कर दूँ?"
                         break
 
                     if (
@@ -2618,9 +2712,9 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
 
             if not needs_next_turn:
                 if response_parts:
-                    final_response_text = _sanitize_fast_reply("\n\n".join(response_parts)) or "[cheerful] Done bhai."
+                    final_response_text = _sanitize_fast_reply("\n\n".join(response_parts)) or "[cheerful] हो गया भाई।"
                 else:
-                    final_response_text = _sanitize_fast_reply(final_text) or "[cheerful] Done bhai."
+                    final_response_text = _sanitize_fast_reply(final_text) or "[cheerful] हो गया भाई।"
                 break
 
             if opened_app_this_turn and not ran_gui_this_turn and FAST_GUI_ENABLED and tool_result_messages:
@@ -2711,6 +2805,8 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
         result["metadata"] = metadata_tracker
         result["executed_any_tool"] = executed_any_tool
         result["used_quick_search"] = used_quick_search
+        if streamed_tts_spoken:
+            result["already_spoken"] = True
         if stream_aborted if "stream_aborted" in locals() else False:
             result["chain_aborted"] = True
 

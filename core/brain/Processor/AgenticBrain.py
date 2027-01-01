@@ -90,7 +90,9 @@ _STALLING_OR_PLANNING_RE = re.compile(
     r"dhoond\s+raha|nikal\s+raha|khol\s+raha|padh\s+raha|bhej\s+raha|"
     r"ab\s+(?:main\s+|mein\s+)?.{0,35}(?:karunga|karta\s+hoon|kar\s+deta\s+hoon|kar\s+raha\s+hoon|dekh\s+raha\s+hoon|kholunga|kholta\s+hoon|search\s+karta|check\s+karta)|"
     r"pehle\s+.{0,35}(?:karunga|karta\s+hoon|dekh\s+leta|dekhta\s+hoon|khol\s+leta|check\s+kar\s+leta)|"
-    r"checking\s+now|searching\s+now|fetching\s+now|running\s+the|please\s+wait|one\s+moment|hold\s+on)\b)",
+    r"checking\s+now|searching\s+now|fetching\s+now|running\s+the|please\s+wait|one\s+moment|hold\s+on)\b|"
+    r"(?:एक\s+second|एक\s+minute|थोड़ा\s+रुको|check\s+कर\s+रहा|देख\s+रहा|ढूँढ\s+रहा|खोल\s+रहा|पढ़\s+रहा|भेज\s+रहा|"
+    r"पहले\s+.{0,35}(?:करूँगा|करता\s+हूँ|देख\s+लेता|check\s+कर\s+लेता)))",
     re.IGNORECASE,
 )
 
@@ -2008,7 +2010,7 @@ def _run_agentic_loop_core(
                     raw_obs = (
                         "Observation: [AUTH OR API BLOCKER — TOOL CANNOT COMPLETE] "
                         f"{obs_clean} "
-                        "MANDATORY NEXT ACTION: Deliver a clear Hinglish message explaining: "
+                        "MANDATORY NEXT ACTION: Deliver a clear message (Hindi in Devanagari + English tech terms/commands/URLs) explaining: "
                         "(1) What is not connected or missing. "
                         "(2) The exact command to run in a NEW terminal after closing Jarvis. "
                         "(3) Any URL where they can obtain the required API key. "
@@ -2148,7 +2150,7 @@ def _run_agentic_loop_core(
                     except Exception:
                         pass
                     gui_session_state["aura_active"] = False
-                abort_msg = "[calm] Theek hai bhai, GUI automation rok diya."
+                abort_msg = "[calm] ठीक है भाई, GUI automation रोक दिया।"
                 if not silent:
                     update_agent_status(
                         step=0,

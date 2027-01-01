@@ -1039,32 +1039,20 @@ function Install-Jarvis {
                 }
 
                 Write-Host ""
-                Write-Host "--- Voice STT (optional: Deepgram Nova-3 Live Streaming) ---" -ForegroundColor Cyan
-                if ((Read-YesNo "Configure Voice STT (Deepgram Nova-3)?" "Y") -eq "Y") {
-                    $dgKey = Read-EnvInput "Deepgram API Key (for Nova-3 Streaming STT)" "" $true
+                Write-Host "--- Voice STT & TTS (Deepgram Nova-3 STT + Flux TTS; fallback: Edge-TTS) ---" -ForegroundColor Cyan
+                if ((Read-YesNo "Configure Voice (Deepgram Nova-3 STT + Flux TTS)?" "Y") -eq "Y") {
+                    $dgKey = Read-EnvInput "Deepgram API Key (for Nova-3 STT & Flux TTS)" "" $true
                     $resDg = Save-OrPreserveEnvKey -FilePath $envFile -Key "DEEPGRAM_API_KEY" -NewValue $dgKey
                     if ($resDg.Configured) { $configuredCount++ }
+                    $defDgTtsModel = Get-EffectiveDefault $existingRaw "DEEPGRAM_TTS_MODEL" "flux-vikram-hi"
+                    $dgTtsModel = Read-EnvInput "Deepgram Flux TTS Model" $defDgTtsModel
                     Set-EnvValue -FilePath $envFile -Key "DEEPGRAM_MODEL" -Value "nova-3"
                     Set-EnvValue -FilePath $envFile -Key "DEEPGRAM_LANGUAGE" -Value "multi"
+                    Set-EnvValue -FilePath $envFile -Key "DEEPGRAM_TTS_MODEL" -Value $dgTtsModel
                 } else {
                     Clear-EnvValue -FilePath $envFile -Key "DEEPGRAM_API_KEY" -OnlyIfPlaceholder
-                    Write-Warn "Voice STT skipped."
-                    $skippedGroups += "Voice STT"
-                }
-
-                Write-Host ""
-                Write-Host "--- Custom TTS (optional; N uses Edge/Google TTS fallback) ---" -ForegroundColor Cyan
-                if ((Read-YesNo "Configure custom TTS?" "N") -eq "Y") {
-                    $ttsKey = Read-EnvInput "TTS API Key" "" $true
-                    $ttsEndpoint = Read-EnvInput "TTS Endpoint" "" $true
-                    $resTtsKey = Save-OrPreserveEnvKey -FilePath $envFile -Key "TTS_API_KEY" -NewValue $ttsKey
-                    if ($resTtsKey.Configured) { $configuredCount++ }
-                    [void](Save-OrPreserveEnvKey -FilePath $envFile -Key "TTS_ENDPOINT" -NewValue $ttsEndpoint)
-                } else {
-                    Clear-EnvValue -FilePath $envFile -Key "TTS_API_KEY" -OnlyIfPlaceholder
-                    Clear-EnvValue -FilePath $envFile -Key "TTS_ENDPOINT" -OnlyIfPlaceholder
-                    Write-Warn "Custom TTS skipped (Edge/Google TTS fallback will be used)."
-                    $skippedGroups += "TTS"
+                    Write-Warn "Deepgram Voice skipped (STT disabled; TTS will use Edge-TTS fallback)."
+                    $skippedGroups += "Voice (Deepgram)"
                 }
 
                 Write-Host ""

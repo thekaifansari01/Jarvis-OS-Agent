@@ -197,7 +197,7 @@ def _extract_result_metadata(result: dict) -> dict:
     return {}
 
 
-def _schedule_follow_up_reopen(has_speech: bool, duration_s: float = 6.5) -> None:
+def _schedule_follow_up_reopen(has_speech: bool, duration_s: float = 6.5, already_spoken: bool = False) -> None:
     def _worker():
         try:
             from core.voice import stt, tts
@@ -209,13 +209,14 @@ def _schedule_follow_up_reopen(has_speech: bool, duration_s: float = 6.5) -> Non
                     post_guard_s = max(0.18, float(STT_POST_TTS_GUARD_S))
                 except Exception:
                     post_guard_s = 0.26
-                start_wait = time.monotonic()
-                while (time.monotonic() - start_wait) < 1.35:
-                    if is_shutting_down() or is_jarvis_busy():
-                        return
-                    if tts.is_currently_speaking():
-                        break
-                    time.sleep(0.025)
+                if not already_spoken:
+                    start_wait = time.monotonic()
+                    while (time.monotonic() - start_wait) < 1.35:
+                        if is_shutting_down() or is_jarvis_busy():
+                            return
+                        if tts.is_currently_speaking():
+                            break
+                        time.sleep(0.025)
                 while tts.is_currently_speaking():
                     if is_shutting_down() or is_jarvis_busy():
                         return
@@ -254,6 +255,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
     mute_voice = False
     should_reopen_follow_up = False
     follow_up_has_speech = False
+    follow_up_already_spoken = False
 
     try:
         if command is None:
@@ -291,6 +293,8 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
         chain_index = 0
         chain_history = []
         chain_responses = []
+        unspoken_chain_responses = []
+        chain_any_already_spoken = False
         chain_metas = []
         chain_any_reply_card = False
         chain_all_tools_only = True
@@ -331,6 +335,13 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             else:
                 memory.ephemeral.pop("fast_chain_defer_hud", None)
 
+            if not mute_voice:
+                try:
+                    from core.voice.tts import set_conversation_context
+                    set_conversation_context(user_text=current_cmd)
+                except Exception:
+                    pass
+
             result = process_command(current_cmd, memory_instance=memory)
 
             if is_shutting_down():
@@ -367,8 +378,13 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                 break
 
             step_resp = str(result.get("response") or "").strip()
+            step_already_spoken = bool(result.get("already_spoken", False))
+            if step_already_spoken:
+                chain_any_already_spoken = True
             if step_resp:
                 chain_responses.append(step_resp)
+                if not step_already_spoken:
+                    unspoken_chain_responses.append(step_resp)
             step_meta = _extract_result_metadata(result)
             if step_meta:
                 chain_metas.append(step_meta)
@@ -420,6 +436,12 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
             if chain_index > 0:
                 final_resp = _combine_chain_responses(chain_responses)
                 last_result["response"] = final_resp
+                if chain_any_already_spoken:
+                    if unspoken_chain_responses:
+                        last_result["speak_text"] = _combine_chain_responses(unspoken_chain_responses)
+                        last_result["already_spoken"] = False
+                    else:
+                        last_result["already_spoken"] = True
                 merged_meta = _merge_chain_metadata(chain_metas)
                 if merged_meta:
                     last_result["metadata"] = merged_meta
@@ -525,6 +547,7 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
         ):
             should_reopen_follow_up = True
             follow_up_has_speech = bool(str(last_result.get("response") or "").strip())
+            follow_up_already_spoken = bool(last_result.get("already_spoken", False))
 
         if last_result.get("response"):
             time.sleep(0.08)
@@ -562,4 +585,8 @@ def main_command_processor(command: str, executor: ThreadPoolExecutor, memory: C
                 except Exception as exc:
                     logging.debug("Feedback cleanup failed: %s", exc)
             if should_reopen_follow_up and not is_shutting_down():
-                _schedule_follow_up_reopen(has_speech=follow_up_has_speech, duration_s=6.5)
+                _schedule_follow_up_reopen(
+                    has_speech=follow_up_has_speech,
+                    duration_s=6.5,
+                    already_spoken=follow_up_already_spoken,
+                )

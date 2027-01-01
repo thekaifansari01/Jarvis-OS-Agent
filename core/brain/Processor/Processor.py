@@ -744,7 +744,7 @@ def _try_reflex_open_close_apps(
         except Exception:
             pass
         names_str = ", ".join(opened)
-        reply = f"[cheerful] {names_str} khol diya." if len(opened) == 1 else f"[cheerful] {names_str} khol diye."
+        reply = f"[cheerful] {names_str} खोल दिया।" if len(opened) == 1 else f"[cheerful] {names_str} खोल दिए।"
         return _finalize_reflex_response(
             reply,
             start_ts,
@@ -761,8 +761,8 @@ def _try_reflex_open_close_apps(
     pending_save = close_rep.get("pending_save") or []
     if pending_save:
         p_str = ", ".join(pending_save)
-        closed_part = f" {', '.join(closed)} band kar diya, lekin" if closed else ""
-        reply = f"[calm]{closed_part} {p_str} mein unsaved changes hain — screen pe Save / Don't Save dialog khul gaya hai."
+        closed_part = f" {', '.join(closed)} बंद कर दिया, लेकिन" if closed else ""
+        reply = f"[calm]{closed_part} {p_str} में unsaved changes हैं — screen पर Save या Don't Save dialog खुल गया है।"
         return _finalize_reflex_response(
             reply,
             start_ts,
@@ -774,7 +774,7 @@ def _try_reflex_open_close_apps(
         )
     if closed:
         names_str = ", ".join(closed)
-        reply = f"[calm] {names_str} band kar diya." if len(closed) == 1 else f"[calm] {names_str} band kar diye."
+        reply = f"[calm] {names_str} बंद कर दिया।" if len(closed) == 1 else f"[calm] {names_str} बंद कर दिए।"
         return _finalize_reflex_response(
             reply,
             start_ts,
@@ -787,7 +787,7 @@ def _try_reflex_open_close_apps(
 
     req_str = ", ".join(apps)
     return _finalize_reflex_response(
-        f"[calm] {req_str} abhi open nahi tha.",
+        f"[calm] {req_str} अभी open नहीं था।",
         start_ts,
         "system_controller",
         f"close {req_str} (not running)",
@@ -850,7 +850,7 @@ def _execute_live_vision_toggle(
             except Exception:
                 pass
             return _finalize_reflex_response(
-                "[cheerful] Live screen vision on kar diya — ab jo screen pe dikh raha hai seedha poochho.",
+                "[cheerful] Live screen vision on कर दिया — अब जो screen पर दिख रहा है सीधा पूछो।",
                 start_ts,
                 "live_vision",
                 "live vision on",
@@ -876,7 +876,7 @@ def _execute_live_vision_toggle(
 
     set_live_vision_mode(False)
     return _finalize_reflex_response(
-        "[calm] Live screen vision band kar diya.",
+        "[calm] Live screen vision बंद कर दिया।",
         start_ts,
         "live_vision",
         "live vision off",
@@ -1227,15 +1227,15 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
 
     if FAST_GUI_ENABLED:
         gui_reflex_map = [
-            (r"^(?:scroll\s+down|(?:neeche|niche)\s+scroll(?:\s+kar(?:o|\s*do)?)?)$", {"action": "scroll_down", "scroll_amount": 600, "is_final": True}, "scroll_down", "[calm] Neeche scroll kar diya."),
-            (r"^(?:scroll\s+up|upar\s+scroll(?:\s+kar(?:o|\s*do)?)?)$", {"action": "scroll_up", "scroll_amount": 600, "is_final": True}, "scroll_up", "[calm] Upar scroll kar diya."),
-            (r"^(?:close\s+(?:this\s+|current\s+)?tab|tab\s+band(?:\s+kar(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "w"], "is_final": True}, "hotkey ctrl+w", "[calm] Tab band kar diya."),
-            (r"^(?:(?:open\s+)?new\s+tab|naya\s+tab(?:\s+khol(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "t"], "is_final": True}, "hotkey ctrl+t", "[calm] Naya tab khol diya."),
-            (r"^(?:next\s+tab|agla\s+tab)$", {"action": "hotkey", "keys": ["ctrl", "tab"], "is_final": True}, "hotkey ctrl+tab", "[calm] Next tab pe shift kar diya."),
-            (r"^(?:previous\s+tab|prev\s+tab|pichla\s+tab)$", {"action": "hotkey", "keys": ["ctrl", "shift", "tab"], "is_final": True}, "hotkey ctrl+shift+tab", "[calm] Previous tab pe aa gaya."),
-            (r"^(?:reopen\s+(?:last\s+)?tab|last\s+tab\s+wapas(?:\s+khol(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "shift", "t"], "is_final": True}, "hotkey ctrl+shift+t", "[calm] Closed tab wapas khol diya."),
-            (r"^(?:refresh(?:\s+page)?|reload(?:\s+page)?|page\s+refresh(?:\s+kar(?:o|\s*do)?)?)$", {"action": "press_key", "key": "f5", "is_final": True}, "press f5", "[calm] Page refresh kar diya."),
-            (r"^(?:go\s+back|page\s+back|peeche\s+jao)$", {"action": "hotkey", "keys": ["alt", "left"], "is_final": True}, "hotkey alt+left", "[calm] Back chala gaya."),
+            (r"^(?:scroll\s+down|(?:neeche|niche)\s+scroll(?:\s+kar(?:o|\s*do)?)?)$", {"action": "scroll_down", "scroll_amount": 600, "is_final": True}, "scroll_down", "[calm] नीचे scroll कर दिया।"),
+            (r"^(?:scroll\s+up|upar\s+scroll(?:\s+kar(?:o|\s*do)?)?)$", {"action": "scroll_up", "scroll_amount": 600, "is_final": True}, "scroll_up", "[calm] ऊपर scroll कर दिया।"),
+            (r"^(?:close\s+(?:this\s+|current\s+)?tab|tab\s+band(?:\s+kar(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "w"], "is_final": True}, "hotkey ctrl+w", "[calm] Tab बंद कर दिया।"),
+            (r"^(?:(?:open\s+)?new\s+tab|naya\s+tab(?:\s+khol(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "t"], "is_final": True}, "hotkey ctrl+t", "[calm] नया tab खोल दिया।"),
+            (r"^(?:next\s+tab|agla\s+tab)$", {"action": "hotkey", "keys": ["ctrl", "tab"], "is_final": True}, "hotkey ctrl+tab", "[calm] Next tab पर आ गया।"),
+            (r"^(?:previous\s+tab|prev\s+tab|pichla\s+tab)$", {"action": "hotkey", "keys": ["ctrl", "shift", "tab"], "is_final": True}, "hotkey ctrl+shift+tab", "[calm] Previous tab पर आ गया।"),
+            (r"^(?:reopen\s+(?:last\s+)?tab|last\s+tab\s+wapas(?:\s+khol(?:o|\s*do)?)?)$", {"action": "hotkey", "keys": ["ctrl", "shift", "t"], "is_final": True}, "hotkey ctrl+shift+t", "[calm] Closed tab वापस खोल दिया।"),
+            (r"^(?:refresh(?:\s+page)?|reload(?:\s+page)?|page\s+refresh(?:\s+kar(?:o|\s*do)?)?)$", {"action": "press_key", "key": "f5", "is_final": True}, "press f5", "[calm] Page refresh कर दिया।"),
+            (r"^(?:go\s+back|page\s+back|peeche\s+jao)$", {"action": "hotkey", "keys": ["alt", "left"], "is_final": True}, "hotkey alt+left", "[calm] Back चला गया।"),
         ]
         for pat, gui_cmd, detail, reply_msg in gui_reflex_map:
             if re.match(pat, cleaned):

@@ -168,11 +168,13 @@ def execute_actions(result: Dict[str, any], executor: ThreadPoolExecutor) -> str
 
     try:
         mute_voice = bool(result.get("mute_voice", False))
+        already_spoken = bool(result.get("already_spoken", False))
         response_text = result.get('response', '')
+        speak_text = result.get('speak_text', response_text)
         if response_text:
             log_action(f"🤖 JARVIS: {response_text}")
-            if not mute_voice:
-                executor.submit(speak, response_text)
+        if speak_text and not mute_voice and not already_spoken:
+            executor.submit(speak, speak_text)
 
         if result.get("agent_executed"):
             logger.debug("🤖 Agent tool execution complete. Skipping duplicate async execution.")

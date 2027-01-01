@@ -6,6 +6,7 @@ import platform
 import re
 import sys
 import time
+import unicodedata
 from ctypes import wintypes
 
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window=false;qt.text.font.db=false;default.warning=false"
@@ -1429,6 +1430,10 @@ class TypingPopup(QWidget):
         self._word_char_spans = self._build_word_char_spans(sentence, words)
         self._current_highlight_idx = -1
 
+    @staticmethod
+    def _is_word_char(ch):
+        return ch.isalnum() or unicodedata.category(ch).startswith("M")
+
     def _find_word_boundary(self, text, word, start):
         if not word:
             return -1
@@ -1437,9 +1442,9 @@ class TypingPopup(QWidget):
         w_len = len(word)
         idx = lower_text.find(lower_word, start)
         while idx >= 0:
-            left_ok = idx == 0 or not text[idx - 1].isalnum()
+            left_ok = idx == 0 or not self._is_word_char(text[idx - 1])
             right_pos = idx + w_len
-            right_ok = right_pos >= len(text) or not text[right_pos].isalnum()
+            right_ok = right_pos >= len(text) or not self._is_word_char(text[right_pos])
             if left_ok and right_ok:
                 return idx
             idx = lower_text.find(lower_word, idx + 1)
@@ -1491,7 +1496,7 @@ class TypingPopup(QWidget):
             found = self._find_word_boundary(plain, w_text, pos)
             matched_len = len(w_text)
             if found < 0:
-                stripped = w_text.strip(".,!?;:\"'()[]{}…")
+                stripped = w_text.strip(".,!?;:\"'()[]{}…।॥")
                 if stripped and stripped != w_text:
                     found = self._find_word_boundary(plain, stripped, pos)
                     matched_len = len(stripped)
