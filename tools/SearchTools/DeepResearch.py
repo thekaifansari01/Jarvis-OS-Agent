@@ -12,6 +12,7 @@ from tavily import TavilyClient
 
 from core.ui.agent_status import update_agent_status
 from core.logger.logger import logger
+from core.utils.shutdown import is_shutdown
 
 
 def _get_config_attr(*names, default=None):
@@ -31,18 +32,22 @@ def _get_config_attr(*names, default=None):
     return default
 
 
-ROUTER_MODEL = _get_config_attr(
-    "GEMINI_ROUTER_MODEL", "ROUTER_MODEL",
-    "GEMINI_INTENT_MODEL", "INTENT_MODEL",
-    "CLASSIFIER_MODEL", "FAST_MODEL",
-)
+def _resolve_gemini_filename_model() -> str:
+    candidates = [
+        _get_config_attr("GEMINI_ROUTER_MODEL"),
+        _get_config_attr("GEMINI_AGENT_MODEL"),
+        _get_config_attr("GEMINI_VISION_MODEL"),
+        _get_config_attr("GEMINI_MODEL"),
+        _get_config_attr("ROUTER_MODEL"),
+        _get_config_attr("FAST_BRAIN_MODEL"),
+    ]
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip().lower().startswith("gemini"):
+            return cand.strip()
+    return "gemini-2.5-flash"
 
-AGENT_MODEL = _get_config_attr(
-    "GEMINI_AGENT_MODEL", "AGENT_MODEL", "GEMINI_MODEL", "DEFAULT_MODEL",
-    default="gemini-2.0-flash",
-)
 
-FILENAME_MODEL = ROUTER_MODEL or AGENT_MODEL or "gemini-2.0-flash-lite"
+FILENAME_MODEL = _resolve_gemini_filename_model()
 
 GEMINI_API_KEY = _get_config_attr("GEMINI_API_KEY", "GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
 DEEP_RESEARCH_TIMEOUT = int(_get_config_attr("DEEP_RESEARCH_TIMEOUT", default=240))
@@ -132,12 +137,21 @@ def deep_research(topic, max_steps=None):
         sources = []
 
         while True:
+            if is_shutdown():
+                logger.warning("Shutdown detected during Tavily Deep Research polling.")
+                return "Observation: Error -> Deep research aborted due to Jarvis shutdown.", None
+
             elapsed_time = int(time.time() - start_time)
             if elapsed_time > timeout:
                 logger.warning("Timeout reached while polling Tavily")
                 return f"Observation: Error -> Deep research timed out after {timeout} seconds. Tavily took too long. Do NOT retry immediately.", None
 
-            time.sleep(poll_interval)
+            sleep_end = time.monotonic() + poll_interval
+            while time.monotonic() < sleep_end:
+                if is_shutdown():
+                    logger.warning("Shutdown detected during Tavily Deep Research sleep.")
+                    return "Observation: Error -> Deep research aborted due to Jarvis shutdown.", None
+                time.sleep(min(0.5, max(0.05, sleep_end - time.monotonic())))
 
             try:
                 update_agent_status(

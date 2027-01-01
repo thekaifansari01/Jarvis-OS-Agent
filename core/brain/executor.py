@@ -5,7 +5,7 @@ from core.logger.logger import logger
 from core.utils.shutdown import is_shutdown
 from core.ui.terminalUi import terminal_ui
 from tools.OpenCloseApps.open_any import open_any_app, open_url, open_urls_batch
-from tools.OpenCloseApps.close_any import close_any_app
+from tools.OpenCloseApps.close_any import close_any_app, close_any_app_detailed
 from tools.ImageGeneration.generate_image import handle_image_command
 from tools.SearchTools.SearchHub import execute_search_actions
 from tools.Messanger.email_manager import send_email, delete_email
@@ -349,7 +349,14 @@ CONTENT:
 
     search_output = execute_search_actions(search_actions)
     if search_output:
-        return f"Search successful. Fetched Data -> {search_output[:15000]}..."
+        stripped_out = str(search_output).strip()
+        if (
+            stripped_out.startswith("Observation: Error")
+            or stripped_out.startswith("Observation: [ERROR]")
+            or stripped_out.lower().startswith("<error>")
+        ):
+            return stripped_out
+        return f"Search successful. Fetched Data -> {search_output}"
     return "Search completed but NO data found. 💡 Tip: Try different keywords or a broader search."
 
 @with_observation
@@ -976,9 +983,10 @@ def handle_email_action(email_action: dict) -> str:
 
 @with_observation
 def handle_whatsapp_action(whatsapp_action: dict) -> str:
-    action_type = whatsapp_action.get('action', 'send')
+    action_type = str(whatsapp_action.get('action') or 'send').strip().lower()
     to_name = whatsapp_action.get('to')
-    if not to_name: return "WhatsApp action missing 'to' parameter."
+    if not to_name:
+        return "[ERROR] WhatsApp action missing 'to' parameter."
 
     if action_type == 'fetch':
         start_date, end_date = whatsapp_action.get('start_date'), whatsapp_action.get('end_date')
@@ -986,6 +994,16 @@ def handle_whatsapp_action(whatsapp_action: dict) -> str:
             return "Error -> 'start_date' and 'end_date' are required for fetching chats."
         logger.info(f"🤖 Agent Fetching WhatsApp chat for: {to_name} from {start_date} to {end_date}")
         return fetch_whatsapp_chats(to_name, start_date, end_date)
+
+    from tools.Messanger.whatsapp.whatsapp import _check_whatsapp_ready, _sanitize_phone_number
+
+    ready_err = _check_whatsapp_ready()
+    if ready_err:
+        return ready_err
+
+    _, num_err = _sanitize_phone_number(to_name)
+    if num_err:
+        return num_err
 
     msg_body = whatsapp_action.get('message', '')
     file_path_raw = whatsapp_action.get('file_path', '')
@@ -996,6 +1014,9 @@ def handle_whatsapp_action(whatsapp_action: dict) -> str:
         else:
             logger.warning(f"⚠️ WhatsApp attachment not found: {file_path_raw}")
             return f"Failed to send WhatsApp. Attachment '{file_path_raw}' not found at the given absolute path."
+
+    if not str(msg_body or "").strip() and not attachment_abs_path:
+        return "[ERROR] Both message text and attachment cannot be empty."
 
     orig_body_norm = str(msg_body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
@@ -1032,9 +1053,10 @@ def handle_whatsapp_action(whatsapp_action: dict) -> str:
 
 @with_observation
 def handle_telegram_action(telegram_action: dict) -> str:
-    action_type = telegram_action.get('action', 'send')
+    action_type = str(telegram_action.get('action') or 'send').strip().lower()
     to_name = telegram_action.get('to')
-    if not to_name: return "Telegram action missing 'to' parameter."
+    if not to_name:
+        return "[ERROR] Telegram action missing 'to' parameter."
 
     if action_type == 'fetch':
         start_date, end_date = telegram_action.get('start_date'), telegram_action.get('end_date')
@@ -1043,8 +1065,28 @@ def handle_telegram_action(telegram_action: dict) -> str:
         logger.info(f"🤖 Agent Fetching Telegram chat for: {to_name} from {start_date} to {end_date}")
         return fetch_telegram_chats(to_name, start_date, end_date)
 
+    from tools.Messanger.telegram import _check_telegram_ready
+
+    ready_err = _check_telegram_ready()
+    if ready_err:
+        return ready_err
+
     msg_body = telegram_action.get('message', '')
-    file_paths = telegram_action.get('file_paths', [])
+    raw_file_paths = telegram_action.get('file_paths')
+    if isinstance(raw_file_paths, str):
+        file_paths = [raw_file_paths] if raw_file_paths.strip() else []
+    elif isinstance(raw_file_paths, list):
+        file_paths = [p for p in raw_file_paths if p]
+    else:
+        file_paths = []
+
+    missing_files = [p for p in file_paths if not os.path.exists(p)]
+    if missing_files:
+        logger.warning(f"⚠️ Telegram attachment(s) not found: {missing_files}")
+        return f"Error -> Attachment file(s) not found: {', '.join(missing_files)}. Provide valid absolute paths."
+
+    if not str(msg_body or "").strip() and not file_paths:
+        return "[ERROR] Both message and attachments cannot be empty."
 
     orig_body_norm = str(msg_body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
@@ -1052,7 +1094,7 @@ def handle_telegram_action(telegram_action: dict) -> str:
         platform_name="telegram",
         to_recipient=to_name,
         body_text=msg_body,
-        attachments=file_paths if isinstance(file_paths, list) else [],
+        attachments=file_paths,
     )
     if not confirm_res.get("approved"):
         logger.info(f"🛑 Telegram message to {to_name} cancelled by user via Agent Panel.")
@@ -1082,32 +1124,48 @@ def handle_telegram_action(telegram_action: dict) -> str:
 @with_observation
 def handle_system_controller(system_ctrl: dict) -> str:
     sys_observations = []
+    any_success = False
+    any_failure = False
 
     apps_to_open = system_ctrl.get('apps_to_open')
     if apps_to_open and isinstance(apps_to_open, list):
         try:
             opened = open_any_app(apps_to_open)
             if opened:
+                any_success = True
                 sys_observations.append(f"Opened Apps: {', '.join(opened)}")
                 logger.info(f"✅ System Controller opened apps: {opened}")
             else:
+                any_failure = True
                 sys_observations.append(f"Failed to open apps: {', '.join(apps_to_open)}")
                 logger.warning(f"⚠️ System Controller failed to open apps: {apps_to_open}")
         except Exception as e:
+            any_failure = True
             logger.error(f"❌ App open error: {e}")
             sys_observations.append(f"App open error: {e}")
 
     apps_to_close = system_ctrl.get('apps_to_close')
     if apps_to_close and isinstance(apps_to_close, list):
         try:
-            closed = close_any_app(apps_to_close)
+            close_rep = close_any_app_detailed(apps_to_close)
+            closed = close_rep.get("closed") or []
+            pending_save = close_rep.get("pending_save") or []
+            not_running = close_rep.get("not_running") or []
             if closed:
+                any_success = True
                 sys_observations.append(f"Closed Apps: {', '.join(closed)}")
                 logger.info(f"✅ System Controller closed apps: {closed}")
-            else:
-                sys_observations.append(f"Failed to close apps: {', '.join(apps_to_close)}")
-                logger.warning(f"⚠️ System Controller failed to close apps: {apps_to_close}")
+            if pending_save:
+                any_success = True
+                sys_observations.append(f"Close requested for {', '.join(pending_save)}, waiting on unsaved changes dialog")
+                logger.info(f"ℹ️ System Controller pending save prompt: {pending_save}")
+            if not closed and not pending_save:
+                any_failure = True
+                target_list = not_running if not_running else apps_to_close
+                sys_observations.append(f"Failed to close apps: {', '.join(target_list)}")
+                logger.warning(f"⚠️ System Controller failed to close apps: {target_list}")
         except Exception as e:
+            any_failure = True
             logger.error(f"❌ App close error: {e}")
             sys_observations.append(f"App close error: {e}")
 
@@ -1116,10 +1174,12 @@ def handle_system_controller(system_ctrl: dict) -> str:
         opened_msgs, failed_msgs = open_urls_batch(urls_to_open)
 
         if opened_msgs:
+            any_success = True
             sys_observations.append(f"Opened URLs: {' | '.join(opened_msgs)}")
             logger.info(f"✅ System Controller opened URLs: {opened_msgs}")
 
         if failed_msgs:
+            any_failure = True
             sys_observations.append(f"Failed URLs: {' | '.join(failed_msgs)}")
             logger.error(f"❌ System Controller URL failures: {failed_msgs}")
 
@@ -1128,34 +1188,67 @@ def handle_system_controller(system_ctrl: dict) -> str:
         try:
             logger.info(f"🤖 Agent playing YouTube: {youtube_query}")
             pywhatkit.playonyt(youtube_query)
+            any_success = True
             sys_observations.append(f"Playing on YouTube: '{youtube_query}'")
         except Exception as e:
+            any_failure = True
             logger.error(f"❌ YouTube playback error: {e}")
             sys_observations.append(f"YouTube error: {e}")
 
-    vol_action = system_ctrl.get('volume_action') or system_ctrl.get('volume', {}).get('action')
-    vol_val = system_ctrl.get('volume_value') or system_ctrl.get('volume', {}).get('value', 10)
-    if vol_action:
+    vol_dict = system_ctrl.get('volume') if isinstance(system_ctrl.get('volume'), dict) else {}
+    vol_action_raw = system_ctrl.get('volume_action') or vol_dict.get('action')
+    vol_val = system_ctrl.get('volume_value')
+    if vol_val is None:
+        vol_val = vol_dict.get('value')
+    if vol_val is None:
+        vol_val = 10
+    if vol_action_raw:
+        vol_action = str(vol_action_raw).strip().lower()
         try:
-            relative = vol_action in ['increase', 'decrease']
-            if vol_action == 'decrease': vol_val = -abs(int(vol_val))
-            msg = SystemController.change_volume(int(vol_val), relative)
+            if vol_action == 'mute':
+                msg = SystemController.set_speaker_mute(True)
+            elif vol_action == 'unmute':
+                msg = SystemController.set_speaker_mute(False)
+            else:
+                relative = vol_action in ('increase', 'decrease')
+                val_int = int(vol_val)
+                if vol_action == 'decrease':
+                    val_int = -abs(val_int)
+                msg = SystemController.change_volume(val_int, relative)
+            if "error ->" in str(msg).lower():
+                any_failure = True
+            else:
+                any_success = True
             sys_observations.append(msg)
             logger.info(f"✅ System Controller Volume: {msg}")
         except Exception as e:
+            any_failure = True
             logger.error(f"❌ Volume change error: {e}")
             sys_observations.append(f"Volume error: {e}")
 
-    br_action = system_ctrl.get('brightness_action') or system_ctrl.get('brightness', {}).get('action')
-    br_val = system_ctrl.get('brightness_value') or system_ctrl.get('brightness', {}).get('value', 10)
-    if br_action:
+    br_dict = system_ctrl.get('brightness') if isinstance(system_ctrl.get('brightness'), dict) else {}
+    br_action_raw = system_ctrl.get('brightness_action') or br_dict.get('action')
+    br_val = system_ctrl.get('brightness_value')
+    if br_val is None:
+        br_val = br_dict.get('value')
+    if br_val is None:
+        br_val = 10
+    if br_action_raw:
+        br_action = str(br_action_raw).strip().lower()
         try:
-            relative = br_action in ['increase', 'decrease']
-            if br_action == 'decrease': br_val = -abs(int(br_val))
-            msg = SystemController.change_brightness(int(br_val), relative)
+            relative = br_action in ('increase', 'decrease')
+            val_int = int(br_val)
+            if br_action == 'decrease':
+                val_int = -abs(val_int)
+            msg = SystemController.change_brightness(val_int, relative)
+            if "error ->" in str(msg).lower():
+                any_failure = True
+            else:
+                any_success = True
             sys_observations.append(msg)
             logger.info(f"✅ System Controller Brightness: {msg}")
         except Exception as e:
+            any_failure = True
             logger.error(f"❌ Brightness change error: {e}")
             sys_observations.append(f"Brightness error: {e}")
 
@@ -1166,13 +1259,32 @@ def handle_system_controller(system_ctrl: dict) -> str:
             temp_dir = tempfile.gettempdir()
             expected_path = os.path.join(temp_dir, custom_filename)
             msg = SystemController.capture_screenshot(filename=custom_filename, save_dir=temp_dir)
-            sys_observations.append(msg if "error" in msg.lower() else f"{msg} | ScreenshotPath: {expected_path}. Screenshot taken successfully.")
+            if "error" in str(msg).lower():
+                any_failure = True
+                sys_observations.append(msg)
+            else:
+                any_success = True
+                sys_observations.append(f"{msg} | ScreenshotPath: {expected_path}. Screenshot taken successfully.")
         elif system_action == 'lock':
-            sys_observations.append(SystemController.lock_pc())
+            msg = SystemController.lock_pc()
+            if "error ->" in str(msg).lower():
+                any_failure = True
+            else:
+                any_success = True
+            sys_observations.append(msg)
         elif system_action == 'sleep':
-            sys_observations.append(SystemController.sleep_pc())
+            msg = SystemController.sleep_pc()
+            if "error ->" in str(msg).lower():
+                any_failure = True
+            else:
+                any_success = True
+            sys_observations.append(msg)
 
-    return "System Actions Completed -> " + " | ".join(sys_observations) if sys_observations else "System controller called but no valid parameters provided."
+    if not sys_observations:
+        return "Error -> System controller called but no valid parameters provided."
+    if any_failure and not any_success:
+        return "Error -> " + " | ".join(sys_observations)
+    return "System Actions Completed -> " + " | ".join(sys_observations)
 
 @with_observation
 def handle_image_command_action(image_cmd: dict) -> str:
@@ -1216,64 +1328,95 @@ def handle_calendar_action(calendar_cmd: dict) -> str:
     if action == 'delete': return delete_event(calendar_cmd.get('event_id'), calendar_cmd.get('summary_query'))
     return f"Unknown calendar action '{action}'."
 
-@with_observation
-def handle_file_operations(file_ops: dict) -> str:
-    logger.info("🤖 Agent executing File Operation")
-    action = file_ops.get("action")
-    if action == "repo_map":
-        return file_editor.get_repo_map(file_path=file_ops.get("file_path"))
-    if action == "view":
-        fp, fps = file_ops.get("file_path"), file_ops.get("file_paths")
-        if not fp and not fps: return "[ERROR] Either 'file_path' or 'file_paths' must be provided for view."
-        return file_editor.view(
-            file_path=os.path.abspath(fp.replace("\\", "/")) if fp else None,
-            file_paths=[os.path.abspath(p.replace("\\", "/")) for p in fps if p] if fps else None,
-            start_line=_safe_int(file_ops.get("start_line")),
-            end_line=_safe_int(file_ops.get("end_line"))
+def handle_file_operations(file_ops: dict):
+    try:
+        logger.info("🤖 Agent executing File Operation")
+        if not isinstance(file_ops, dict):
+            return "Observation: [ERROR] file_operations arguments must be a JSON object."
+        action = file_ops.get("action")
+        res = None
+        if action == "repo_map":
+            res = file_editor.get_repo_map(file_path=file_ops.get("file_path"))
+        elif action == "view":
+            fp, fps = file_ops.get("file_path"), file_ops.get("file_paths")
+            if not fp and not fps:
+                return "Observation: [ERROR] Either 'file_path' or 'file_paths' must be provided for view."
+            res = file_editor.view(
+                file_path=os.path.abspath(fp.replace("\\", "/")) if fp else None,
+                file_paths=[os.path.abspath(p.replace("\\", "/")) for p in fps if p] if fps else None,
+                start_line=_safe_int(file_ops.get("start_line")),
+                end_line=_safe_int(file_ops.get("end_line"))
+            )
+        elif action == "replace_block":
+            fp, sb, rb = file_ops.get("file_path"), file_ops.get("search_block"), file_ops.get("replace_block")
+            if not fp:
+                return "Observation: [ERROR] Missing 'file_path' for replace_block."
+            if not sb or rb is None:
+                return "Observation: [ERROR] Missing 'search_block' or 'replace_block' for replace_block action."
+            res = file_editor.replace_block(os.path.abspath(fp.replace("\\", "/")), str(sb), str(rb))
+        elif action == "create":
+            fp, content, files = file_ops.get("file_path"), file_ops.get("content", ""), file_ops.get("files")
+            if not fp and not files:
+                return "Observation: [ERROR] Either 'file_path' or 'files' must be provided for create."
+            if files:
+                for item in files:
+                    if isinstance(item, dict) and "file_path" in item:
+                        item["file_path"] = os.path.abspath(item["file_path"].replace("\\", "/"))
+            res = file_editor.create(
+                file_path=os.path.abspath(fp.replace("\\", "/")) if fp else None,
+                content=content,
+                files=files
+            )
+        else:
+            hint = ""
+            if action is None and (file_ops.get("files") or file_ops.get("content") or file_ops.get("file_path")):
+                hint = (
+                    "\n\n[EXACT SIGNAL FROM EXECUTOR — NO HALLUCINATION]: You sent file content but "
+                    "the 'action' field is MISSING from the tool arguments. The incoming JSON was "
+                    "truncated by the LLM server before the 'action' key could be generated. "
+                    "THIS IS SERVER-SIDE TRUNCATION, not a missing parameter.\n"
+                    "FIX: Reduce your next tool call payload to < 2500 chars. Create ONE file per step."
+                )
+            return f"Observation: [ERROR] Unknown file action '{action}'. Supported: repo_map, view, replace_block, create.{hint}"
+
+        if isinstance(res, dict) and res.get("type") == "image_payload":
+            obs_txt = str(res.get("observation") or "").strip()
+            if obs_txt and not obs_txt.startswith("Observation:"):
+                res = dict(res)
+                res["observation"] = f"Observation: {obs_txt}"
+            return res
+
+        text_res = str(res)
+        return text_res if text_res.startswith("Observation:") else f"Observation: {text_res}"
+    except Exception as e:
+        logger.error(
+            f"❌ Tool execution failed in handle_file_operations: {e}\n{traceback.format_exc()}",
+            extra={"ui_shown": True},
         )
-    if action == "replace_block":
-        fp, sb, rb = file_ops.get("file_path"), file_ops.get("search_block"), file_ops.get("replace_block")
-        if not fp: return "[ERROR] Missing 'file_path' for replace_block."
-        if not sb or rb is None: return "[ERROR] Missing 'search_block' or 'replace_block' for replace_block action."
-        return file_editor.replace_block(os.path.abspath(fp.replace("\\", "/")), str(sb), str(rb))
-    if action == "create":
-        fp, content, files = file_ops.get("file_path"), file_ops.get("content", ""), file_ops.get("files")
-        if not fp and not files: return "[ERROR] Either 'file_path' or 'files' must be provided for create."
-        if files:
-            for item in files:
-                if "file_path" in item: item["file_path"] = os.path.abspath(item["file_path"].replace("\\", "/"))
-        return file_editor.create(
-            file_path=os.path.abspath(fp.replace("\\", "/")) if fp else None,
-            content=content,
-            files=files
-        )
-    hint = ""
-    if action is None and (file_ops.get("files") or file_ops.get("content") or file_ops.get("file_path")):
-        hint = (
-            "\n\n[EXACT SIGNAL FROM EXECUTOR — NO HALLUCINATION]: You sent file content but "
-            "the 'action' field is MISSING from the tool arguments. The incoming JSON was "
-            "truncated by the LLM server before the 'action' key could be generated. "
-            "THIS IS SERVER-SIDE TRUNCATION, not a missing parameter.\n"
-            "FIX: Reduce your next tool call payload to < 2500 chars. Create ONE file per step."
-        )
-    return f"[ERROR] Unknown file action '{action}'. Supported: repo_map, view, replace_block, create.{hint}"
+        return f"Observation: [ERROR] Tool runtime crash: {str(e)}"
 
 @with_observation
 def handle_clipboard_action(clipboard_cmd: dict) -> str:
-    action_type = clipboard_cmd.get('action')
+    action_type = str(clipboard_cmd.get('action') or '').strip().lower()
     if action_type == 'read':
         logger.info("🤖 Agent executing Clipboard: READ")
-        content = read_clipboard()
-        return f"Clipboard currently contains this text -> {content}" if content else "Clipboard is empty right now."
+        res = read_clipboard()
+        if isinstance(res, str) and res.startswith("Observation:"):
+            return res
+        return f"Clipboard currently contains this text -> {res}" if res else "Clipboard is empty right now."
     if action_type == 'write':
         content_to_write = clipboard_cmd.get('content', '')
-        if not content_to_write: return "Missing 'content' to write to clipboard."
+        if not content_to_write:
+            return "[ERROR] Missing 'content' to write to clipboard."
         logger.info("🤖 Agent executing Clipboard: WRITE")
-        if write_clipboard(content_to_write):
+        res = write_clipboard(content_to_write)
+        if isinstance(res, str) and res.startswith("Observation:"):
+            return res
+        if res:
             return f"Successfully copied text to clipboard. (Length: {len(content_to_write)} characters)."
         logger.error("❌ Failed to write to clipboard via OS.")
-        return "Failed to write text to OS clipboard."
-    return "Unknown clipboard action."
+        return "[ERROR] Failed to write text to OS clipboard."
+    return f"[ERROR] Unknown clipboard action '{action_type}'. Use 'read' or 'write'."
 
 @with_observation
 def handle_ask_user(ask_cmd: dict) -> str:

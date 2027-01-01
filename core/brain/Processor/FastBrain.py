@@ -841,7 +841,7 @@ def _build_fast_brain_tools() -> list:
                         "volume": {
                             "type": "object",
                             "properties": {
-                                "action": {"type": "string", "description": "'set', 'increase', 'decrease'"},
+                                "action": {"type": "string", "description": "'set', 'increase', 'decrease', 'mute', 'unmute'"},
                                 "value": {"type": "integer"},
                             },
                         },
@@ -964,6 +964,10 @@ def _build_fast_brain_tools() -> list:
                                     "required": ["action"],
                                 },
                                 "description": "2-5 deterministic micro-steps for action='sequence'.",
+                            },
+                            "confirmed_risky": {
+                                "type": "boolean",
+                                "description": "Default false. Set true ONLY after SAFETY_BRAKE fired and the user explicitly confirmed the risky action.",
                             },
                             "is_final": {
                                 "type": "boolean",
@@ -1403,15 +1407,26 @@ def _execute_system_controller_live(
 
     elapsed = time.perf_counter() - t_exec
     detail_str = " · ".join(sys_parts) or "executed"
-    terminal_ui.show_tool_event("system_controller", detail_str, status="ok", duration_s=elapsed)
-    logger.info(f"✅ system_controller live executed ({elapsed:.2f}s) | {detail_str}")
-
     agent_reply = str(args.get("agent_reply") or "").strip()
     if pending_save_apps:
         p_str = ", ".join(pending_save_apps)
         obs_parts.append(f"Close requested for {p_str}, but it is still open waiting on an unsaved changes dialog.")
         agent_reply = f"[calm] {p_str} mein unsaved changes hain — Save ya Don't Save dialog khul gaya hai, batao kya click karun?"
     observation = " | ".join(obs_parts) if obs_parts else f"Executed: {detail_str}"
+    obs_low = observation.strip().lower()
+    is_err = (
+        obs_low.startswith("error")
+        or obs_low.startswith("observation: error")
+        or obs_low.startswith("observation: [error]")
+    )
+    terminal_ui.show_tool_event(
+        "system_controller",
+        detail_str,
+        status="error" if is_err else "ok",
+        duration_s=elapsed,
+        error_detail=observation[:140] if is_err else "",
+    )
+    logger.info(f"{'❌' if is_err else '✅'} system_controller live executed ({elapsed:.2f}s) | {detail_str}")
     return (agent_reply if agent_reply else None), observation, is_final
 
 
@@ -1422,19 +1437,18 @@ def _handle_quick_web_search(
     recent_messages: Optional[List[Dict[str, str]]] = None,
     reply_prefix: str = "",
     is_remote_silent: bool = False,
-) -> str:
+) -> Tuple[str, bool]:
     try:
         args = json.loads(tool_args_str)
     except Exception as e:
         logger.error(f"❌ Failed to parse quick_web_search arguments: {e}\n{traceback.format_exc()}")
-        return "[sad] Sorry bhai, search request parse nahi ho payi."
+        return "[sad] Sorry bhai, search request parse nahi ho payi.", False
 
     query = str(args.get("query") or "").strip()
-    agent_reply = str(args.get("agent_reply") or "[focused] Ek second, check kar raha hoon...").strip()
 
     if not query:
         logger.warning("⚠️ quick_web_search invoked with empty query")
-        return "[sad] Sorry bhai, search query empty tha."
+        return "[sad] Sorry bhai, search query empty tha.", False
 
     t_search = time.perf_counter()
     logger.info(f"🔍 Quick web search initiated | query='{query}'")
@@ -1457,7 +1471,7 @@ def _handle_quick_web_search(
             duration_s=time.perf_counter() - t_search,
             error_detail=str(e)[:140],
         )
-        return "[sad] Sorry bhai, abhi live data fetch karne mein dikkat aa rahi hai."
+        return "[sad] Sorry bhai, abhi live data fetch karne mein dikkat aa rahi hai.", False
 
     search_elapsed = time.perf_counter() - t_search
     search_text = str(search_data or "").strip()
@@ -1479,12 +1493,12 @@ def _handle_quick_web_search(
             error_detail=err_line,
         )
         if "TAVILY_API_KEY" in search_text:
-            return "[sad] Bhai, TAVILY_API_KEY missing hai .env mein. https://tavily.com se free key add karke Jarvis restart karo."
-        return "[sad] Sorry bhai, abhi live search response nahi aaya. Thodi der baad try karo."
+            return "[sad] Bhai, TAVILY_API_KEY missing hai .env mein. https://tavily.com se free key add karke Jarvis restart karo.", False
+        return "[sad] Sorry bhai, abhi live search response nahi aaya. Thodi der baad try karo.", False
 
     if search_text.startswith("Observation: Info"):
         terminal_ui.show_tool_event("quick_web_search", query, status="ok", duration_s=search_elapsed)
-        return "[calm] Bhai, is query ke liye koi fresh live result nahi mila. Thoda specific pooch lo."
+        return "[calm] Bhai, is query ke liye koi fresh live result nahi mila. Thoda specific pooch lo.", True
 
     logger.info(f"✅ Snippets fetched | chars={len(search_text)}")
     terminal_ui.show_tool_event("quick_web_search", query, status="ok", duration_s=search_elapsed)
@@ -1518,11 +1532,11 @@ def _handle_quick_web_search(
         )
     except Exception as e:
         logger.error(f"❌ Quick search final completion failed: {e}\n{traceback.format_exc()}")
-        return "[sad] Sorry bhai, search result summarize nahi ho paya."
+        return "[sad] Sorry bhai, search result summarize nahi ho paya.", False
 
     clean_answer = _sanitize_fast_reply(final_answer)
     logger.info(f"✅ Quick web search completed | query='{query}' | answer_chars={len(clean_answer)}")
-    return clean_answer
+    return clean_answer, bool(clean_answer)
 
 
 def _handle_escalate_to_agentic(
@@ -1531,6 +1545,7 @@ def _handle_escalate_to_agentic(
     memory_instance=None,
     handoff_steps: Optional[List[str]] = None,
     from_gui: bool = False,
+    fast_metadata: Optional[Dict[str, list]] = None,
 ) -> Dict[str, Any]:
     try:
         args = json.loads(tool_args_str)
@@ -1615,6 +1630,20 @@ def _handle_escalate_to_agentic(
             silent=is_silent,
         )
         if isinstance(agentic_result, dict):
+            if isinstance(fast_metadata, dict):
+                merged_meta = dict(agentic_result.get("metadata") or {})
+                for key in ("apps_opened", "apps_closed", "files_touched", "system_events"):
+                    fast_items = fast_metadata.get(key) or []
+                    agent_items = merged_meta.get(key) or []
+                    if fast_items:
+                        combined = list(fast_items)
+                        existing = set(combined)
+                        for it in agent_items:
+                            if it not in existing:
+                                combined.append(it)
+                                existing.add(it)
+                        merged_meta[key] = combined
+                agentic_result["metadata"] = merged_meta
             logger.info(f"✅ Escalation complete | agentic_response_chars={len(str(agentic_result.get('response', '')))}")
             return agentic_result
         logger.warning("⚠️ Agentic returned non-dict result during escalation. Falling back to error message.")
@@ -2154,6 +2183,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         memory_instance,
                         handoff_steps=handoff_steps,
                         from_gui=(is_gui_likely or any(s.startswith("gui(") for s in handoff_steps)),
+                        fast_metadata=metadata_tracker,
                     )
 
                 if (is_stalling_after_error or is_unexecuted_hallucination) and recovery_retries < 2 and step_idx < max_reflex_steps:
@@ -2216,6 +2246,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         memory_instance,
                         handoff_steps=handoff_steps,
                         from_gui=True,
+                        fast_metadata=metadata_tracker,
                     )
 
                 final_response_text = _sanitize_fast_reply(stripped_reply) or "[calm] Done bhai."
@@ -2237,6 +2268,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         memory_instance,
                         handoff_steps=handoff_steps,
                         from_gui=(is_gui_likely or any(s.startswith("gui(") for s in handoff_steps)),
+                        fast_metadata=metadata_tracker,
                     )
 
             sys_calls = [tc for tc in ordered_calls if tc.get("name", "").strip() == "system_controller"]
@@ -2296,8 +2328,15 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         ephemeral=ephemeral,
                         is_remote_silent=is_remote_silent,
                     )
-                    if str(obs_text or "").startswith("Error"):
+                    obs_low = str(obs_text or "").strip().lower()
+                    sys_failed = (
+                        obs_low.startswith("error")
+                        or obs_low.startswith("observation: error")
+                        or obs_low.startswith("observation: [error]")
+                    )
+                    if sys_failed:
                         step_had_tool_failure = True
+                        needs_next_turn = True
                     else:
                         succeeded_any_tool = True
                     handoff_steps.append(f"system_controller -> {obs_text[:180]}")
@@ -2307,24 +2346,24 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         "name": tool_name,
                         "content": obs_text,
                     })
-                    if result.get("apps_to_open") or result.get("urls_to_open"):
+                    if not sys_failed and (result.get("apps_to_open") or result.get("urls_to_open")):
                         opened_app_this_turn = True
                         try:
                             from tools.SystemTools.GuiTools import clear_prewarmed_hwnd
                             clear_prewarmed_hwnd()
                         except Exception:
                             pass
-                    if agent_reply:
-                        response_parts.append(agent_reply)
-                    if not sys_is_final:
-                        needs_next_turn = True
+                    if not sys_failed:
+                        if agent_reply:
+                            response_parts.append(agent_reply)
+                        if not sys_is_final:
+                            needs_next_turn = True
 
                 elif tool_name == "quick_web_search":
                     executed_any_tool = True
-                    succeeded_any_tool = True
                     used_quick_search = True
                     prefix = "\n\n".join(response_parts)
-                    search_response = _handle_quick_web_search(
+                    search_response, search_ok = _handle_quick_web_search(
                         tool_args_str=tool_args_str,
                         raw_command=raw_command,
                         runtime_context=runtime_context,
@@ -2332,6 +2371,10 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                         reply_prefix=prefix,
                         is_remote_silent=is_remote_silent,
                     )
+                    if search_ok:
+                        succeeded_any_tool = True
+                    else:
+                        step_had_tool_failure = True
                     handoff_steps.append(f"quick_web_search -> {search_response[:160]}")
                     tool_result_messages.append({
                         "role": "tool",
@@ -2661,6 +2704,7 @@ def fetch_from_groq(raw_command: str, memory_instance=None, ephemeral: dict = No
                     memory_instance,
                     handoff_steps=handoff_steps,
                     from_gui=(is_gui_likely or any(s.startswith("gui(") for s in handoff_steps)),
+                    fast_metadata=metadata_tracker,
                 )
 
         result["response"] = final_response_text

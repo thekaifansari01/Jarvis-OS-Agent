@@ -13,7 +13,7 @@ def _is_tool_error(text):
     stripped = str(text).strip()
     if not stripped:
         return True
-    if stripped.startswith("Observation: Error"):
+    if stripped.startswith("Observation: Error") or stripped.startswith("Observation: [ERROR]"):
         return True
     if stripped.lower().startswith("<error>"):
         return True
@@ -53,7 +53,7 @@ def execute_search_actions(search_actions_dict):
                 result_text = future.result()
                 if _is_tool_error(result_text):
                     failure_count += 1
-                    failure_details.append(f"{source}: {str(result_text)[:140]}")
+                    failure_details.append(f"{source}: {str(result_text)[:320]}")
                 else:
                     success_count += 1
                     combined_results += f"--- {source} Results ---\n{result_text}\n"

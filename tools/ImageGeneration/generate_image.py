@@ -9,6 +9,7 @@ from PIL import Image
 from dotenv import load_dotenv
 
 from core.logger.logger import logger
+from core.utils.shutdown import is_shutdown
 from core.voice.tts import speak
 from core.brain.config import (
     IMAGE_GEN_API_KEY,
@@ -25,6 +26,8 @@ load_dotenv()
 CREATIONS_DIR = Path.home() / "Documents" / "Jarvis" / "GeneratedImages"
 CREATIONS_DIR.mkdir(parents=True, exist_ok=True)
 
+_HORDE_MAX_WAIT_SECONDS = 300.0
+
 PROMPT_ENHANCER_SYSTEM = (
     "You are an elite AI Visual Art Director and Master Prompt Engineer. "
     "Transform the user's raw or Hinglish image request into a vivid, hyper-detailed, "
@@ -39,6 +42,35 @@ PROMPT_ENHANCER_SYSTEM = (
     "4. Strictly preserve any exact text in quotes, names, or specific colors requested by the user.\n"
     "5. Output ONLY the final enhanced prompt text. Do NOT include explanations, prefixes, labels, or surrounding quotes."
 )
+
+
+def _resolve_save_path(filename: str) -> Path:
+    raw = str(filename or f"image_{int(time.time())}").strip()
+    if not raw.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+        raw = f"{raw}.png"
+    target = Path(raw)
+    if target.is_absolute():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+    return CREATIONS_DIR / os.path.basename(raw)
+
+
+def _is_valid_image_result(result) -> bool:
+    return (
+        isinstance(result, str)
+        and bool(result.strip())
+        and not result.startswith("Observation: Error")
+        and os.path.isfile(result)
+    )
+
+
+def _sleep_interruptible(seconds: float) -> bool:
+    end_ts = time.monotonic() + max(0.1, float(seconds))
+    while time.monotonic() < end_ts:
+        if is_shutdown():
+            return False
+        time.sleep(min(0.4, max(0.05, end_ts - time.monotonic())))
+    return not is_shutdown()
 
 
 def image_to_base64(image_path: str) -> str:
@@ -126,17 +158,21 @@ def generate_image_openai(prompt: str, filename: str):
                     image_url = data["data"][0].get("url")
                     if not image_url:
                         logger.error("No image data or URL in response.")
-                        return None
+                        return "Observation: Error -> Primary image API returned empty image payload."
                     img_response = requests.get(image_url, timeout=60)
+                    img_response.raise_for_status()
                     img = Image.open(BytesIO(img_response.content))
 
-                safe_filename = f"{filename}.png" if not filename.endswith(".png") else filename
-                save_path = CREATIONS_DIR / safe_filename
+                save_path = _resolve_save_path(filename)
                 img.save(save_path)
-                img.show()
+                try:
+                    img.show()
+                except Exception:
+                    pass
                 logger.info("Image generated and saved at: %s", save_path)
                 speak("Sir, image generate ho gayi hai. Aap screen par dekh sakte hain.")
                 return str(save_path.resolve())
+            return "Observation: Error -> Primary image API returned no image data."
         else:
             logger.error("Image generation API error: %s - %s", response.status_code, response.text)
             return f"Observation: Error -> Primary image API rejected request (HTTP {response.status_code}). Trying fallback provider next."
@@ -169,31 +205,49 @@ def generate_image_horde(prompt: str, filename: str) -> str | None:
     }
 
     try:
-        response = requests.post(url, json=payload, headers=headers)
+        response = requests.post(url, json=payload, headers=headers, timeout=30)
         if response.status_code != 202:
             logger.error("AI Horde generation request rejected. Status: %s", response.status_code)
             return f"Observation: Error -> AI Horde fallback rejected request (HTTP {response.status_code}). Both image providers are unavailable right now. Do NOT retry immediately."
 
         task_id = response.json().get("id")
+        if not task_id:
+            return "Observation: Error -> AI Horde did not return a valid task ID. Do NOT retry immediately."
+
         status_url = f"https://aihorde.net/api/v2/generate/status/{task_id}"
         first_notified = False
+        poll_start = time.monotonic()
 
         while True:
-            time.sleep(4)
+            if not _sleep_interruptible(4.0):
+                return "Observation: Error -> Image generation aborted due to Jarvis shutdown."
+            if (time.monotonic() - poll_start) > _HORDE_MAX_WAIT_SECONDS:
+                logger.error("AI Horde generation timed out after %ss.", int(_HORDE_MAX_WAIT_SECONDS))
+                return f"Observation: Error -> AI Horde timed out after {int(_HORDE_MAX_WAIT_SECONDS)} seconds. Do NOT retry immediately."
+
             try:
-                status_res = requests.get(status_url).json()
+                status_res = requests.get(status_url, timeout=20).json()
             except Exception:
                 continue
 
+            if status_res.get("faulted"):
+                return "Observation: Error -> AI Horde generation faulted on server side. Do NOT retry immediately."
+
             if status_res.get("done"):
-                img_url = status_res["generations"][0]["img"]
-                img_res = requests.get(img_url)
+                generations = status_res.get("generations") or []
+                img_url = generations[0].get("img") if generations and isinstance(generations[0], dict) else None
+                if not img_url:
+                    return "Observation: Error -> AI Horde finished without returning an image URL. Do NOT retry immediately."
+                img_res = requests.get(img_url, timeout=60)
+                img_res.raise_for_status()
                 img = Image.open(BytesIO(img_res.content))
 
-                safe_filename = f"{filename}.png" if not filename.endswith(".png") else filename
-                save_path = CREATIONS_DIR / safe_filename
+                save_path = _resolve_save_path(filename)
                 img.save(save_path)
-                img.show()
+                try:
+                    img.show()
+                except Exception:
+                    pass
                 logger.info("AI Horde generation saved at: %s", save_path)
                 speak("Sir, image backup server se generate ho gayi hai.")
                 return str(save_path.resolve())
@@ -237,31 +291,49 @@ def edit_via_horde(prompt: str, source_image_path: str, new_filename: str) -> st
     }
 
     try:
-        response = requests.post(url, json=payload, headers=headers)
+        response = requests.post(url, json=payload, headers=headers, timeout=30)
         if response.status_code != 202:
             logger.error("AI Horde edit request rejected. Status: %s", response.status_code)
-            return None
+            return f"Observation: Error -> AI Horde edit rejected request (HTTP {response.status_code}). Do NOT retry immediately."
 
         task_id = response.json().get("id")
+        if not task_id:
+            return "Observation: Error -> AI Horde edit did not return a valid task ID. Do NOT retry immediately."
+
         status_url = f"https://aihorde.net/api/v2/generate/status/{task_id}"
         first_notified = False
+        poll_start = time.monotonic()
 
         while True:
-            time.sleep(4)
+            if not _sleep_interruptible(4.0):
+                return "Observation: Error -> Image edit aborted due to Jarvis shutdown."
+            if (time.monotonic() - poll_start) > _HORDE_MAX_WAIT_SECONDS:
+                logger.error("AI Horde edit timed out after %ss.", int(_HORDE_MAX_WAIT_SECONDS))
+                return f"Observation: Error -> AI Horde edit timed out after {int(_HORDE_MAX_WAIT_SECONDS)} seconds. Do NOT retry immediately."
+
             try:
-                status_res = requests.get(status_url).json()
+                status_res = requests.get(status_url, timeout=20).json()
             except Exception:
                 continue
 
+            if status_res.get("faulted"):
+                return "Observation: Error -> AI Horde edit faulted on server side. Do NOT retry immediately."
+
             if status_res.get("done"):
-                img_url = status_res["generations"][0]["img"]
-                img_res = requests.get(img_url)
+                generations = status_res.get("generations") or []
+                img_url = generations[0].get("img") if generations and isinstance(generations[0], dict) else None
+                if not img_url:
+                    return "Observation: Error -> AI Horde edit finished without returning an image URL. Do NOT retry immediately."
+                img_res = requests.get(img_url, timeout=60)
+                img_res.raise_for_status()
                 img = Image.open(BytesIO(img_res.content))
 
-                safe_filename = f"{new_filename}.png" if not new_filename.endswith(".png") else new_filename
-                save_path = CREATIONS_DIR / safe_filename
+                save_path = _resolve_save_path(new_filename)
                 img.save(save_path)
-                img.show()
+                try:
+                    img.show()
+                except Exception:
+                    pass
                 logger.info("Editing complete. Saved at: %s", save_path)
                 speak("Sir, image successfully edit ho gayi hai. Aap screen par dekh sakte hain.")
                 return str(save_path.resolve())
@@ -291,12 +363,12 @@ def handle_image_command(action_type: str, prompt: str, filename: str = None, ta
     if action_type == "generate":
         enhanced_prompt = enhance_image_prompt(prompt)
         result = generate_image_openai(enhanced_prompt, filename)
-        if isinstance(result, str) and result.startswith("Observation: Success"):
+        if _is_valid_image_result(result):
             return result
         primary_error = result
         logger.warning("Primary image generation failed. Falling back to AI Horde.")
         result = generate_image_horde(enhanced_prompt, filename)
-        if isinstance(result, str) and result.startswith("Observation: Success"):
+        if _is_valid_image_result(result):
             return result
         return f"Observation: Error -> Both image generation providers failed. Primary: {primary_error or 'unknown'}. Fallback: {result or 'unknown'}. Do NOT retry."
 
@@ -305,17 +377,25 @@ def handle_image_command(action_type: str, prompt: str, filename: str = None, ta
             logger.warning("Edit command missing target file.")
             return "Observation: Error -> Edit action requires 'target_file' parameter with the absolute path of the image to edit."
 
-        safe_target = f"{target_file}.png" if not target_file.endswith(".png") else target_file
-        source_path = Path(target_file) if os.path.exists(target_file) else CREATIONS_DIR / safe_target
+        direct_path = Path(target_file)
+        if direct_path.is_file():
+            source_path = direct_path
+        else:
+            cand_raw = CREATIONS_DIR / target_file
+            safe_target = f"{target_file}.png" if not str(target_file).lower().endswith(".png") else target_file
+            cand_png = CREATIONS_DIR / safe_target
+            source_path = cand_raw if cand_raw.is_file() else cand_png
 
-        if not source_path.exists():
+        if not source_path.is_file():
             logger.warning("Target image not found: %s", source_path)
-            return f"Observation: Error -> Source image not found at '{safe_target}'. Provide a valid absolute path."
+            return f"Observation: Error -> Source image not found at '{target_file}'. Provide a valid absolute path."
 
-        result = edit_via_horde(prompt, source_path, filename)
-        if result is None:
-            return "Observation: Error -> AI Horde edit failed. Provider unavailable. Do NOT retry."
-        return result
+        result = edit_via_horde(prompt, str(source_path), filename)
+        if _is_valid_image_result(result):
+            return result
+        if isinstance(result, str) and result.startswith("Observation: Error"):
+            return result
+        return "Observation: Error -> AI Horde edit failed. Provider unavailable. Do NOT retry."
 
     logger.error("Unknown image action: %s", action_type)
     return f"Observation: Error -> Unknown image action '{action_type}'. Use 'generate' or 'edit'."

@@ -25,16 +25,25 @@ _service_lock = threading.Lock()
 def helper_format_to_iso(time_str: str, default_time_suffix: str = "00:00:00") -> str:
     if not time_str:
         return ""
-    time_str = time_str.strip()
-    if "T" in time_str and ("+" in time_str or "Z" in time_str):
-        return time_str
-    try:
-        if len(time_str) == 10:
-            time_str = f"{time_str} {default_time_suffix}"
-        dt = datetime.datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
-        return dt.strftime('%Y-%m-%dT%H:%M:%S+05:30')
-    except Exception:
-        return ""
+    time_str = str(time_str).strip()
+    if "T" in time_str:
+        tail = time_str.split("T", 1)[1]
+        if tail.endswith("Z") or "+" in tail or "-" in tail:
+            return time_str
+    if len(time_str) == 10:
+        time_str = f"{time_str} {default_time_suffix}"
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ):
+        try:
+            dt = datetime.datetime.strptime(time_str, fmt)
+            return dt.strftime('%Y-%m-%dT%H:%M:%S+05:30')
+        except ValueError:
+            continue
+    return ""
 
 def clear_calendar_cache():
     global _service_cache
@@ -141,7 +150,7 @@ def create_event(summary: str, start_time: str, end_time: str, description: str 
         return f"Observation: Success -> Event '{summary}' scheduled successfully. Event ID: '{event.get('id')}'."
     except Exception as e:
         logger.error(f"❌ Failed to create event: {e}")
-        return f"Observation: API Error while creating event -> {e}"
+        return f"Observation: Error -> API Error while creating event: {e}"
 
 def check_events(start_time: str = None, end_time: str = None, max_results: int = 10) -> str:
     logger.info("🔍 Checking calendar events...")
@@ -153,8 +162,14 @@ def check_events(start_time: str = None, end_time: str = None, max_results: int 
         start_iso = datetime.datetime.utcnow().isoformat() + 'Z'
     else:
         start_iso = helper_format_to_iso(start_time, "00:00:00")
+        if not start_iso:
+            return "Observation: Error -> Invalid start_time format. Use 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'."
 
-    end_iso = helper_format_to_iso(end_time, "23:59:59") if end_time else None
+    end_iso = None
+    if end_time:
+        end_iso = helper_format_to_iso(end_time, "23:59:59")
+        if not end_iso:
+            return "Observation: Error -> Invalid end_time format. Use 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'."
 
     try:
         events_result = service.events().list(
@@ -181,7 +196,7 @@ def check_events(start_time: str = None, end_time: str = None, max_results: int 
         return output
     except Exception as e:
         logger.error(f"❌ Failed to fetch events: {e}")
-        return f"Observation: API Error while fetching events -> {e}"
+        return f"Observation: Error -> API Error while fetching events: {e}"
 
 def delete_event(event_id: str = None, summary_query: str = None) -> str:
     logger.info(f"🗑️ Deleting calendar event (ID: {event_id}, query: {summary_query})")
@@ -226,7 +241,7 @@ def delete_event(event_id: str = None, summary_query: str = None) -> str:
 
     except Exception as e:
         logger.error(f"❌ Failed to delete event: {e}")
-        return f"Observation: API Error while deleting event -> {e}"
+        return f"Observation: Error -> API Error while deleting event: {e}"
 
 if __name__ == '__main__':
     auth, stat = authenticate_calendar()

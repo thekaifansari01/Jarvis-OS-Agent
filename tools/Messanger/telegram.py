@@ -1,6 +1,6 @@
 import os
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from telethon import TelegramClient
 
@@ -13,6 +13,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 SESSION_DIR = os.path.join(BASE_DIR, "Data", "SessionCookies")
 os.makedirs(SESSION_DIR, exist_ok=True)
 SESSION_FILE = os.path.join(SESSION_DIR, "jarvis_telegram_session")
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
 def _check_telegram_ready():
@@ -60,8 +62,17 @@ async def _fetch_chats(to_target, start_date, end_date):
         return "Observation: Error -> Target, start_date, and end_date are all required."
 
     try:
-        start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+        start_dt = datetime.strptime(str(start_date).strip(), "%Y-%m-%d").replace(tzinfo=IST_TZ)
+        end_dt = datetime.strptime(str(end_date).strip(), "%Y-%m-%d").replace(
+            hour=23, minute=59, second=59, tzinfo=IST_TZ
+        )
+        if start_dt > end_dt:
+            start_dt, end_dt = (
+                end_dt.replace(hour=0, minute=0, second=0),
+                start_dt.replace(hour=23, minute=59, second=59),
+            )
+            start_date, end_date = end_date, start_date
+        offset_dt = end_dt + timedelta(seconds=1)
     except ValueError:
         return "Observation: Error -> Invalid date format. Use YYYY-MM-DD."
 
@@ -69,11 +80,12 @@ async def _fetch_chats(to_target, start_date, end_date):
         async with TelegramClient(SESSION_FILE, API_ID, API_HASH) as client:
             chat_lines = [f"[TELEGRAM CHAT HISTORY WITH {to_target.upper()} | {start_date} to {end_date}]"]
             count = 0
-            async for msg in client.iter_messages(to_target, offset_date=end_dt):
-                if msg.date < start_dt:
+            async for msg in client.iter_messages(to_target, offset_date=offset_dt):
+                msg_dt = msg.date.astimezone(IST_TZ) if msg.date.tzinfo else msg.date.replace(tzinfo=timezone.utc).astimezone(IST_TZ)
+                if msg_dt < start_dt:
                     break
                 sender = "Me (Jarvis)" if msg.out else to_target.capitalize()
-                msg_time = msg.date.strftime("%d %b, %H:%M")
+                msg_time = msg_dt.strftime("%d %b, %H:%M")
                 text = msg.text or ""
                 if msg.media:
                     text += " [Media Attachment]"

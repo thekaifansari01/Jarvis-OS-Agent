@@ -674,12 +674,12 @@ class MCPManager:
             clients = list(self._clients.values())
         for s_name in server_names:
             clean_s = s_name.lower().strip()
-            if len(clean_s) >= 3 and clean_s in cmd_lower:
+            if len(clean_s) >= 3 and re.search(rf"(?<![a-z0-9_]){re.escape(clean_s)}(?![a-z0-9_])", cmd_lower):
                 return True
         for client in clients:
             for tool in getattr(client, "tools", []) or []:
                 raw_t = str(getattr(tool, "name", "")).lower().strip()
-                if len(raw_t) >= 4 and raw_t in cmd_lower:
+                if len(raw_t) >= 4 and re.search(rf"(?<![a-z0-9_]){re.escape(raw_t)}(?![a-z0-9_])", cmd_lower):
                     return True
         return False
 

@@ -11,6 +11,7 @@ def _find_whatsapp_creds():
     except Exception:
         file_dir = Path.cwd()
     candidates = [
+        file_dir.parent.parent.parent,
         file_dir.parent.parent,
         file_dir.parent,
         file_dir,

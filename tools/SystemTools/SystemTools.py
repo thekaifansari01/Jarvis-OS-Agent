@@ -97,6 +97,31 @@ class SystemController:
                 return msg
 
     @staticmethod
+    def set_speaker_mute(muted: bool):
+        target_mute = 1 if muted else 0
+        state = "Muted" if muted else "Unmuted"
+        logger.info(f"🔇 Setting speaker mute: {state}")
+        try:
+            volume_interface = SystemController._get_audio_interface()
+            volume_interface.SetMute(target_mute, None)
+            msg = f"Observation: Success -> System speakers are now {state}."
+            logger.info(f"✅ {msg}")
+            return msg
+        except Exception as e:
+            try:
+                HWND_BROADCAST = 0xFFFF
+                WM_APPCOMMAND = 0x0319
+                APPCOMMAND_VOLUME_MUTE = 0x80000
+                ctypes.windll.user32.SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, APPCOMMAND_VOLUME_MUTE)
+                msg = f"Observation: Success -> System speakers mute state toggled via native fallback ({state})."
+                logger.info(f"✅ {msg}")
+                return msg
+            except Exception as native_err:
+                msg = f"Observation: Error -> Setting speaker mute failed: {str(e)}. Native fallback also failed: {native_err}. Do NOT retry."
+                logger.error(msg)
+                return msg
+
+    @staticmethod
     def change_brightness(amount: int, relative: bool = True):
         logger.info(f"☀️ Brightness change: amount={amount}, relative={relative}")
         try:

@@ -421,6 +421,10 @@ def get_native_tools():
                                 type=types.Type.INTEGER,
                                 description="Optional maximum number of items for list actions."
                             ),
+                            "include_ongoing": types.Schema(
+                                type=types.Type.BOOLEAN,
+                                description="Optional for 'get_notifications': set true to include ongoing/persistent notifications."
+                            ),
                             "notification_id": types.Schema(
                                 type=types.Type.STRING,
                                 description="Notification ID to dismiss for 'dismiss_notification'."
@@ -912,14 +916,23 @@ def get_native_tools():
                                     properties={
                                         "id": types.Schema(type=types.Type.STRING),
                                         "group": types.Schema(type=types.Type.STRING),
+                                        "coord_mode": types.Schema(type=types.Type.STRING),
                                         "x": types.Schema(type=types.Type.NUMBER),
                                         "y": types.Schema(type=types.Type.NUMBER),
                                         "w": types.Schema(type=types.Type.NUMBER),
                                         "h": types.Schema(type=types.Type.NUMBER),
                                         "r": types.Schema(type=types.Type.NUMBER),
+                                        "from_x": types.Schema(type=types.Type.NUMBER),
+                                        "from_y": types.Schema(type=types.Type.NUMBER),
+                                        "to_x": types.Schema(type=types.Type.NUMBER),
+                                        "to_y": types.Schema(type=types.Type.NUMBER),
+                                        "bbox": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
+                                        "pointer_to": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.NUMBER)),
                                         "anchor": types.Schema(type=types.Type.STRING),
                                         "element_id": types.Schema(type=types.Type.INTEGER),
                                         "expected_text": types.Schema(type=types.Type.STRING),
+                                        "target_element_id": types.Schema(type=types.Type.INTEGER),
+                                        "target_expected_text": types.Schema(type=types.Type.STRING),
                                         "color": types.Schema(type=types.Type.STRING),
                                         "bg_color": types.Schema(type=types.Type.STRING),
                                         "text_color": types.Schema(type=types.Type.STRING),
@@ -930,6 +943,7 @@ def get_native_tools():
                                         "font_size": types.Schema(type=types.Type.INTEGER),
                                         "opacity": types.Schema(type=types.Type.NUMBER),
                                         "value": types.Schema(type=types.Type.NUMBER),
+                                        "max": types.Schema(type=types.Type.NUMBER),
                                         "display_value": types.Schema(type=types.Type.STRING),
                                         "delta": types.Schema(type=types.Type.STRING),
                                         "subtitle": types.Schema(type=types.Type.STRING),
@@ -1075,7 +1089,7 @@ def get_native_tools():
                             "apps_to_close": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="List of desktop apps/names to close."),
                             "urls_to_open": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="List of URLs to open in the browser."),
                             "youtube_play": types.Schema(type=types.Type.STRING, description="Search query or title to play directly on YouTube."),
-                            "volume_action": types.Schema(type=types.Type.STRING, description="Must be 'set', 'increase', or 'decrease'."),
+                            "volume_action": types.Schema(type=types.Type.STRING, description="Must be 'set', 'increase', 'decrease', 'mute', or 'unmute'."),
                             "volume_value": types.Schema(type=types.Type.INTEGER, description="Percentage (0-100)."),
                             "brightness_action": types.Schema(type=types.Type.STRING, description="Must be 'set', 'increase', or 'decrease'."),
                             "brightness_value": types.Schema(type=types.Type.INTEGER, description="Percentage (0-100)."),

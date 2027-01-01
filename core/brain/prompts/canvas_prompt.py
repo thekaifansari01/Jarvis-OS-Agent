@@ -32,7 +32,7 @@ SCREEN_CANVAS_PROMPT = """<domain_module name="screen_canvas_visual_studio">
 
   <svg_tiny_rendering_rules>
     <directive>The renderer uses Qt QSvgRenderer (SVG 1.2 Tiny). Strictly follow these rules so every SVG renders crisply with zero blank outputs:
-    1. Always include xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" and an explicit numeric viewBox="0 0 W H" matching the aspect ratio of your item's w/h.
+    1. Always include xmlns="http://www.w3.org/2000/svg" and an explicit numeric viewBox="0 0 W H" matching the aspect ratio of your item's w/h.
     2. Use ONLY standard vector tags: svg, defs, linearGradient, radialGradient, stop, g, rect, circle, ellipse, line, polyline, polygon, path, text.
     3. NEVER use CSS <style> blocks, class attributes, <marker>, marker-end, marker-start, <filter> (feGaussianBlur/drop-shadow), <clipPath>, <foreignObject>, <script>, <image>, event attributes, or external http/file/data URLs. Draw arrowheads explicitly using <polygon points="..."/> instead of <marker>.
     4. NEVER use rgba() or hsla() color strings. Always use #RRGGBB hex colors paired with fill-opacity or stroke-opacity attributes, and always XML-escape '&' as '&amp;', '<' as '&lt;', '>' as '&gt;' inside text nodes.

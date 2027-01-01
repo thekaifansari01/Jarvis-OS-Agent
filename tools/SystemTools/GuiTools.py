@@ -2371,26 +2371,17 @@ def _emit_safety_brake_overlay(gui_cmd: dict, elements_snapshot: list, risky_lab
 
 def _clipboard_read_safe():
     try:
-        from tools.SystemTools.clipboard_tool import read_clipboard
-        return read_clipboard()
+        import pyperclip
+        val = pyperclip.paste()
+        return val if isinstance(val, str) else None
     except Exception:
-        try:
-            import pyperclip
-            return pyperclip.paste()
-        except Exception:
-            return None
+        return None
 
 
 def _clipboard_write_safe(text):
     try:
-        from tools.SystemTools.clipboard_tool import write_clipboard
-        if write_clipboard(text):
-            return True
-    except Exception:
-        pass
-    try:
         import pyperclip
-        pyperclip.copy(text)
+        pyperclip.copy(str(text))
         return True
     except Exception:
         return False
@@ -4053,6 +4044,26 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
 
         with _FAST_LOCK:
             elements_snapshot = list(_FAST_ELEMENTS)
+            cached_hwnd = int(_FAST_ELEMENTS_HWND or 0)
+
+        fg_before = _get_foreground_window_info()
+        fg_hwnd = int(fg_before.get("hwnd") or 0)
+
+        if (
+            _cmd_uses_element_id(gui_cmd)
+            and cached_hwnd
+            and fg_hwnd
+            and fg_hwnd != cached_hwnd
+            and not fg_before.get("is_overlay")
+            and not _is_jarvis_or_terminal_window(fg_hwnd)
+            and fg_before.get("class_name") not in _SHELL_DESKTOP_CLASSES
+        ):
+            return _resp(
+                False,
+                "error",
+                f"Active window changed to '{fg_before.get('title', 'Unknown')[:60]}' "
+                f"since elements were grounded (previous element_ids are stale). Call 're_observe' or 'focus_window' first.",
+            )
 
         risky_label = _check_safety_brake(gui_cmd, elements_snapshot)
         if risky_label:
@@ -4061,7 +4072,6 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
             logger.warning(f"🛡️ Fast GUI safety brake triggered on '{risky_label}'.")
             return _resp(False, "safety_brake", msg, safety_label=risky_label)
 
-        fg_before = _get_foreground_window_info()
         browser_nav = _is_browser_navigation_action(gui_cmd, fg_before)
         before_img = None if is_final else _capture_rgb(hide_canvas=False)
 
@@ -4072,7 +4082,7 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
             if len(steps) > 5:
                 return _resp(False, "error", "'sequence' supports at most 5 steps in FastBrain.")
 
-            initial_hwnd = fg_before.get("hwnd", 0)
+            initial_hwnd = fg_hwnd
             completed_logs = []
             last_target_xy = None
             stop_note = ""
@@ -4083,6 +4093,10 @@ def execute_fast_gui_action(gui_cmd: dict, allow_vision: bool = False) -> dict:
                     return _resp(False, "aborted", f"Fast GUI stopped at step {idx}: {reason}", abort_reason=reason)
                 if not isinstance(sub, dict):
                     stop_note = f"Step {idx} must be an object."
+                    break
+                sub_action = str(sub.get("action") or "").strip()
+                if sub_action in ("sequence", "observe", "re_observe", "zoom_region", "list_windows"):
+                    stop_note = f"Step {idx}: '{sub_action}' is not allowed inside 'sequence'."
                     break
                 if idx > 1 and sub.get("element_id") is not None:
                     if _get_foreground_window_info().get("hwnd", 0) != initial_hwnd:

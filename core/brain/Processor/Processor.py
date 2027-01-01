@@ -629,6 +629,8 @@ def _finalize_reflex_response(
     metadata: Optional[dict] = None,
     show_popup: bool = True,
     emit_route: bool = True,
+    tool_status: str = "ok",
+    error_detail: str = "",
 ) -> Dict[str, Any]:
     ephemeral = memory_instance.ephemeral if (memory_instance and hasattr(memory_instance, "ephemeral")) else {}
     is_remote_silent = bool(isinstance(ephemeral, dict) and ephemeral.get("force_silent_agentic", False))
@@ -643,18 +645,24 @@ def _finalize_reflex_response(
     elapsed_s = time.perf_counter() - start_ts
     if emit_route:
         terminal_ui.show_route("FAST", domains=["local_reflex"], latency_ms=elapsed_s * 1000.0, source="reflex")
-    terminal_ui.show_tool_event(tool_name, tool_detail, status="ok", duration_s=elapsed_s)
+    terminal_ui.show_tool_event(
+        tool_name,
+        tool_detail,
+        status=tool_status,
+        duration_s=elapsed_s,
+        error_detail=error_detail,
+    )
     terminal_ui.show_response(reply, brain="FAST", elapsed_s=elapsed_s, tags=tags)
 
     if not is_remote_silent:
         update_fast_status(
-            "reflex",
-            "Reflex",
+            "error" if tool_status == "error" else "reflex",
+            "Error" if tool_status == "error" else "Reflex",
             tool_detail,
             elapsed_s=elapsed_s,
             show_esc=False,
             aura=False,
-            auto_hide_ms=950,
+            auto_hide_ms=1600 if tool_status == "error" else 950,
         )
         if show_popup or is_popup_running():
             if not is_popup_running():
@@ -921,16 +929,52 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if _REFLEX_MULTI_INTENT_RE.search(cleaned):
         return None
 
-    if re.match(r"^(?:volume|awaaz|sound)\s+(?:mute|band(?:\s+kar(?:o|do)?)?|zero|0)$|^mute(?:\s+(?:volume|sound|awaaz))?$", cleaned):
+    def _is_sys_err(res_msg: Any) -> bool:
+        return str(res_msg or "").strip().lower().startswith("observation: error")
+
+    if re.match(r"^(?:volume|awaaz|sound)\s+(?:unmute|chalu(?:\s+kar(?:o|do)?)?|on(?:\s+kar(?:o|do)?)?)$|^unmute(?:\s+(?:volume|sound|awaaz))?(?:\s+kar(?:o|\s*do)?)?$", cleaned):
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_volume(0, False)
+        res_msg = SystemController.set_speaker_mute(False)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Volume unmute karne mein error aa gaya.",
+                start_ts,
+                "system_controller",
+                "volume unmute",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
-            "[calm] Volume mute kar diya.",
+            "[calm] Volume unmute kar diya.",
             start_ts,
             "system_controller",
-            "volume mute",
+            "volume unmute",
             memory_instance=memory_instance,
-            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Volume muted"]},
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Volume unmuted"]},
+        )
+
+    if re.match(r"^(?:volume|awaaz|sound)\s+(?:mute|band(?:\s+kar(?:o|do)?)?|zero|0)$|^mute(?:\s+(?:volume|sound|awaaz))?(?:\s+kar(?:o|\s*do)?)?$", cleaned):
+        from tools.SystemTools.SystemTools import SystemController
+        is_zero_cmd = bool(re.search(r"\b(?:zero|0)$", cleaned))
+        res_msg = SystemController.change_volume(0, False) if is_zero_cmd else SystemController.set_speaker_mute(True)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Volume mute karne mein error aa gaya.",
+                start_ts,
+                "system_controller",
+                "volume mute",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
+        return _finalize_reflex_response(
+            "[calm] Volume 0% set kar diya." if is_zero_cmd else "[calm] Volume mute kar diya.",
+            start_ts,
+            "system_controller",
+            "volume set 0" if is_zero_cmd else "volume mute",
+            memory_instance=memory_instance,
+            metadata={"apps_opened": [], "apps_closed": [], "files_touched": [], "system_events": ["Volume set 0%" if is_zero_cmd else "Volume muted"]},
         )
 
     vol_set = re.match(
@@ -940,7 +984,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if vol_set:
         val = max(0, min(100, int(vol_set.group(1))))
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_volume(val, False)
+        res_msg = SystemController.change_volume(val, False)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Volume change karne mein error aa gaya.",
+                start_ts,
+                "system_controller",
+                f"volume set {val}",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
             f"[calm] Volume {val}% set kar diya.",
             start_ts,
@@ -957,7 +1011,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if vol_up:
         step = max(2, min(50, int(vol_up.group(1)))) if vol_up.group(1) else 10
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_volume(step, True)
+        res_msg = SystemController.change_volume(step, True)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Volume badhane mein error aa gaya.",
+                start_ts,
+                "system_controller",
+                f"volume +{step}",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
             "[calm] Volume badha diya.",
             start_ts,
@@ -974,7 +1038,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if vol_down:
         step = max(2, min(50, int(vol_down.group(1)))) if vol_down.group(1) else 10
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_volume(-step, True)
+        res_msg = SystemController.change_volume(-step, True)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Volume kam karne mein error aa gaya.",
+                start_ts,
+                "system_controller",
+                f"volume -{step}",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
             "[calm] Volume kam kar diya.",
             start_ts,
@@ -991,7 +1065,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if br_set:
         val = max(0, min(100, int(br_set.group(1))))
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_brightness(val, False)
+        res_msg = SystemController.change_brightness(val, False)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Brightness change nahi ho payi — lagta hai ye monitor brightness control support nahi karta.",
+                start_ts,
+                "system_controller",
+                f"brightness set {val}",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
             f"[calm] Brightness {val}% set kar di.",
             start_ts,
@@ -1008,7 +1092,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if br_up:
         if "full" in cleaned:
             from tools.SystemTools.SystemTools import SystemController
-            SystemController.change_brightness(100, False)
+            res_msg = SystemController.change_brightness(100, False)
+            if _is_sys_err(res_msg):
+                return _finalize_reflex_response(
+                    "[sad] Brightness change nahi ho payi — lagta hai ye monitor brightness control support nahi karta.",
+                    start_ts,
+                    "system_controller",
+                    "brightness set 100",
+                    memory_instance=memory_instance,
+                    tool_status="error",
+                    error_detail=str(res_msg)[:140],
+                )
             return _finalize_reflex_response(
                 "[calm] Brightness full kar di.",
                 start_ts,
@@ -1019,7 +1113,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
             )
         step = max(5, min(50, int(br_up.group(1)))) if br_up.group(1) else 15
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_brightness(step, True)
+        res_msg = SystemController.change_brightness(step, True)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Brightness change nahi ho payi — lagta hai ye monitor brightness control support nahi karta.",
+                start_ts,
+                "system_controller",
+                f"brightness +{step}",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
             "[calm] Brightness badha di.",
             start_ts,
@@ -1036,7 +1140,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
     if br_down:
         step = max(5, min(50, int(br_down.group(1)))) if br_down.group(1) else 15
         from tools.SystemTools.SystemTools import SystemController
-        SystemController.change_brightness(-step, True)
+        res_msg = SystemController.change_brightness(-step, True)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Brightness change nahi ho payi — lagta hai ye monitor brightness control support nahi karta.",
+                start_ts,
+                "system_controller",
+                f"brightness -{step}",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         return _finalize_reflex_response(
             "[calm] Brightness kam kar di.",
             start_ts,
@@ -1054,7 +1168,17 @@ def _try_local_reflex(command: str, memory_instance=None) -> Optional[Dict[str, 
         shot_name = f"jarvis_screenshot_{int(time.time())}.png"
         temp_dir = tempfile.gettempdir()
         shot_full_path = os.path.join(temp_dir, shot_name)
-        SystemController.capture_screenshot(filename=shot_name, save_dir=temp_dir)
+        res_msg = SystemController.capture_screenshot(filename=shot_name, save_dir=temp_dir)
+        if _is_sys_err(res_msg):
+            return _finalize_reflex_response(
+                "[sad] Screenshot save karne mein error aa gaya.",
+                start_ts,
+                "system_controller",
+                "screenshot",
+                memory_instance=memory_instance,
+                tool_status="error",
+                error_detail=str(res_msg)[:140],
+            )
         if memory_instance and hasattr(memory_instance, "set_last_artifact"):
             memory_instance.set_last_artifact("last_screenshot", shot_full_path)
         elif memory_instance and hasattr(memory_instance, "ephemeral"):

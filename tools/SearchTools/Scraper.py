@@ -47,7 +47,7 @@ def scrape_webpage(url: str) -> str:
         
     except Exception as e:
         logger.error(f"Webpage reading tool error: {e}")
-        return f"Observation: Webpage reading tool error -> {e}"
+        return f"Observation: Error -> Webpage reading tool error: {e}"
 
 if __name__ == "__main__":
     test_url = input("🤖 Enter URL to scrape: ")

@@ -244,6 +244,10 @@ def _is_failure_prefix(text: str) -> bool:
         "terminal command timed out",
         "ssh command timed out",
         "ssh execution crashed",
+        "api error",
+        "email fetch failed",
+        "image generate failed",
+        "image edit failed",
     )
     return head_lower.startswith(failure_markers)
 
@@ -853,8 +857,13 @@ def _track_tool_metadata(
             else:
                 evt_desc = f"{t_key} ({act_mode})" + (f" -> {target_to}" if target_to else "")
             metadata_tracker["system_events"].append(evt_desc)
-            if not is_user_cancelled and t_val.get("file_path") and str(t_val["file_path"]) not in metadata_tracker["files_touched"]:
-                metadata_tracker["files_touched"].append(str(t_val["file_path"]))
+            if not is_user_cancelled:
+                if t_val.get("file_path") and str(t_val["file_path"]) not in metadata_tracker["files_touched"]:
+                    metadata_tracker["files_touched"].append(str(t_val["file_path"]))
+                if isinstance(t_val.get("file_paths"), list):
+                    for fp in t_val["file_paths"]:
+                        if fp and str(fp) not in metadata_tracker["files_touched"]:
+                            metadata_tracker["files_touched"].append(str(fp))
         elif t_key == "execute_terminal_command":
             metadata_tracker["system_events"].append(f"Terminal Command: {t_val.get('command', '')}")
         elif t_key == "run_python_code":
@@ -883,7 +892,12 @@ def _build_runtime_footer(step_num: int, max_steps: int, panic_step: int) -> str
 
 
 def _execute_memory_action_local(mem_data: dict, memory_instance) -> str:
-    if isinstance(mem_data, dict) and mem_data.get("search_memory") is not None:
+    if not isinstance(mem_data, dict):
+        return "Observation: Error -> Invalid memory_actions payload."
+
+    outputs: List[str] = []
+
+    if mem_data.get("search_memory") is not None:
         sm = mem_data.get("search_memory")
         if isinstance(sm, dict):
             query = str(sm.get("query") or "all").strip()
@@ -894,40 +908,51 @@ def _execute_memory_action_local(mem_data: dict, memory_instance) -> str:
         logger.info(f"🧠 Agent requesting Unified Memory Search (kind={kind}, query='{query}')")
         try:
             from core.brain.Memory.MemoryStore import memory_store
-            return memory_store.search_memory(query=query, kind=kind)
+            outputs.append(str(memory_store.search_memory(query=query, kind=kind)))
         except Exception as e:
             logger.error(f"❌ Unified Memory Search crashed: {e}", extra={"ui_shown": True})
-            return f"Observation: Memory search error -> {e}"
+            outputs.append(f"Observation: Error -> Memory search error: {e}")
 
-    if isinstance(mem_data, dict) and mem_data.get("recent_logs"):
+    if mem_data.get("recent_logs"):
         if memory_instance:
             query_value = mem_data.get("recent_logs")
             logger.info(f"🧠 Agent requested Conversation Memory (query='{query_value}').")
             history_data = memory_instance.get_chat_history_for_tool(query=query_value)
-            return f"Observation: Retrieved conversation memory:\n\n{history_data}"
-        return "Observation: Error -> Memory system instance is offline."
+            outputs.append(f"Observation: Retrieved conversation memory:\n\n{history_data}")
+        else:
+            outputs.append("Observation: Error -> Memory system instance is offline.")
 
-    if isinstance(mem_data, dict) and mem_data.get("lifetime_recall"):
+    if mem_data.get("lifetime_recall"):
         query = mem_data.get("lifetime_recall")
         logger.info(f"🧠 Agent requesting LTM Recall for: {query}")
         try:
             from core.brain.Memory.LifetimeMemory import ltm_engine
-            return ltm_engine.search_lifetime_memory(query)
+            outputs.append(str(ltm_engine.search_lifetime_memory(query)))
         except Exception as e:
             logger.error(f"❌ LTM Recall tool crashed: {e}", extra={"ui_shown": True})
-            return f"Observation: LTM Recall error -> {e}"
+            outputs.append(f"Observation: Error -> LTM Recall error: {e}")
 
-    if isinstance(mem_data, dict) and mem_data.get("behavioral_recall"):
+    if mem_data.get("behavioral_recall"):
         query = str(mem_data.get("behavioral_recall") or "").strip()
         logger.info(f"🧠 Agent requesting Behavioral Recall for: {query}")
         try:
             from core.brain.Memory.BehavioralEngine import behavioral_pattern_engine
-            return behavioral_pattern_engine.search_patterns(query=query)
+            outputs.append(str(behavioral_pattern_engine.search_patterns(query=query)))
         except Exception as e:
             logger.error(f"❌ Behavioral Recall tool crashed: {e}", extra={"ui_shown": True})
-            return f"Observation: Behavioral Recall error -> {e}"
+            outputs.append(f"Observation: Error -> Behavioral Recall error: {e}")
 
-    return "Observation: No valid memory target provided. Use 'search_memory' or 'recent_logs'."
+    if not outputs:
+        return "Observation: Error -> No valid memory target provided. Use 'search_memory' or 'recent_logs'."
+
+    if len(outputs) == 1:
+        return outputs[0]
+
+    cleaned_parts = [outputs[0]]
+    for part in outputs[1:]:
+        stripped = part[len("Observation:"):].strip() if part.startswith("Observation:") else part.strip()
+        cleaned_parts.append(stripped)
+    return "\n\n".join(cleaned_parts)
 
 
 def run_agentic_loop(

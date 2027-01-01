@@ -344,14 +344,18 @@ def resync_screen_canvas() -> dict:
             "immediate": True,
         })
     ok = bool(ok_vis and ok_draw)
-    summary = f"Resynced {len(replay_items)} canvas item(s) (visible={vis}, exclude_from_capture={excl})."
+    summary = (
+        f"Resynced {len(replay_items)} canvas item(s) (visible={vis}, exclude_from_capture={excl})."
+        if ok
+        else "Failed to publish resync to ScreenCanvas overlay."
+    )
     return {
         "ok": ok,
         "status": "ok" if ok else "error",
         "active_count": len(replay_items),
         "item_ids": [it["id"] for it in replay_items if "id" in it],
         "summary": summary,
-        "observation": f"Observation: {summary}",
+        "observation": f"Observation: {summary}" if ok else f"Observation: Error -> {summary}",
     }
 
 
@@ -938,14 +942,18 @@ def clear_screen_canvas(group: str = "", immediate: bool = False) -> dict:
         "immediate": bool(immediate),
     })
     scope_lbl = f"group '{clean_group}'" if clean_group else "all items"
-    summary = f"Cleared {len(removed)} item(s) ({scope_lbl}); {remaining} remaining."
+    summary = (
+        f"Cleared {len(removed)} item(s) ({scope_lbl}); {remaining} remaining."
+        if ok
+        else "Failed to publish clear command to ScreenCanvas overlay."
+    )
     return {
         "ok": ok,
         "status": "ok" if ok else "error",
         "removed_count": len(removed),
         "active_count": remaining,
         "summary": summary,
-        "observation": f"Observation: {summary}",
+        "observation": f"Observation: {summary}" if ok else f"Observation: Error -> {summary}",
     }
 
 
@@ -1127,12 +1135,16 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
             }
 
         ok = _publish_canvas_payload(payload)
-        summary = f"Updated canvas visibility ({', '.join(changes)})."
+        summary = (
+            f"Updated canvas visibility ({', '.join(changes)})."
+            if ok
+            else "Failed to publish visibility update to ScreenCanvas overlay."
+        )
         return {
             "ok": ok,
             "status": "ok" if ok else "error",
             "summary": summary,
-            "observation": f"Observation: {summary}",
+            "observation": f"Observation: {summary}" if ok else f"Observation: Error -> {summary}",
             "item_ids": [],
             "active_count": active_cnt,
         }
@@ -1179,12 +1191,16 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
             "group": group,
             "immediate": immediate,
         })
-        summary = f"Removed {len(removed_actual)} canvas item(s); {remaining} remaining."
+        summary = (
+            f"Removed {len(removed_actual)} canvas item(s); {remaining} remaining."
+            if ok
+            else "Failed to publish remove command to ScreenCanvas overlay."
+        )
         return {
             "ok": ok,
             "status": "ok" if ok else "error",
             "summary": summary,
-            "observation": f"Observation: {summary}",
+            "observation": f"Observation: {summary}" if ok else f"Observation: Error -> {summary}",
             "item_ids": removed_actual,
             "active_count": remaining,
         }
@@ -1339,6 +1355,16 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
             "action": "update",
             "updates": clean_patches,
         })
+        if not ok:
+            err_msg = "Failed to publish update to ScreenCanvas overlay."
+            return {
+                "ok": False,
+                "status": "error",
+                "summary": err_msg,
+                "observation": f"Observation: Error -> {err_msg}",
+                "item_ids": [],
+                "active_count": active_cnt,
+            }
         with _STATE_LOCK:
             updated_desc = [
                 _SCENE_ITEMS[mid]["summary"]
@@ -1349,8 +1375,8 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
         detail_part = f" [{', '.join(updated_desc)}]" if updated_desc else f" ({', '.join(touched_ids[:8])})"
         summary = f"Updated {len(touched_ids)} item(s){detail_part}.{warn_part}"
         return {
-            "ok": ok,
-            "status": "ok" if ok else "error",
+            "ok": True,
+            "status": "ok",
             "summary": summary,
             "observation": f"Observation: {summary}",
             "item_ids": touched_ids,
@@ -1430,7 +1456,6 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
         default_replace = "fast_draw" if (is_fast and not clear_first and not keep_existing) else ""
         replace_group = str(cmd.get("replace_group") or default_replace).strip()
 
-        active_cnt = _record_drawn_items(prepared, clear_first=clear_first, replace_group=replace_group)
         draw_payload = {
             "action": "draw",
             "clear_first": clear_first,
@@ -1448,7 +1473,18 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
                 pass
 
         ok = _publish_canvas_payload(draw_payload)
+        if not ok:
+            err_msg = "Failed to publish draw command to ScreenCanvas overlay."
+            return {
+                "ok": False,
+                "status": "error",
+                "summary": err_msg,
+                "observation": f"Observation: Error -> {err_msg}",
+                "item_ids": [],
+                "active_count": get_canvas_state_snapshot()["count"],
+            }
 
+        active_cnt = _record_drawn_items(prepared, clear_first=clear_first, replace_group=replace_group)
         ids = [it["id"] for it in prepared]
         desc = ", ".join(_summarize_item(it) for it in prepared[:6])
         if len(prepared) > 6:
@@ -1456,8 +1492,8 @@ def _execute_canvas_command(cmd: dict, mode: str = "agentic") -> dict:
         warn_part = f" Warnings: {'; '.join(errors)}" if errors else ""
         summary = f"Drew {len(prepared)} item(s) on screen [{desc}]; {active_cnt} total active.{warn_part}"
         return {
-            "ok": ok,
-            "status": "ok" if ok else "error",
+            "ok": True,
+            "status": "ok",
             "summary": summary,
             "observation": (
                 f"Observation: {summary} | Screen: {screen_size[0]}x{screen_size[1]} | "
