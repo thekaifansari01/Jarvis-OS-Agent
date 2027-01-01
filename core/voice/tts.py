@@ -23,6 +23,7 @@ from core.brain.config import (
     DEEPGRAM_TTS_EXPRESSIVITY,
     DEEPGRAM_TTS_NORMALIZE_VOLUME,
     DEEPGRAM_TTS_CONTEXT_ENABLED,
+    DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED,
     DEEPGRAM_TTS_STREAMING_ENABLED,
     DEEPGRAM_TTS_PREWARM_ENABLED,
     DEEPGRAM_TTS_KEEPALIVE_S,
@@ -477,7 +478,7 @@ def _clean_display_text(text: str) -> str:
 def _apply_pronunciation_rules(text: str) -> str:
     if not text:
         return ""
-    out = text
+    out = re.sub(r"\s*[—–]\s*", " - ", text)
     for pattern, replacement in TECH_PRONUNCIATION_RULES:
         out = pattern.sub(replacement, out)
     out = re.sub(r"[ \t]+", " ", out).strip()
@@ -970,7 +971,7 @@ def _speak_via_flux(
 
     speed = float(profile.get("speed", DEEPGRAM_TTS_SPEED))
     cache_eligible = len(spoken_text) <= _MAX_CACHE_TEXT_LEN
-    cache_key = ("flux", DEEPGRAM_TTS_MODEL, round(speed, 2), spoken_text.lower())
+    cache_key = ("flux", DEEPGRAM_TTS_MODEL, DEEPGRAM_TTS_SAMPLE_RATE, round(speed, 2), spoken_text.lower())
 
     if cache_eligible:
         cached_pcm = _get_cached_audio(cache_key)
@@ -1115,12 +1116,12 @@ class TTSStreamSession:
             else:
                 self._pending_buffer += text
 
-            clauses = self._extract_ready_clauses_unlocked(flush_all=False)
+            chunks = self._extract_ready_chunks_unlocked(flush_all=False)
 
-        for cl in clauses:
-            self._enqueue_clause(cl)
+        for ch in chunks:
+            self._enqueue_chunk(ch)
 
-    def _extract_ready_clauses_unlocked(self, flush_all: bool = False) -> list:
+    def _extract_ready_chunks_unlocked(self, flush_all: bool = False) -> list:
         out = []
         buf = self._pending_buffer
 
@@ -1142,25 +1143,17 @@ class TTSStreamSession:
                     self._pending_buffer = "```" + rest
                     return out
 
-            m_sent = re.search(r"[.!?।]\s+|\n+", buf)
-            if m_sent and m_sent.end() >= 14:
-                out.append(buf[:m_sent.end()])
-                buf = buf[m_sent.end():]
+            m_punc = re.search(r"(?:\.{3}|[.!?।,;:])\s+|\n+", buf)
+            if m_punc and buf[:m_punc.end()].strip():
+                out.append(buf[:m_punc.end()])
+                buf = buf[m_punc.end():]
                 continue
 
-            if len(buf) >= 55:
-                m_clause = re.search(r"[,;:—]\s+", buf[20:])
-                if m_clause:
-                    cut = 20 + m_clause.end()
-                    out.append(buf[:cut])
-                    buf = buf[cut:]
-                    continue
-
-            if len(buf) >= 120:
-                sp = buf.rfind(" ", 60, 120)
-                if sp > 0:
-                    out.append(buf[:sp + 1])
-                    buf = buf[sp + 1:]
+            if len(buf) >= 24:
+                last_sp = buf.rfind(" ")
+                if last_sp > 0 and len(buf[:last_sp].split()) >= 5:
+                    out.append(buf[:last_sp + 1])
+                    buf = buf[last_sp + 1:]
                     continue
 
             if flush_all:
@@ -1171,8 +1164,8 @@ class TTSStreamSession:
         self._pending_buffer = buf
         return out
 
-    def _enqueue_clause(self, raw_clause: str):
-        display_cl = _clean_display_text(raw_clause)
+    def _enqueue_chunk(self, raw_chunk: str):
+        display_cl = _clean_display_text(raw_chunk)
         if not display_cl:
             return
         spoken_cl = _apply_pronunciation_rules(display_cl)
@@ -1237,10 +1230,10 @@ class TTSStreamSession:
                 self._pending_buffer += rest
                 self._tag_buffer = ""
                 self._tag_resolved = True
-            clauses = self._extract_ready_clauses_unlocked(flush_all=True)
+            chunks = self._extract_ready_chunks_unlocked(flush_all=True)
 
-        for cl in clauses:
-            self._enqueue_clause(cl)
+        for ch in chunks:
+            self._enqueue_chunk(ch)
         self._clause_event.set()
 
         if wait and self._worker_thread is not None and self._worker_thread.is_alive():
@@ -1279,6 +1272,7 @@ class TTSStreamSession:
             flux_ok = False
             all_display_clauses = []
             all_spoken_clauses = []
+            sent_chunks_count = 0
 
             try:
                 use_flux = _is_deepgram_available() and _pcm_player.available and _pcm_player.prepare()
@@ -1340,7 +1334,9 @@ class TTSStreamSession:
                                 all_spoken_clauses.append(spoken_cl)
                                 with sync_lock:
                                     pending_sync_clauses.append(disp_cl)
-                                handle.push_text(spoken_cl)
+                                wire_text = f" {spoken_cl}" if sent_chunks_count > 0 else spoken_cl
+                                handle.push_text(wire_text)
+                                sent_chunks_count += 1
 
                             if done_receiving and not batch:
                                 handle.finish()
@@ -1650,6 +1646,7 @@ _pacing_controller = ContextPacingController(
     base_speed=DEEPGRAM_TTS_SPEED,
     base_expressivity=DEEPGRAM_TTS_EXPRESSIVITY,
     enabled=DEEPGRAM_TTS_CONTEXT_ENABLED,
+    dynamic_speed=DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED,
 )
 
 _pcm_player = PcmStreamPlayer(sample_rate=DEEPGRAM_TTS_SAMPLE_RATE)
@@ -1661,6 +1658,7 @@ _flux_engine = DeepgramFluxTtsEngine(
     speed=DEEPGRAM_TTS_SPEED,
     expressivity=DEEPGRAM_TTS_EXPRESSIVITY,
     normalize_volume=DEEPGRAM_TTS_NORMALIZE_VOLUME,
+    dynamic_speed=DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED,
     keepalive_s=DEEPGRAM_TTS_KEEPALIVE_S,
     on_quota_error=_on_flux_quota_error,
     on_transient_failure=_on_flux_transient_failure,
@@ -1677,14 +1675,21 @@ if DEEPGRAM_TTS_PREWARM_ENABLED and _is_deepgram_available():
     _flux_engine.prewarm()
 
 if _pcm_player.available:
-    logger.info(f"TTS ready | primary=Deepgram Flux ({DEEPGRAM_TTS_MODEL}) | fallback=Edge-TTS ({EDGE_TTS_VOICE})")
+    logger.info(
+        f"TTS ready | primary=Deepgram Flux ({DEEPGRAM_TTS_MODEL}@{DEEPGRAM_TTS_SAMPLE_RATE}Hz) | "
+        f"fallback=Edge-TTS ({EDGE_TTS_VOICE})"
+    )
 elif _ensure_mixer_ready():
-    logger.info(f"TTS ready (mixer output) | primary=Deepgram Flux ({DEEPGRAM_TTS_MODEL}) | fallback=Edge-TTS ({EDGE_TTS_VOICE})")
+    logger.info(
+        f"TTS ready (mixer output) | primary=Deepgram Flux ({DEEPGRAM_TTS_MODEL}@{DEEPGRAM_TTS_SAMPLE_RATE}Hz) | "
+        f"fallback=Edge-TTS ({EDGE_TTS_VOICE})"
+    )
 
 
 if __name__ == "__main__":
-    set_conversation_context("Bhai jaldi batao system live hai kya?")
-    speak("[cheerful] नमस्ते boss! System पूरी तरह live है... सब कुछ smooth और fast चल रहा है।")
-    time.sleep(0.4)
-    speak("[calm] अब voice का tone, pauses, और flow पहले से काफ़ी natural लगेगा — बताओ क्या काम करना है?")
+    speak("[cheerful] नमस्ते, boss! System अब पूरी तरह live है... सब कुछ smooth चल रहा है।")
+    time.sleep(0.35)
+    speak("[calm] अच्छा, मैंने 48 kilohertz audio और clean streaming flow दोनों set कर दिए हैं।")
+    time.sleep(0.35)
+    speak("[focused] चलो, बताओ... आज पहला काम क्या शुरू करें?")
     cleanup_temp()

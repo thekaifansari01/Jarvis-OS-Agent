@@ -63,7 +63,7 @@ FAST_SEARCH_SUMMARY_PROMPT = (
     "RULES: "
     "1. Match the user's language naturally: for Hindi/Hinglish, write Hindi words in Devanagari and keep English words, names, units, and numbers in English (never Romanized Hindi, never bookish Hindi); for pure English, reply in pure English. "
     "2. Start with EXACTLY ONE emotion tag (e.g., [cheerful], [calm], [focused]). "
-    "3. Keep it ultra-crisp: strictly 2-3 short, conversational, voice-friendly lines with the exact key numbers/facts. "
+    "3. Keep it ultra-crisp: strictly 2-3 short, conversational, spoken phrases with commas on direct address, `...` for natural pauses, no ALL CAPS or repeated `!!!`, and exact key numbers/facts. "
     "4. No URLs, no markdown tables, no source tags, and never say you searched the web."
 )
 

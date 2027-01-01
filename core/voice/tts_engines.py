@@ -27,6 +27,7 @@ from core.brain.config import (
     DEEPGRAM_TTS_EXPRESSIVITY,
     DEEPGRAM_TTS_NORMALIZE_VOLUME,
     DEEPGRAM_TTS_CONTEXT_ENABLED,
+    DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED,
     DEEPGRAM_TTS_KEEPALIVE_S,
     DEEPGRAM_TTS_CONNECT_TIMEOUT,
     DEEPGRAM_TTS_FIRST_AUDIO_TIMEOUT,
@@ -167,11 +168,13 @@ class ContextPacingController:
         base_speed: float = DEEPGRAM_TTS_SPEED,
         base_expressivity: int = DEEPGRAM_TTS_EXPRESSIVITY,
         enabled: bool = DEEPGRAM_TTS_CONTEXT_ENABLED,
+        dynamic_speed: bool = DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED,
     ):
         self.model_name = str(model_name or "flux-vikram-hi").strip()
         self.base_speed = _quantize_speed(base_speed, self.model_name)
         self.base_expressivity = max(-2, min(2, int(base_expressivity)))
         self.enabled = bool(enabled)
+        self.dynamic_speed = bool(dynamic_speed)
         self._lock = threading.Lock()
         self._recent_turns = deque(maxlen=6)
         self._last_user_text = ""
@@ -227,6 +230,17 @@ class ContextPacingController:
                 "edge_pitch": "-4Hz",
             }
 
+        edge_rate, edge_pitch = _EMOTION_EDGE_PROFILES.get(clean_emotion, ("+16%", "-4Hz"))
+
+        if not self.dynamic_speed:
+            return {
+                "emotion": clean_emotion or "neutral",
+                "speed": self.base_speed,
+                "expressivity": self.base_expressivity,
+                "edge_rate": edge_rate,
+                "edge_pitch": edge_pitch,
+            }
+
         speed_delta = _EMOTION_SPEED_DELTAS.get(clean_emotion, 0.0)
 
         if ctx_text:
@@ -245,7 +259,6 @@ class ContextPacingController:
                 speed_delta -= 0.05
 
         target_speed = _quantize_speed(self.base_speed + speed_delta, self.model_name)
-        edge_rate, edge_pitch = _EMOTION_EDGE_PROFILES.get(clean_emotion, ("+16%", "-4Hz"))
 
         return {
             "emotion": clean_emotion or "neutral",
@@ -257,10 +270,10 @@ class ContextPacingController:
 
 
 class PcmStreamPlayer:
-    FRAMES_PER_BUFFER = 2048
-    SLICE_FRAMES = 1024
-    DEFAULT_PREBUFFER_MS = 160
-    PREBUFFER_MAX_WAIT_S = 0.24
+    BASE_FRAMES_PER_BUFFER = 2048
+    BASE_SLICE_FRAMES = 1024
+    DEFAULT_PREBUFFER_MS = 130
+    PREBUFFER_MAX_WAIT_S = 0.20
     LEAD_IN_SILENCE_MS = 40
     IDLE_CLOSE_S = 15.0
 
@@ -268,7 +281,10 @@ class PcmStreamPlayer:
         self.sample_rate = int(sample_rate)
         self.bytes_per_sample = 2
         self.bytes_per_second = float(self.sample_rate * self.bytes_per_sample)
-        self.slice_bytes = self.SLICE_FRAMES * self.bytes_per_sample
+        rate_scale = max(1, int(round(self.sample_rate / 24000.0)))
+        self.frames_per_buffer = self.BASE_FRAMES_PER_BUFFER * rate_scale
+        self.slice_frames = self.BASE_SLICE_FRAMES * rate_scale
+        self.slice_bytes = self.slice_frames * self.bytes_per_sample
         eff_prebuf_ms = self.DEFAULT_PREBUFFER_MS if prebuffer_ms is None else max(0, int(prebuffer_ms))
         raw_prebuf = int(round((eff_prebuf_ms / 1000.0) * self.bytes_per_second))
         self.prebuffer_bytes = raw_prebuf - (raw_prebuf % self.bytes_per_sample)
@@ -316,7 +332,7 @@ class PcmStreamPlayer:
                     channels=1,
                     rate=self.sample_rate,
                     output=True,
-                    frames_per_buffer=self.FRAMES_PER_BUFFER,
+                    frames_per_buffer=self.frames_per_buffer,
                 )
                 if self._lead_in_bytes:
                     try:
@@ -549,7 +565,12 @@ class PcmStreamPlayer:
             if cur_gen != -1 and cur_gen != active_gen:
                 _reset_gen()
 
-            if cur_gen != -1 and (started_gen or pending_end_ev is not None or len(pending_buf) >= self.prebuffer_bytes or time.monotonic() >= prebuf_deadline):
+            if cur_gen != -1 and (
+                started_gen
+                or pending_end_ev is not None
+                or len(pending_buf) >= self.prebuffer_bytes
+                or time.monotonic() >= prebuf_deadline
+            ):
                 extra_end, should_quit = self._drain_pending_into(cur_gen, pending_buf, callbacks)
                 if should_quit:
                     _reset_gen()
@@ -618,7 +639,7 @@ class PcmStreamPlayer:
                     _reset_gen()
                     continue
 
-            wait_timeout = 0.035 if cur_gen != -1 else 0.35
+            wait_timeout = 0.015 if cur_gen != -1 else 0.35
             try:
                 item = self._queue.get(timeout=wait_timeout)
             except queue.Empty:
@@ -753,18 +774,18 @@ class FluxTurnHandle:
                 pass
 
     def push_text(self, text: str):
-        clean = str(text or "").strip()
-        if not clean:
+        raw = str(text or "")
+        if not raw or not raw.strip():
             return
         with self._lock:
             if self._closed or self.cancel_event.is_set():
                 return
             q = self._tx_queue
             if q is None:
-                self._prequeue.append(("speak", clean))
+                self._prequeue.append(("speak", raw))
                 return
         try:
-            self._loop.call_soon_threadsafe(q.put_nowait, ("speak", clean))
+            self._loop.call_soon_threadsafe(q.put_nowait, ("speak", raw))
         except Exception:
             pass
 
@@ -814,6 +835,7 @@ class DeepgramFluxTtsEngine:
         speed: float = DEEPGRAM_TTS_SPEED,
         expressivity: int = DEEPGRAM_TTS_EXPRESSIVITY,
         normalize_volume: bool = DEEPGRAM_TTS_NORMALIZE_VOLUME,
+        dynamic_speed: bool = DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED,
         keepalive_s: float = DEEPGRAM_TTS_KEEPALIVE_S,
         on_quota_error=None,
         on_transient_failure=None,
@@ -826,6 +848,7 @@ class DeepgramFluxTtsEngine:
         self.base_speed = _quantize_speed(speed, self.model)
         self.expressivity = max(-2, min(2, int(expressivity)))
         self.normalize_volume = bool(normalize_volume)
+        self.dynamic_speed = bool(dynamic_speed)
         self.keepalive_s = float(keepalive_s)
         self._header_kwarg = _connect_header_kwarg()
 
@@ -1016,7 +1039,10 @@ class DeepgramFluxTtsEngine:
                         pass
                 conn_ms = int((now - t0) * 1000)
                 eff_exp = self.expressivity if use_exp else 0
-                logger.info(f"Deepgram Flux TTS [{self.model}] connected ({conn_ms}ms) | exp={eff_exp} | spd={self._configured_speed}")
+                logger.info(
+                    f"Deepgram Flux TTS [{self.model}] connected ({conn_ms}ms) | "
+                    f"sr={self.sample_rate} | exp={eff_exp} | spd={self._configured_speed}"
+                )
                 return ws
             except Exception as exc:
                 last_exc = exc
@@ -1233,7 +1259,8 @@ class DeepgramFluxTtsEngine:
                         return
 
                     if (
-                        self._supports_configure_speed
+                        self.dynamic_speed
+                        and self._supports_configure_speed
                         and abs(handle.speed - self._configured_speed) >= 0.01
                     ):
                         cfg_payload = json.dumps({"type": "Configure", "speed": handle.speed})
@@ -1297,6 +1324,7 @@ class DeepgramFluxTtsEngine:
                                 if not turn_state["sent_any_text"]:
                                     turn_state["flush_sent"] = True
                                     turn_state["flushed_received"] = True
+                                    turn_state["metadata_received"] = True
                                     return
                                 flush_payload = json.dumps({"type": "Flush"})
                                 ok = await self._send_with_retry(flush_payload, allow_reconnect=False)

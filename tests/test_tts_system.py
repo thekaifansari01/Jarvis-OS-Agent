@@ -132,13 +132,14 @@ def test_config_exports_and_bounds():
     assert config.DEEPGRAM_TTS_SAMPLE_RATE in (8000, 16000, 24000, 32000, 48000)
     assert 0.70 <= config.DEEPGRAM_TTS_SPEED <= 1.30
     assert -2 <= config.DEEPGRAM_TTS_EXPRESSIVITY <= 2
+    assert isinstance(config.DEEPGRAM_TTS_DYNAMIC_SPEED_ENABLED, bool)
     assert isinstance(config.EDGE_TTS_VOICE, str) and len(config.EDGE_TTS_VOICE) > 0
 
 
 def test_text_cleaning_emotion_and_pronunciation():
-    emo, body = tts._extract_leading_emotion("[cheerful] नमस्ते boss! Check main.py on 127.0.0.1:8000")
+    emo, body = tts._extract_leading_emotion("[cheerful] नमस्ते, boss! Check main.py on 127.0.0.1:8000")
     assert emo == "cheerful"
-    assert body == "नमस्ते boss! Check main.py on 127.0.0.1:8000"
+    assert body == "नमस्ते, boss! Check main.py on 127.0.0.1:8000"
 
     display = tts._clean_display_text("**Hello** `main.py`... [ignore] 🚀 https://example.com")
     assert "main.py..." in display
@@ -148,34 +149,45 @@ def test_text_cleaning_emotion_and_pronunciation():
     sentences = tts.smart_split_into_sentences("System पूरी तरह live है। अब सब smooth चल रहा है।")
     assert len(sentences) == 2
 
-    spoken = tts.clean_text_for_speech("Press Ctrl+Shift+C on main.py at 127.0.0.1:8000 (250ms, 4GB)")
+    spoken = tts.clean_text_for_speech("Press Ctrl+Shift+C on main.py — 127.0.0.1:8000 (250ms, 4GB)")
     assert "control shift C" in spoken
-    assert "main dot pie" in spoken
-    assert "localhost port 8000" in spoken
+    assert "main dot pie - localhost port 8000" in spoken
     assert "250 milliseconds" in spoken
     assert "4 G B" in spoken
 
 
 def test_context_pacing_controller_profiles():
-    ctrl = tts_engines.ContextPacingController(
+    locked_ctrl = tts_engines.ContextPacingController(
         model_name="flux-vikram-hi",
         base_speed=1.0,
         base_expressivity=0,
         enabled=True,
+        dynamic_speed=False,
     )
+    locked_ctrl.update_context(user_text="Bhai jaldi batao system live hai?")
+    locked_prof = locked_ctrl.compute_turn_profile(emotion="excited", text="Haan live hai.")
+    assert locked_prof["speed"] == 1.0
+    assert locked_prof["edge_rate"] == "+20%"
 
-    ctrl.update_context(user_text="Bhai jaldi batao system live hai?")
-    urgent_prof = ctrl.compute_turn_profile(emotion="excited", text="Haan live hai.")
+    dyn_ctrl = tts_engines.ContextPacingController(
+        model_name="flux-vikram-hi",
+        base_speed=1.0,
+        base_expressivity=0,
+        enabled=True,
+        dynamic_speed=True,
+    )
+    dyn_ctrl.update_context(user_text="Bhai jaldi batao system live hai?")
+    urgent_prof = dyn_ctrl.compute_turn_profile(emotion="excited", text="Haan live hai.")
     assert 1.05 <= urgent_prof["speed"] <= 1.15
     assert urgent_prof["emotion"] == "excited"
 
-    ctrl.update_context(user_text="Please explain this crash step by step in detail")
-    calm_prof = ctrl.compute_turn_profile(emotion="sad", text=" ".join(["word"] * 70))
+    dyn_ctrl.update_context(user_text="Please explain this crash step by step in detail")
+    calm_prof = dyn_ctrl.compute_turn_profile(emotion="sad", text=" ".join(["word"] * 70))
     assert 0.85 <= calm_prof["speed"] <= 0.90
     assert calm_prof["edge_rate"] == "+5%"
 
-    ctrl.record_assistant_turn("Sab theek ho jayega.", mood="reassuring")
-    follow_prof = ctrl.compute_turn_profile(text="Agla step dekhte hain ab aage chal ke.")
+    dyn_ctrl.record_assistant_turn("Sab theek ho jayega.", mood="reassuring")
+    follow_prof = dyn_ctrl.compute_turn_profile(text="Agla step dekhte hain ab aage chal ke.")
     assert follow_prof["emotion"] == "reassuring"
 
     disabled = tts_engines.ContextPacingController(model_name="flux-vikram-hi", base_speed=1.0, enabled=False)
@@ -183,29 +195,32 @@ def test_context_pacing_controller_profiles():
     assert flat_prof["speed"] == 1.0
 
 
-def test_pcm_player_prebuffer_offset_isolation_and_barge_in(monkeypatch):
+def test_pcm_player_48k_prebuffer_lead_in_offset_and_barge_in(monkeypatch):
     fake_pa = _FakePyAudioModule(write_delay_s=0.0)
     monkeypatch.setattr(tts_engines, "pyaudio", fake_pa)
 
-    player = tts_engines.PcmStreamPlayer(sample_rate=24000, prebuffer_ms=40)
+    player = tts_engines.PcmStreamPlayer(sample_rate=48000, prebuffer_ms=40)
     try:
         assert player.available
         assert player.prepare()
-        assert fake_pa.open_kwargs[0]["frames_per_buffer"] == player.FRAMES_PER_BUFFER
-        assert fake_pa.open_kwargs[0]["rate"] == 24000
+        assert fake_pa.open_kwargs[0]["frames_per_buffer"] == 4096
+        assert fake_pa.open_kwargs[0]["rate"] == 48000
+        assert len(fake_pa.opened_streams[0].chunks) == 1
+        assert len(fake_pa.opened_streams[0].chunks[0]) == 3840
+        assert player.get_session_played_ms() == 0
 
         play_timestamps = []
         player.begin_generation(1)
         for idx in range(3):
             cb = (lambda ts: play_timestamps.append(ts)) if idx == 0 else None
-            player.enqueue_pcm(1, b"\x01\x00" * 1200, track_session_offset=True, on_play=cb)
+            player.enqueue_pcm(1, b"\x01\x00" * 2400, track_session_offset=True, on_play=cb)
         done_1 = player.mark_turn_end(1)
         assert done_1.wait(timeout=2.0)
         assert len(play_timestamps) == 1
         assert player.get_session_played_ms() == 150
 
         player.begin_generation(2)
-        player.enqueue_pcm(2, b"\x02\x00" * 2400, track_session_offset=False)
+        player.enqueue_pcm(2, b"\x02\x00" * 4800, track_session_offset=False)
         done_2 = player.mark_turn_end(2)
         assert done_2.wait(timeout=2.0)
         assert player.get_session_played_ms() == 150
@@ -213,7 +228,7 @@ def test_pcm_player_prebuffer_offset_isolation_and_barge_in(monkeypatch):
         fake_pa.opened_streams[-1].write_delay_s = 0.03
         player.begin_generation(3)
         for _ in range(12):
-            player.enqueue_pcm(3, b"\x03\x00" * 1024, track_session_offset=True)
+            player.enqueue_pcm(3, b"\x03\x00" * 2048, track_session_offset=True)
         done_3 = player.mark_turn_end(3)
         time.sleep(0.05)
         offset_at_stop = player.stop_now(new_gen_id=4)
@@ -221,6 +236,53 @@ def test_pcm_player_prebuffer_offset_isolation_and_barge_in(monkeypatch):
         assert offset_at_stop >= 150
     finally:
         player.shutdown()
+
+
+def test_flux_engine_whitespace_preserved_and_locked_speed(monkeypatch):
+    connect_urls = []
+    created_ws = []
+
+    async def responder(ws: _FakeWs, raw_msg: str):
+        data = json.loads(raw_msg)
+        if data.get("type") == "Flush":
+            await ws.push(json.dumps({"type": "SpeechStarted", "speech_id": "sp_ws"}))
+            await ws.push(b"\x10\x20" * 400)
+            await ws.push(json.dumps({"type": "Flushed"}))
+            await ws.push(json.dumps({"type": "SpeechMetadata"}))
+
+    async def fake_connect(url, **kwargs):
+        connect_urls.append(url)
+        ws = _FakeWs(responder=responder)
+        created_ws.append(ws)
+        return ws
+
+    class _FakeWebsockets:
+        connect = staticmethod(fake_connect)
+
+    monkeypatch.setattr(tts_engines, "websockets", _FakeWebsockets)
+
+    engine = tts_engines.DeepgramFluxTtsEngine(
+        api_key="test_dg_key",
+        model="flux-vikram-hi",
+        sample_rate=48000,
+        speed=1.0,
+        expressivity=0,
+        dynamic_speed=False,
+    )
+    try:
+        h = engine.begin_turn(gen_id=1, cancel_event=threading.Event(), speed=1.10)
+        h.push_text("नमस्ते, boss!")
+        h.push_text(" System live है।")
+        h.finish()
+        assert h.done_event.wait(timeout=3.0)
+        assert h.completed
+        assert "sample_rate=48000" in connect_urls[0]
+        sent_objs = [json.loads(m) for m in created_ws[0].sent]
+        assert all(m.get("type") != "Configure" for m in sent_objs)
+        speak_texts = [m["text"] for m in sent_objs if m.get("type") == "Speak"]
+        assert speak_texts == ["नमस्ते, boss!", " System live है।"]
+    finally:
+        engine.shutdown()
 
 
 def test_flux_engine_turn_continuity_and_dynamic_configure(monkeypatch):
@@ -254,10 +316,11 @@ def test_flux_engine_turn_continuity_and_dynamic_configure(monkeypatch):
     engine = tts_engines.DeepgramFluxTtsEngine(
         api_key="test_dg_key",
         model="flux-vikram-hi",
-        sample_rate=24000,
+        sample_rate=48000,
         speed=1.0,
         expressivity=0,
         normalize_volume=True,
+        dynamic_speed=True,
         keepalive_s=10.0,
         on_success=lambda: success_hits.append(1),
     )
@@ -336,7 +399,7 @@ def test_flux_engine_barge_in_interrupt_offset(monkeypatch):
     engine = tts_engines.DeepgramFluxTtsEngine(
         api_key="test_dg_key",
         model="flux-vikram-hi",
-        sample_rate=24000,
+        sample_rate=48000,
     )
     try:
         got_first = threading.Event()
@@ -476,7 +539,7 @@ def test_tts_speak_cache_word_sync_and_edge_fallback(monkeypatch, tmp_path):
 
     fake_pa = _FakePyAudioModule(write_delay_s=0.0)
     monkeypatch.setattr(tts_engines, "pyaudio", fake_pa)
-    test_player = tts_engines.PcmStreamPlayer(sample_rate=24000, prebuffer_ms=0)
+    test_player = tts_engines.PcmStreamPlayer(sample_rate=48000, prebuffer_ms=0)
     monkeypatch.setattr(tts, "_pcm_player", test_player)
 
     flux_calls = []
@@ -507,7 +570,7 @@ def test_tts_speak_cache_word_sync_and_edge_fallback(monkeypatch, tmp_path):
 
                 def push_text(self, text):
                     if callable(on_audio_chunk):
-                        on_audio_chunk(b"\x01\x02" * 1200)
+                        on_audio_chunk(b"\x01\x02" * 2400)
                         self.got_audio = True
 
                 def finish(self):
@@ -522,17 +585,17 @@ def test_tts_speak_cache_word_sync_and_edge_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(tts, "_flux_engine", _MockFluxEngine())
 
     try:
-        tts.speak("[cheerful] Volume badha diya.")
+        tts.speak("[cheerful] Volume बढ़ा दिया।")
         assert len(flux_calls) == 1
         assert test_player.get_session_played_ms() == 50
         assert len(word_sync_snapshots) == 1
-        assert word_sync_snapshots[0][1] == "Volume badha diya."
+        assert word_sync_snapshots[0][1] == "Volume बढ़ा दिया।"
 
         status_after = json.loads(Path(status_file).read_text(encoding="utf-8"))
         assert status_after["speaking"] is False
-        assert status_after["text"] == "Volume badha diya."
+        assert status_after["text"] == "Volume बढ़ा दिया।"
 
-        tts.speak("[cheerful] Volume badha diya.")
+        tts.speak("[cheerful] Volume बढ़ा दिया।")
         assert len(flux_calls) == 1
         assert test_player.get_session_played_ms() == 50
 
@@ -560,7 +623,7 @@ def test_tts_speak_cache_word_sync_and_edge_fallback(monkeypatch, tmp_path):
         test_player.shutdown()
 
 
-def test_tts_stream_session_clauses_and_cancel(monkeypatch, tmp_path):
+def test_tts_stream_session_spaced_chunks_and_cancel(monkeypatch, tmp_path):
     monkeypatch.setattr(tts, "TTS_STATUS_FILE", str(tmp_path / "s.json"))
     monkeypatch.setattr(tts, "TTS_WORD_SYNC_FILE", str(tmp_path / "w.json"))
 
@@ -569,10 +632,10 @@ def test_tts_stream_session_clauses_and_cancel(monkeypatch, tmp_path):
 
     fake_pa = _FakePyAudioModule(write_delay_s=0.0)
     monkeypatch.setattr(tts_engines, "pyaudio", fake_pa)
-    test_player = tts_engines.PcmStreamPlayer(sample_rate=24000, prebuffer_ms=0)
+    test_player = tts_engines.PcmStreamPlayer(sample_rate=48000, prebuffer_ms=0)
     monkeypatch.setattr(tts, "_pcm_player", test_player)
 
-    pushed_clauses = []
+    pushed_chunks = []
 
     class _MockFluxStream:
         def is_configured(self):
@@ -589,7 +652,7 @@ def test_tts_stream_session_clauses_and_cancel(monkeypatch, tmp_path):
                     self.done_event = threading.Event()
 
                 def push_text(self, text):
-                    pushed_clauses.append(text)
+                    pushed_chunks.append(text)
                     if callable(on_audio_chunk):
                         on_audio_chunk(b"\x04\x05" * 400)
                         self.got_audio = True
@@ -607,15 +670,17 @@ def test_tts_stream_session_clauses_and_cancel(monkeypatch, tmp_path):
 
     try:
         sess = tts.create_stream_session(context="Bhai jaldi batao")
-        for tok in ["[ex", "cited] ", "System ", "live hai. ", "Sab ", "smooth chal raha hai."]:
+        for tok in ["[ex", "cited] ", "System ", "live है। ", "सब ", "smooth चल रहा है।"]:
             sess.push_token(tok)
         sess.finish(wait=True)
         assert sess.mood == "excited"
         assert sess.was_spoken() is True
-        assert len(pushed_clauses) >= 2
+        assert len(pushed_chunks) >= 2
+        assert not pushed_chunks[0].startswith(" ")
+        assert pushed_chunks[1].startswith(" ")
 
         sess_cancel = tts.create_stream_session()
-        sess_cancel.push_token("[calm] Abhi ")
+        sess_cancel.push_token("[calm] अभी ")
         sess_cancel.cancel()
         assert sess_cancel.was_spoken() is False
     finally:
@@ -660,7 +725,7 @@ def test_flux_engine_early_flushed_before_audio(monkeypatch):
     engine = tts_engines.DeepgramFluxTtsEngine(
         api_key="test_dg_key",
         model="flux-vikram-hi",
-        sample_rate=24000,
+        sample_rate=48000,
     )
     try:
         received = []
