@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 
 from core.logger.logger import logger
 from core.utils.shutdown import is_shutdown
-from core.voice.tts import speak
 from core.brain.config import (
     IMAGE_GEN_API_KEY,
     IMAGE_GEN_MODEL,
@@ -98,7 +97,7 @@ def enhance_image_prompt(raw_prompt: str) -> str:
             {"role": "user", "content": f"Raw image request: {clean_prompt}"},
         ],
         "temperature": 0.6,
-        "max_tokens": 220,
+        "max_tokens": 420,
     }
 
     try:
@@ -170,7 +169,6 @@ def generate_image_openai(prompt: str, filename: str):
                 except Exception:
                     pass
                 logger.info("Image generated and saved at: %s", save_path)
-                speak("Sir, image generate ho gayi hai. Aap screen par dekh sakte hain.")
                 return str(save_path.resolve())
             return "Observation: Error -> Primary image API returned no image data."
         else:
@@ -215,7 +213,6 @@ def generate_image_horde(prompt: str, filename: str) -> str | None:
             return "Observation: Error -> AI Horde did not return a valid task ID. Do NOT retry immediately."
 
         status_url = f"https://aihorde.net/api/v2/generate/status/{task_id}"
-        first_notified = False
         poll_start = time.monotonic()
 
         while True:
@@ -249,21 +246,7 @@ def generate_image_horde(prompt: str, filename: str) -> str | None:
                 except Exception:
                     pass
                 logger.info("AI Horde generation saved at: %s", save_path)
-                speak("Sir, image backup server se generate ho gayi hai.")
                 return str(save_path.resolve())
-
-            wait_time = status_res.get("wait_time", 0)
-            if not first_notified and wait_time > 0:
-                minutes = wait_time // 60
-                seconds = wait_time % 60
-                if minutes > 0 and seconds > 0:
-                    time_str = f"{minutes} minute aur {seconds} second"
-                elif minutes > 0:
-                    time_str = f"{minutes} minute"
-                else:
-                    time_str = f"{seconds} second"
-                speak(f"Sir, image generate hone mein lagbhag {time_str} lagenge. Main background mein kaam kar raha hoon.")
-                first_notified = True
 
     except Exception as e:
         logger.error("AI Horde generation error: %s", e)
@@ -301,7 +284,6 @@ def edit_via_horde(prompt: str, source_image_path: str, new_filename: str) -> st
             return "Observation: Error -> AI Horde edit did not return a valid task ID. Do NOT retry immediately."
 
         status_url = f"https://aihorde.net/api/v2/generate/status/{task_id}"
-        first_notified = False
         poll_start = time.monotonic()
 
         while True:
@@ -335,21 +317,7 @@ def edit_via_horde(prompt: str, source_image_path: str, new_filename: str) -> st
                 except Exception:
                     pass
                 logger.info("Editing complete. Saved at: %s", save_path)
-                speak("Sir, image successfully edit ho gayi hai. Aap screen par dekh sakte hain.")
                 return str(save_path.resolve())
-
-            wait_time = status_res.get("wait_time", 0)
-            if not first_notified and wait_time > 0:
-                minutes = wait_time // 60
-                seconds = wait_time % 60
-                if minutes > 0 and seconds > 0:
-                    time_str = f"{minutes} minute aur {seconds} second"
-                elif minutes > 0:
-                    time_str = f"{minutes} minute"
-                else:
-                    time_str = f"{seconds} second"
-                speak(f"Sir, image edit karne mein lagbhag {time_str} lagenge. Main background mein kaam kar raha hoon.")
-                first_notified = True
 
     except Exception as e:
         logger.error("Horde edit error: %s", e)

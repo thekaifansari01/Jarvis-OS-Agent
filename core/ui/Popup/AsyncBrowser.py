@@ -898,7 +898,6 @@ class AsyncTextBrowser(QTextBrowser):
                 revealed = self._create_reveal_frame(final_img, p)
                 doc.addResource(QTextDocument.ImageResource, QUrl(url), revealed)
 
-        doc.markContentsDirty(0, max(1, doc.characterCount()))
         self.viewport().update()
 
         if not self._revealing_images:
@@ -962,7 +961,10 @@ class AsyncTextBrowser(QTextBrowser):
                         return self._register_placeholder(url, "Loading Link Preview...", self.CARD_W, self.CARD_H, True, True)
                     else:
                         styled = self._draw_card(None, url, meta)
-                        return self._cache_and_update(url, styled, animate=False)
+                        if len(self.image_cache) >= self.MAX_CACHE_SIZE:
+                            self.image_cache.popitem(last=False)
+                        self.image_cache[url] = styled
+                        return styled
 
                 self.pending_requests.add(url)
                 api_url = (
@@ -991,7 +993,12 @@ class AsyncTextBrowser(QTextBrowser):
                         self._store_raw_image(actual_media_url, raw_image)
                         self._store_raw_image(url, raw_image)
                         styled_img = self._style_simple_image(raw_image, actual_media_url)
-                        return self._cache_and_update(url, styled_img, animate=True)
+                        self.active_placeholders.pop(url, None)
+                        self.pending_requests.discard(url)
+                        self._revealing_images[url] = {"final": styled_img, "progress": 0.08}
+                        if not self._reveal_timer.isActive():
+                            QTimer.singleShot(0, self._reveal_timer.start)
+                        return self._create_reveal_frame(styled_img, 0.08)
                     else:
                         self.failed_urls[url] = current_time
                         return self._register_placeholder(url, "Local Image Not Found", self.IMG_W, self.IMG_H, False, False)
@@ -1033,8 +1040,6 @@ class AsyncTextBrowser(QTextBrowser):
             doc = self.document()
             if doc is not None:
                 doc.addResource(QTextDocument.ImageResource, QUrl(url), img)
-                self.normalize_document_layout()
-                doc.markContentsDirty(0, max(1, doc.characterCount()))
             self.viewport().update()
             self._trigger_debounced_reflow()
             return img
@@ -1046,8 +1051,6 @@ class AsyncTextBrowser(QTextBrowser):
             doc = self.document()
             if doc is not None:
                 doc.addResource(QTextDocument.ImageResource, QUrl(url), img)
-                self.normalize_document_layout()
-                doc.markContentsDirty(0, max(1, doc.characterCount()))
             self.viewport().update()
             self._trigger_debounced_reflow()
             return img
@@ -1060,8 +1063,6 @@ class AsyncTextBrowser(QTextBrowser):
         doc = self.document()
         if doc is not None:
             doc.addResource(QTextDocument.ImageResource, QUrl(url), initial)
-            self.normalize_document_layout()
-            doc.markContentsDirty(0, max(1, doc.characterCount()))
         self.viewport().update()
         self._trigger_debounced_reflow()
         return initial

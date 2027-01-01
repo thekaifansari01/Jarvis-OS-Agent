@@ -310,7 +310,7 @@ class ParserWorker(QThread):
 
         text = re.sub(web_pattern, web_replacer, text, flags=re.IGNORECASE)
 
-        win_pattern = r'(?<!=["\'])([a-zA-Z]:[\\/][^\n<>"\']*?\.(?:png|jpg|jpeg|gif|webp|bmp|svg|avif))(?!\))'
+        win_pattern = r'(?<!=["\'])`?([a-zA-Z]:[\\/][^\n<>"\'`]*?\.(?:png|jpg|jpeg|gif|webp|bmp|svg|avif))`?(?!\))'
 
         def win_replacer(match):
             raw_path = match.group(1).strip()
