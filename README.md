@@ -6,65 +6,40 @@
 
 **Not a chatbot. A local-first autonomous AI operating system for Windows.**
 
-Controls your Windows desktop, draws **60fps interactive overlays** right on screen, watches live with **vision**, remembers durable facts in a **Mem0-style local store**, adapts mid-run across **200 steps**, and connects to **Android + MCP** — verified on a 4 GB RAM laptop with no GPU.
+Controls your Windows desktop, draws **60fps interactive Screen Canvas overlays**, sees live with **Vision**, remembers durable facts in a **Mem0-style local store**, adapts mid-run across **200 steps**, and connects to **Android + MCP** — running cleanly on CPU-only hardware (`<4 GB RAM`, zero GPU required).
 
-[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-00D4FF?style=for-the-badge)](https://github.com/thekaifansari01/Jarvis-OS-Agent/releases/latest)
-[![Python 3.11](https://img.shields.io/badge/Python-3.11%20(64--bit)-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
-[![OpenAI Compatible](https://img.shields.io/badge/LLM-OpenAI%20Compatible-412991?style=for-the-badge&logo=openai&logoColor=white)](https://jarvis-os-agent.vercel.app/documentation/environment)
-[![MCP Native](https://img.shields.io/badge/MCP-Hot--Reload-8A2BE2?style=for-the-badge)](https://jarvis-os-agent.vercel.app/documentation/mcp)
-[![License GPLv3](https://img.shields.io/badge/License-GPLv3-2EA44F?style=for-the-badge)](LICENSE)
-[![GitHub Stars](https://img.shields.io/github/stars/thekaifansari01/Jarvis-OS-Agent?style=for-the-badge&logo=github&color=181717)](https://github.com/thekaifansari01/Jarvis-OS-Agent/stargazers)
+[![Release v3.0.0](https://img.shields.io/badge/Release-v3.0.0-00D4FF?style=flat-square)](https://github.com/thekaifansari01/Jarvis-OS-Agent/releases/latest)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![OpenAI Compatible](https://img.shields.io/badge/LLM-OpenAI%20Compat%20%2F%20Local-412991?style=flat-square&logo=openai&logoColor=white)](https://jarvis-os-agent.vercel.app/documentation/environment)
+[![MCP Native](https://img.shields.io/badge/MCP-Hot--Reload-8A2BE2?style=flat-square)](https://jarvis-os-agent.vercel.app/documentation/mcp)
+[![License GPLv3](https://img.shields.io/badge/License-GPLv3-2EA44F?style=flat-square)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/thekaifansari01/Jarvis-OS-Agent?style=flat-square&logo=github&color=181717)](https://github.com/thekaifansari01/Jarvis-OS-Agent/stargazers)
 
-**[Documentation](https://jarvis-os-agent.vercel.app/documentation)** · **[Website](https://jarvis-os-agent.vercel.app/)** · **[Screen Canvas](https://jarvis-os-agent.vercel.app/documentation/screen-canvas)** · **[Quick Start](#quick-start)** · **[Architecture](#architecture)** · **[Report Bug](https://github.com/thekaifansari01/Jarvis-OS-Agent/issues)**
+**[Website](https://jarvis-os-agent.vercel.app/)** · **[Documentation](https://jarvis-os-agent.vercel.app/documentation)** · **[Screen Canvas](https://jarvis-os-agent.vercel.app/documentation/screen-canvas)** · **[Quick Start](#quick-start)** · **[Architecture](#architecture)** · **[Report Bug](https://github.com/thekaifansari01/Jarvis-OS-Agent/issues)**
 
 </div>
 
 ---
 
-## Live Desktop Interface
+## Live 60fps Flagship Showcase
 
-Native Liquid Obsidian PyQt5 overlays running on Windows — isolated, capture-excluded, and built for real daily workflows.
+Real PyQt5 Liquid Obsidian overlays running end-to-end: **STT Pill** → **FastHudPill** + **ScreenActionOverlay** → **60fps Screen Canvas** → **Mid-Run Override & `ask_user`** → **ZMQ HITL Gate** → **Resident Typing Popup**.
 
-<table>
-<tr>
-<td align="center" width="50%">
-<img src="https://jarvis-os-agent.vercel.app/screenshots/ui/agent-panel-hero.png" alt="Jarvis OS Agent Panel streaming live autonomous reasoning steps and Human-in-the-Loop consent prompts over ZeroMQ on Windows" width="100%"/>
-
-<sub><b>Agent Panel</b> — ZMQ thought stream, resident Typing Popup, FastHudPill & HITL gates · <a href="https://jarvis-os-agent.vercel.app/documentation/agent-panel">Docs</a></sub>
-</td>
-<td align="center" width="50%">
-<img src="https://jarvis-os-agent.vercel.app/screenshots/ui/typing-popup-hero.png" alt="Jarvis OS Agent Typing Popup rendering markdown responses, code previews, and media cards" width="100%"/>
-
-<sub><b>Typing Popup</b> — Dual-mode Markdown stream, async previews & 60fps spring sizing · <a href="https://jarvis-os-agent.vercel.app/documentation/typing-popup">Docs</a></sub>
-</td>
-</tr>
-<tr>
-<td align="center" width="50%">
-<img src="https://jarvis-os-agent.vercel.app/screenshots/ui/stt-popup-hero.png" alt="Jarvis OS Agent STT Popup displaying click-through optical waveform and live speech transcription" width="100%"/>
-
-<sub><b>STT Popup</b> — Click-through 60fps optical wave, follow-up dock & Fast Chain badge · <a href="https://jarvis-os-agent.vercel.app/documentation/stt-popup">Docs</a></sub>
-</td>
-<td align="center" width="50%">
-<img src="https://jarvis-os-agent.vercel.app/screenshots/ui/input-popup-hero.png" alt="Jarvis OS Agent warm Input Popup triggered by Ctrl+Shift+J for commands and mid-task clarification" width="100%"/>
-
-<sub><b>Input Popup</b> — Warm &lt;30ms daemon (<code>Ctrl+Shift+J</code>) & <code>ask_user</code> clarification · <a href="https://jarvis-os-agent.vercel.app/documentation/input-popup">Docs</a></sub>
-</td>
-</tr>
-</table>
+https://github.com/user-attachments/assets/15ca44ee-67f8-4b95-9adc-508ee046e6ba
 
 ---
 
 ## Why Jarvis OS Agent
 
-Most AI tools stop at text generation or trap you inside a single editor. **Jarvis OS Agent v3.0** is an open-source Windows operating layer built to execute real multi-step work across your desktop, terminal, files, communications, and Android phone — with zero cloud VM, zero GPU requirement, and zero vendor lock-in.
+Most AI tools stop at text generation or trap you inside a single editor. **Jarvis OS Agent v3.0.0** is an open-source Windows operating layer engineered to execute real multi-step work across your desktop, terminal, files, communications, and Android phone — with zero cloud VM, zero GPU requirement, and zero vendor lock-in.
 
 ### Interrupt It Mid-Run. It Adapts Instead of Restarting.
 
-Most autonomous agents are fire-and-forget: change your mind halfway through and you kill the run and lose progress. Jarvis listens while executing, absorbs mid-flight corrections (via voice, `Ctrl+Shift+J`, or Telegram), mutates the active plan in-place across up to **200 steps**, and keeps completed work intact.
+Standard autonomous agents are fire-and-forget: change requirements halfway through and you kill the run and lose completed work. Jarvis listens while executing, absorbs live mid-flight corrections (via voice, `Ctrl+Shift+J`, or Telegram), mutates the active plan in-place across up to **200 steps**, and pauses cleanly on `ask_user` when critical input is missing.
 
 ```text
-Standard Agent                           Jarvis OS Agent (v3.0)
+Standard Agent                           Jarvis OS Agent (v3.0.0)
 ─────────────────────────────────────    ──────────────────────────────────────────
 > start: build + send + schedule         > start: build + send + schedule
   [ok] step 1: scaffold project            [ok] step 1: scaffold project
@@ -75,13 +50,77 @@ Standard Agent                           Jarvis OS Agent (v3.0)
   [x] all prior work discarded             [ok] ZMQ HITL approved → email + calendar
 ```
 
-### What's New & Different in v3.0
+<details>
+<summary><strong>Watch 60fps Demo — Mid-Run Override &amp; Cyan <code>ask_user</code> Clarification</strong></summary>
 
-- **60fps Screen Canvas Studio:** Draw auto-layout architecture diagrams, live ticking Pomodoro timers, checklists, rolling scoreboards, code/diff cards, transparent PNG charts, SVG 1.2 Tiny graphics, and window-bound UI tutorial highlights (`bind_hwnd`) directly over your desktop apps — click-through and capture-excluded.
-- **0ms Local Reflexes, Live Vision & Unified GUI Engine:** Deterministic OS controls (volume, brightness, app open/close, lock/sleep, canvas clear) execute locally with zero LLM latency. Toggle **Live Vision Co-Pilot** (90s TTL, locked to your configured `FAST_BRAIN_MODEL`) for instant screen Q&A, or automate any Windows app with unified **UIA-first adaptive RapidOCR**, Bezier cursor glides, `sequence` combos, `[SAFETY_BRAKE]`, and instant `Esc`/mouse abort.
-- **Deepgram Nova-3 STT + 48kHz Flux TTS:** One `DEEPGRAM_API_KEY` powers both streaming multilingual Hinglish STT (with **Silero ONNX VAD** + `HinglishNormalizer`) and **48kHz Flux TTS** (`flux-vikram-hi`) with barge-in and automatic zero-key **Edge-TTS** fallback. Pair with offline Azure/Vosk wake word, `Ctrl+Shift+Space` instant voice, and a FIFO **Fast Chain** queue.
-- **Unified Mem0-Style Memory + Hybrid RAG:** Atomic `memories.jsonl` store (`fact`/`preference`, `core`/`contextual`) with 2-stage Extract + Reconcile, rolling episodic summaries, and local CPU BM25 + ChromaDB RAG (`BAAI/bge-small-en-v1.5`) at zero embedding API cost.
-- **Native Windows Polish:** Compiled icon-embedded `jarvis.exe` launcher, single-instance instant wake, close-to-tray hook, `WM_POWERBROADCAST` sleep/wake recovery, `jarvis doctor` diagnostics, and privacy-first Proactive Alerts across Gmail, WhatsApp, Telegram, Google Calendar, and Android.
+https://github.com/user-attachments/assets/abc42c38-2ad5-47a7-b6a0-117d6435e5e1
+
+</details>
+
+### What's New in v3.0.0
+
+- **60fps Screen Canvas Studio:** Draw auto-layout diagrams, live ticking timers, checklists, rolling scoreboards, code/diff cards, transparent PNG charts, SVG 1.2 Tiny graphics, and window-bound UI highlights (`bind_hwnd`) right over desktop apps — click-through and capture-excluded.
+- **0ms Local Reflexes, Live Vision & Unified GUI Engine:** Instant local OS controls with zero LLM round-trip, 90s **Live Vision Co-Pilot** (locked to your configured `FAST_BRAIN_MODEL`), and unified **UIA-first adaptive RapidOCR** automation with Bezier cursor glides, `sequence` combos, `[SAFETY_BRAKE]`, and instant `Esc`/mouse abort.
+- **Deepgram Nova-3 STT + 48kHz Flux TTS:** One `DEEPGRAM_API_KEY` powers streaming multilingual STT (Silero ONNX VAD + `HinglishNormalizer`) and 48kHz Flux TTS (`flux-vikram-hi`) with barge-in and automatic zero-key **Edge-TTS** fallback, plus offline Azure/Vosk wake word, `Ctrl+Shift+Space` instant voice, and FIFO **Fast Chain**.
+- **Unified Mem0-Style Memory + Hybrid RAG:** Atomic `memories.jsonl` store (`fact` / `preference`, `core` / `contextual`) with 2-stage Extract + Reconcile, rolling episodic summaries, and local CPU BM25 + ChromaDB RAG (`BAAI/bge-small-en-v1.5`) at zero embedding API cost.
+- **Native Windows Polish:** Compiled icon-embedded `jarvis.exe`, single-instance instant wake, close-to-tray hook, `WM_POWERBROADCAST` sleep/wake recovery, `jarvis doctor` diagnostics, and privacy-first Proactive Alerts across Gmail, WhatsApp, Telegram, Calendar, and Android.
+
+---
+
+## Native Liquid Obsidian Surfaces
+
+Six isolated, capture-excluded PyQt5 desktop surfaces engineered for 60fps spring physics and zero focus stealing. Expand any surface below to inspect its dedicated 60fps recording.
+
+| Surface | Transport & Behavior | Docs |
+|---|---|---|
+| **Agent Panel** | ZMQ (`:5555–:5557`) thought stream, 6-layer morphing `StatusOrb`, token telemetry & HITL gates | [Agent Panel Docs](https://jarvis-os-agent.vercel.app/documentation/agent-panel) |
+| **Screen Canvas** | Dual-brain click-through 60fps overlay for diagrams, timers, diff cards, SVGs & HWND tutorials | [Screen Canvas Docs](https://jarvis-os-agent.vercel.app/documentation/screen-canvas) |
+| **Typing Popup** | Resident AgenticBrain response island with Pygments code cards, media previews & live TTS word sync | [Typing Popup Docs](https://jarvis-os-agent.vercel.app/documentation/typing-popup) |
+| **STT Pill** | UDP (`:5556`) click-through 5-needle optical wave, live transcript, follow-up dock & Fast Chain badge | [STT Pill Docs](https://jarvis-os-agent.vercel.app/documentation/stt-popup) |
+| **Input Popup** | Warm `<30ms` daemon (`Ctrl+Shift+J`) command launcher & cyan `ask_user` clarification channel | [Input Popup Docs](https://jarvis-os-agent.vercel.app/documentation/input-popup) |
+| **FastHudPill** | Compact FastBrain reflex status pill that morphs smoothly into an Obsidian Reply Card | [UI Comparison Docs](https://jarvis-os-agent.vercel.app/documentation/ui-comparison) |
+
+<details>
+<summary><strong>Demo 01 — Agent Panel (StatusOrb Morphs, Streaming Markdown &amp; Terminal Observations)</strong></summary>
+
+https://github.com/user-attachments/assets/4843cfa4-7eb5-4aa8-9fe4-2fda4aa06070
+
+</details>
+
+<details>
+<summary><strong>Demo 02 — Screen Canvas Studio (Auto-Layout Diagrams, Live Timer, Diff Card &amp; Spotlight)</strong></summary>
+
+https://github.com/user-attachments/assets/b48686e0-8a19-405e-b9f8-6fde82b2bcf4
+
+</details>
+
+<details>
+<summary><strong>Demo 03 — Typing Popup (Spring Sizing, Pygments Code Cards &amp; Live TTS Word-Sync)</strong></summary>
+
+https://github.com/user-attachments/assets/9d745756-ec5e-434c-97e9-1419435e6aac
+
+</details>
+
+<details>
+<summary><strong>Demo 04 — STT Pill (60fps Optical Wave, Fast Chain Queue Badge &amp; Follow-Up Dock)</strong></summary>
+
+https://github.com/user-attachments/assets/f74f5d10-d297-4469-8ba8-6e1a74a0a898
+
+</details>
+
+<details>
+<summary><strong>Demo 05 — Input Popup (Warm &lt;30ms Launcher &amp; Cyan <code>ask_user</code> Clarification Mode)</strong></summary>
+
+https://github.com/user-attachments/assets/266d596c-e581-418e-9c74-afbc19f63d40
+
+</details>
+
+<details>
+<summary><strong>Demo 06 — FastHudPill (Compact Reflex Pill → Obsidian Reply Card Morph)</strong></summary>
+
+https://github.com/user-attachments/assets/2c7f0e62-a8e6-47de-8175-ab51738a0a5a
+
+</details>
 
 ---
 
@@ -97,7 +136,21 @@ Set-ExecutionPolicy Bypass -Scope Process -Force;
 & ([scriptblock]::Create((Invoke-RestMethod -Uri 'https://github.com/thekaifansari01/Jarvis-OS-Agent/releases/latest/download/install.ps1')))
 ```
 
-The installer checks or installs Git, VC++ x64, 64-bit Python 3.11, and portable admin-free Node.js, sets up `.venv` with CPU-optimized PyTorch, installs the WhatsApp bridge, configures `.env` interactively, compiles `Data\bin\jarvis.exe`, and creates a Start Menu shortcut.
+Automatically checks or installs Git, VC++ x64, 64-bit Python 3.11, and portable admin-free Node.js, sets up `.venv` with CPU-optimized PyTorch and `mcp`, installs the WhatsApp bridge, configures `.env` interactively, compiles `Data\bin\jarvis.exe`, and creates a Start Menu shortcut.
+
+<details>
+<summary><strong>Inspect &amp; Verify SHA-256 Checksum Before Running (<code>checksums.txt</code>)</strong></summary>
+
+```powershell
+Invoke-WebRequest -Uri 'https://github.com/thekaifansari01/Jarvis-OS-Agent/releases/latest/download/install.ps1' -OutFile 'install.ps1'
+Invoke-WebRequest -Uri 'https://github.com/thekaifansari01/Jarvis-OS-Agent/releases/latest/download/checksums.txt' -OutFile 'checksums.txt'
+Get-FileHash .\install.ps1 -Algorithm SHA256
+Get-Content .\checksums.txt
+notepad .\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+</details>
 
 ### Verify & Launch
 
@@ -115,14 +168,16 @@ jarvis
 
 ### Try These 5 Commands Right Away
 
-1. *"Screen par 25 minute ka Pomodoro timer aur study checklist lagao"* — **Screen Canvas** live widgets
-2. *"Ye screen par kya error aa raha hai?"* (with Live Vision ON) — **Live Vision Co-Pilot**
-3. *"Is repo ka login bug fix karo aur pytest chalao"* (then interrupt mid-run) — **200-step AgenticBrain**
-4. *"Aaj ki unread emails fetch karo aur client ko update mail bhejo"* — **Gmail + ZMQ HITL gate**
-5. *"Cyberpunk wallpaper banao aur phone ke lockscreen par laga do"* — **Image Gen + Android Bridge**
+1. *"Draw a 25-minute Pomodoro timer and sprint checklist on screen"* — **Screen Canvas** live widgets
+2. *"What error is showing in my terminal right now?"* (with Live Vision ON) — **Live Vision Co-Pilot**
+3. *"Fix the timeout bug in this repo and run pytest"* (then interrupt mid-run) — **200-step AgenticBrain**
+4. *"Fetch today's unread emails and draft a status update to the client"* — **Gmail + ZMQ HITL gate**
+5. *"Generate a dark minimal wallpaper and apply it to my phone lockscreen"* — **Image Studio + Android Bridge**
+
+<sub>Natively understands **English, Hindi, and Hinglish** voice &amp; text commands via Deepgram Nova-3 and <code>HinglishNormalizer</code>.</sub>
 
 <details>
-<summary><strong>Manual Installation, Unified Portal, Update & Uninstall</strong></summary>
+<summary><strong>Manual Installation, Unified Portal, Update &amp; Uninstall</strong></summary>
 
 ### Manual Installation
 
@@ -134,6 +189,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
+pip install mcp
 
 cd tools/Messanger/whatsapp/BaileysServer
 npm install
@@ -171,26 +227,26 @@ Full walkthroughs: [Installation](https://jarvis-os-agent.vercel.app/documentati
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph Input["Input Surfaces"]
         Voice["Nova-3 STT + Silero VAD<br/>(Wake / Ctrl+Shift+Space)"]
-        Hotkey["Warm InputPopup<br/>(Ctrl+Shift+J · <30ms)"]
+        Hotkey["Warm InputPopup<br/>(Ctrl+Shift+J · &lt;30ms)"]
         Telegram["Telegram Remote Bot<br/>(/silent · /status)"]
         Proactive["Proactive Engine<br/>5 Real-Time Listeners"]
     end
 
-    Router["0ms Local Reflexes +<br/>3-Tier Intent-Separated Router"]
+    Router["0ms Local Reflexes + 3-Tier Intent-Separated Router"]
 
     subgraph Brains["Dual-Brain Core"]
-        Fast["FastBrain<br/>FastHudPill · Live Vision<br/>Fast GUI · screen_draw"]
-        Agentic["AgenticBrain<br/>200 Steps · Compaction<br/>Live Correction · ask_user"]
+        Fast["FastBrain<br/>FastHudPill · Live Vision · Fast GUI · screen_draw"]
+        Agentic["AgenticBrain<br/>200 Steps · Compaction · Live Override · ask_user"]
     end
 
     subgraph Runtime["Execution, Memory & Overlays"]
         Providers["Unified OpenAI-Compat<br/>Primary / Fallback / Local"]
         Memory["Unified Mem0 Memory + RAG<br/>memories.jsonl · BGE-Small CPU"]
         Tools["19 Native Tools + MCP<br/>UIA+OCR · Screen Canvas · Android"]
-        UI["Liquid Obsidian UIs + Portal<br/>ZMQ · UDP · 48kHz Flux / Edge TTS"]
+        UI["Liquid Obsidian Overlays + Portal<br/>ZMQ · UDP · 48kHz Flux / Edge TTS"]
     end
 
     Input --> Router
@@ -209,16 +265,39 @@ flowchart LR
 
 Full clickable source diagram and runtime breakdown: [Architecture Docs](https://jarvis-os-agent.vercel.app/documentation/architecture).
 
+### Verified End-to-End Runs
+
+<details>
+<summary><strong>Run 01 — Live Vision + HWND-Bound Screen Canvas Diff + Mid-Run WhatsApp HITL</strong></summary>
+
+https://github.com/user-attachments/assets/5367eda8-6800-42df-8d39-38c7fa93f8c7
+
+</details>
+
+<details>
+<summary><strong>Run 02 — Autonomous SQLite CLI + Spoken Mid-Run Override + <code>ask_user</code> (12/12 Tests Green)</strong></summary>
+
+https://github.com/user-attachments/assets/abc42c38-2ad5-47a7-b6a0-117d6435e5e1
+
+</details>
+
+<details>
+<summary><strong>Run 03 — Deep Planner + Local CPU RAG Audit + Automated <code>py_compile</code> Verification</strong></summary>
+
+https://github.com/user-attachments/assets/fcb379b7-9b22-4c09-9bbe-2be06189c463
+
+</details>
+
 ---
 
 ## Where Jarvis Fits
 
-If you only need a managed IDE coding copilot, use Claude Code or Cursor. If you want an open, hackable Windows OS agent that runs on modest CPU-only hardware and keeps your memory on your own disk, **Jarvis OS Agent** is built for that.
+If you only need a managed IDE coding copilot, use Claude Code or Cursor. If you want an open, hackable Windows OS agent that runs on CPU-only hardware and keeps your memory on your own disk, **Jarvis OS Agent v3.0.0** is built for that.
 
-| Capability | Jarvis OS Agent v3.0 | Cloud IDE Agents | General Agent Frameworks |
+| Capability | Jarvis OS Agent v3.0.0 | Cloud IDE Agents | General Agent Frameworks |
 |---|---|---|---|
 | Cost & Licensing | Free, self-hosted (GPLv3) | Paid subscription | Free / paid tiers |
-| 4 GB RAM / CPU-only | Verified on 2012 i5 laptop | Cloud-bound | Varies |
+| Hardware Footprint | CPU-only (`<4 GB RAM`, no GPU) | Cloud-bound | Varies |
 | Model Freedom | Any OpenAI-compat, Ollama, LM Studio, vLLM | Vendor-locked | Partial |
 | Mid-Run Correction | 200-step interruptible + `ask_user` | Restart-based | Rarely supported |
 | Desktop Overlays & Vision | 60fps Screen Canvas, Live Vision, UIA+OCR GUI | No | External plugins |
@@ -235,6 +314,29 @@ If you only need a managed IDE coding copilot, use Claude Code or Cursor. If you
 - **Privacy-First Proactive Alerts:** Incoming private messages, OTPs, and bank alerts emit 1-line sender-only teasers (`TEASE_AND_ASK`) and stay in a 20-minute RAM-only buffer until you confirm.
 - **Encrypted Credentials & Token-Auth LAN:** Integration tokens in `Data/SessionCookies/*.enc` are Fernet AES-encrypted locally; Mobile Bridge (`:8090`) enforces `X-Jarvis-Token`.
 - **Full Local LLM Option:** Point all 6 core LLM groups (`PRIMARY_*`, `FALLBACK_*`, `FAST_BRAIN_*`, `ROUTER_*`, `LTM_EXTRACTION_*`, `PROACTIVE_*`) to Ollama, LM Studio, or vLLM and leave `DEEPGRAM_API_KEY` blank for local-only operation.
+
+### ZMQ Human-in-the-Loop (HITL) Consent Gates
+
+<details>
+<summary><strong>HITL Gate 01 — WhatsApp Locked-Recipient Confirmation Card</strong></summary>
+
+https://github.com/user-attachments/assets/299d3268-930b-4b17-86e1-26a34a959b56
+
+</details>
+
+<details>
+<summary><strong>HITL Gate 02 — Telegram Channel Confirmation Card</strong></summary>
+
+https://github.com/user-attachments/assets/8c02c0cb-5459-4837-9a47-549eac3b61c0
+
+</details>
+
+<details>
+<summary><strong>HITL Gate 03 — Gmail Direct SMTP Card (Subject, Body &amp; Attachment Preview)</strong></summary>
+
+https://github.com/user-attachments/assets/5a5ce4c0-3b9b-4fb6-a0e4-c16bc708c6b2
+
+</details>
 
 ---
 
@@ -268,6 +370,6 @@ Distributed under the **GNU General Public License v3.0 (GPLv3)** — see [`LICE
 
 Built and maintained by **Kaif Ansari** ([@thekaifansari01](https://github.com/thekaifansari01)).
 
-[Website](https://kaifansari.me/) · [GitHub](https://github.com/thekaifansari01) · [X / Twitter](https://x.com/thekaifansari01) · [LinkedIn](https://www.linkedin.com/in/thekaifansari01/) · [Instagram](https://www.instagram.com/thekaifansari01/) · [Reddit](https://www.reddit.com/user/thekaifansari01) · [Email](mailto:kaif.ansari.global@gmail.com)
+[Website](https://kaifansari.me/) · [GitHub](https://github.com/thekaifansari01) · [X / Twitter](https://x.com/thekaifansari01) · [LinkedIn](https://www.linkedin.com/in/thekaifansari01/) · [Instagram](https://www.instagram.com/thekaifansari01/) · [Reddit](https://www.reddit.com/user/thekaifansari01) · [GitHub Issues](https://github.com/thekaifansari01/Jarvis-OS-Agent/issues)
 
 If Jarvis OS Agent helped you automate real work, **star the repository** so more developers can discover it.
