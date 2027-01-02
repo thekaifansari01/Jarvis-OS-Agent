@@ -10,8 +10,8 @@ using System.Threading;
 [assembly: AssemblyTitle("Jarvis")]
 [assembly: AssemblyDescription("J.A.R.V.I.S. OS Agent Launcher")]
 [assembly: AssemblyProduct("J.A.R.V.I.S. OS Agent")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
 
 namespace JarvisLauncher
 {
