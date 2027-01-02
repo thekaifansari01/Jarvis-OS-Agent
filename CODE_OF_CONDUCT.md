@@ -40,7 +40,7 @@ Project maintainers have the right and responsibility to remove, edit, or reject
 
 ## Scope
 
-This Code of Conduct applies within all **Jarvis OS Agent** project spaces (GitHub Issues, Pull Requests, Discussions, and linked documentation repositories), and also applies when an individual is officially representing the project or its community in public spaces such as X/Twitter, Discord, Reddit, or LinkedIn.
+This Code of Conduct applies within all **Jarvis OS Agent** project spaces (GitHub Issues, Pull Requests, Discussions, and linked documentation repositories), and also applies when an individual is officially representing the project or its community in public spaces such as X/Twitter, Reddit, LinkedIn, or community forums.
 
 ---
 

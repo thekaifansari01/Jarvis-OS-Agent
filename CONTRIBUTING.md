@@ -9,7 +9,7 @@ OS agents forward.
 
 ## Table of Contents
 
-- [Licensing](#licensing)
+- [Licensing & CLA](#licensing--cla)
 - [Code of Conduct](#code-of-conduct)
 - [Ways to Contribute](#ways-to-contribute)
 - [Development Setup](#development-setup)
@@ -23,11 +23,14 @@ OS agents forward.
 
 ---
 
-## Licensing
+## Licensing & CLA
 
 Jarvis OS Agent is licensed under the **GNU General Public License v3.0 (GPLv3)**.
-By submitting a Pull Request or patch to this repository, you agree that your
-contribution will be licensed under the same [GPLv3 License](LICENSE).
+By submitting a Pull Request or patch to this repository, you agree to our
+Contributor License Agreement (CLA): your contribution is licensed under the
+open-source [GPLv3 License](LICENSE), and you grant the project maintainer
+(Kaif Ansari) the right to distribute your contribution under both GPLv3 and
+any future commercial licenses. The community edition remains GPLv3.
 
 ---
 
@@ -44,11 +47,11 @@ community.
 
 | Area | Examples |
 | :--- | :--- |
-| **Bug Fixes** | Crash fixes, Windows path edge cases, service recovery bugs, or memory regressions |
-| **Features & Tools** | New OpenAI-compatible provider adapters, native OS tools, Termux:API actions, or MCP workflow improvements |
-| **Tests** | Unit tests, integration tests, and regression tests under `tests/` |
-| **UI / UX** | PyQt5 obsidian-glass overlay polish, terminal UI telemetry, or Unified Portal enhancements |
-| **Documentation** | Fixing typos, clarifying setup steps, or adding real-world configuration examples |
+| **Bug Fixes** | Crash fixes, Windows path edge cases, sleep/wake recovery bugs, or memory reconciliation fixes |
+| **Features & Tools** | OpenAI-compatible provider adapters, native OS/GUI/Canvas tools, Termux:API actions, or MCP improvements |
+| **Tests** | Unit, integration, and regression tests under `tests/` (such as memory and TTS suites) |
+| **UI / UX** | Liquid Obsidian PyQt5 overlays (`AgentPanel`, `FastHudPill`, `ScreenCanvasOverlay`, `SttPopup`, `InputPopup`), TrueColor terminal UI, or Unified Portal enhancements |
+| **Documentation** | Fixing typos, clarifying setup steps, or improving real-world examples |
 
 > Before starting large architectural changes, open a GitHub Issue or Discussion
 > to align on the design so your effort does not go to waste.
@@ -58,7 +61,7 @@ community.
 ## Development Setup
 
 Follow these steps to run Jarvis OS Agent locally for development on
-**Windows 10/11**.
+**Windows 10/11 (x64)**.
 
 ### 1. Fork and Clone
 
@@ -70,21 +73,23 @@ cd Jarvis-OS-Agent
 git remote add upstream https://github.com/thekaifansari01/Jarvis-OS-Agent.git
 ```
 
-### 2. Create a Python Virtual Environment
+### 2. Create a Python 3.11 (64-bit) Virtual Environment
+
+Jarvis OS Agent targets **64-bit Python 3.11** (verified by `install.ps1` and `jarvis doctor`):
 
 ```powershell
-python -m venv .venv
+py -3.11-64 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
+python -m pip install --upgrade pip setuptools wheel
 pip install -r requirements.txt
-pip install mcp
 ```
+
+`requirements.txt` already includes `mcp`, CPU-optimized PyTorch, `PyQt5`, `rapidocr_onnxruntime`, `uiautomation`, `deepgram-sdk`, `edge-tts`, and all core dependencies.
 
 ### 3. Install Node.js Dependencies (Optional — WhatsApp Bridge)
 
 Skip this step if your changes do not touch WhatsApp integration.
-`BaileysServer` uses Node's built-in `node:sqlite`, so **Node.js 22.5+** is
-recommended:
+`BaileysServer` requires **Node.js 18+** (**22.5+** recommended for built-in `node:sqlite`):
 
 ```powershell
 cd tools/Messanger/whatsapp/BaileysServer
@@ -98,29 +103,38 @@ cd ../../../..
 Copy-Item .env.example .env
 ```
 
-Open `.env` and populate at least one LLM provider key (or configure a local
-Ollama / LM Studio endpoint). **Never commit `.env` or personal API keys.**
+Open `.env` and configure your LLM provider keys (or point all six core LLM
+groups to a local Ollama / LM Studio / vLLM server). **Never commit `.env`,
+`Data/SessionCookies/`, or personal API keys.**
 
-### 5. Register Global CLI (Optional)
+### 5. Running Your Dev Checkout Safely
 
-Run this once from the repository root with `.venv` active if you are testing
-CLI commands globally:
+Run directly from your virtual environment during development:
 
 ```powershell
-python SetupRegistry.py
+python main.py
+python main.py --verbose
+python main.py doctor
 ```
+
+> **Important:** Do **not** run `python SetupRegistry.py` inside a separate dev
+> checkout if you already have a standard Jarvis installation on the same PC.
+> `SetupRegistry.py` writes `Data\bin\jarvis.exe` to your User `PATH`, `App Paths`,
+> Start Menu (`Jarvis.lnk`), and `jarvis://` registry keys, which will clash with
+> your primary installation.
 
 ---
 
 ## Debugging & Live Observability During Development
 
-Jarvis provides built-in developer modes and out-of-band log streaming:
+Jarvis provides built-in diagnostics, developer verbosity modes, and isolated log streaming:
 
 ```powershell
+python main.py doctor           # Full local diagnostics (Python, keys, mic/speaker, models, ports, MCP, crash log)
 jarvis --verbose                # Curated thoughts, per-tool timings, retries, and warnings
 jarvis --debug                  # Full raw RichHandler logger stream in console
 jarvis logs --follow            # Live tail Data/logs/jarvis.log in a side terminal
-jarvis logs --source mobile -f  # Tail isolated service logs (jarvis|mobile|portal|baileys|panel|stt|fault)
+jarvis logs --source panel -f   # Tail isolated service logs (jarvis|mobile|portal|baileys|panel|stt|fault)
 ```
 
 You can also inspect real-time filtered logs in your browser via
@@ -148,8 +162,9 @@ Keep code clean, readable, and safe on Windows environments:
 - **Path Handling:** Use `pathlib.Path` or `os.path.abspath()` with forward
   slashes (`/`) instead of hardcoded raw Windows backslashes.
 - **Safety First:** Any tool that executes system commands, modifies user
-  files, or sends external messages (email, WhatsApp, Telegram, SMS, phone
-  calls) must respect validation checks and **Human-in-the-Loop (HITL)**
+  files, drives GUI actions, or sends external messages (email, WhatsApp,
+  Telegram, SMS, phone calls) must respect built-in safety guards, GUI
+  `[SAFETY_BRAKE]` / `Esc` abort rules, and **ZMQ Human-in-the-Loop (HITL)**
   boundaries.
 
 ---
@@ -158,12 +173,12 @@ Keep code clean, readable, and safe on Windows environments:
 
 Follow **Conventional Commits**:
 
-```
+```text
 type(scope): concise description
 ```
 
 | Type | Purpose |
-|---|---|
+| :--- | :--- |
 | `feat` | New feature or tool capability |
 | `fix` | Bug fix |
 | `docs` | Documentation or README updates |
@@ -174,9 +189,9 @@ type(scope): concise description
 
 **Examples:**
 
-- `feat(mcp): add timeout handling for remote SSE servers`
-- `fix(memory): prevent duplicate node insertion during graph decay`
-- `docs(readme): clarify manual installation prerequisites`
+- `feat(canvas): add topological layout fallback for cyclic diagrams`
+- `fix(memory): prevent duplicate reinforcement writes in memories.jsonl`
+- `docs(readme): update v3.0.0 quick start and CLI examples`
 
 ---
 
@@ -195,10 +210,17 @@ type(scope): concise description
    git checkout -b feat/your-feature-name
    ```
 
-3. **Implement your changes and run the test suite:**
+3. **Verify syntax and run the test suite:**
 
    ```powershell
+   python -m py_compile main.py terminalCommands.py
    pytest
+   ```
+
+   For targeted checks on core v3.0 subsystems:
+
+   ```powershell
+   pytest tests/test_memory_system.py tests/test_tts_system.py
    ```
 
 4. **Commit your work using the commit guidelines above and push to your fork:**
@@ -219,10 +241,10 @@ type(scope): concise description
 ## Pull Request Checklist
 
 - [ ] My code follows the project coding standards and Windows compatibility rules.
-- [ ] I ran `pytest` and verified existing and new tests pass.
-- [ ] I tested my changes on Windows 10/11.
-- [ ] I updated relevant documentation (`README.md` or `docs/` references) if behavior or CLI options changed.
-- [ ] No secrets, `.env` files, or personal data are included in the diff.
+- [ ] I ran `pytest` (including relevant unit tests) and verified all tests pass.
+- [ ] I tested my changes on Windows 10/11 and checked `python main.py doctor`.
+- [ ] I updated `README.md` (and flagged any needed documentation portal updates) if behavior, `.env` keys, or CLI options changed.
+- [ ] No secrets, `.env` files, `Data/SessionCookies/`, or personal data are included in the diff.
 
 ---
 
@@ -230,14 +252,13 @@ type(scope): concise description
 
 Use the repository's **Bug Report** issue template and include:
 
-- **Windows version** (e.g., Windows 11 24H2) and **Python version**.
+- **Windows version** (e.g., Windows 11 24H2), **Python version**, and `jarvis doctor` summary.
 - Exact **steps or commands** to reproduce the issue.
 - **Expected vs. actual** behavior.
-- Relevant **redacted logs** from `Data/logs/` —
-  `jarvis.log`, `mobile_bridge.log`, `portal.log`, `baileys.log`,
-  `agent_panel.log`, `stt_popup.log`, or `faulthandler.log` — or output from
-  `jarvis logs --errors`. Remove all API keys, tokens, and personal
-  identifiers before posting.
+- Relevant **redacted logs** from `Data/logs/` (`jarvis.log`, `mobile_bridge.log`,
+  `portal.log`, `baileys.log`, `agent_panel.log`, `stt_popup.log`, or
+  `faulthandler.log`) or output from `jarvis logs --errors`. Remove all API
+  keys, tokens, and personal identifiers before posting.
 
 ---
 
